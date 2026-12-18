@@ -26,6 +26,8 @@
 #include "TaskGraph/TaskGraphSystem.h"
 #include "Math/Matrix4.h"
 #include "Rendering/Assets/MeshArtifact.h"
+#include "Rendering/RHI/Core/RHIMesh.h"
+#include "Rendering/SceneProxySourceRegistry.h"
 #include "Rendering/Assets/ShaderArtifact.h"
 #include "Rendering/Assets/TextureArtifact.h"
 #include "Rendering/BaseSceneRenderer.h"
@@ -2565,6 +2567,55 @@ TEST(RenderSceneCacheTests, SceneRendererUsesOnlyExactStandardPbrForwardArtifact
         NLS::Maths::Vector4(1.0f, 0.0f, 0.0f, 0.0f));
 }
 
+TEST(RenderSceneCacheTests, SubMeshDrawsShareBuffersAndRetireIndependentlyOnReload)
+{
+    EnsureRenderSceneTestDriver();
+    using namespace NLS::Render;
+    const std::vector<Vertex> vertices(4);
+    const std::vector<uint32_t> indices{0, 1, 2, 1, 3, 2};
+    const std::vector<SubMesh> sections{{0, 3, 1}, {3, 3, 0}};
+    Mesh model(vertices, indices, 0, MeshBufferUploadMode::GpuOnly, {}, sections);
+    std::vector<std::unique_ptr<Mesh>> levels;
+    levels.push_back(std::make_unique<Mesh>(vertices, indices, 0, MeshBufferUploadMode::GpuOnly, BoundingSphere{}, sections));
+    model.SetLODResources(std::move(levels), {1.0f, 0.25f});
+    NLS::Engine::Scene scene;
+    auto& actor = scene.CreateGameObject("Two materials");
+    actor.AddComponent<NLS::Engine::MeshFilter>()->SetMesh(&model);
+    auto* renderer = actor.AddComponent<NLS::Engine::MeshRenderer>();
+    renderer->SetMaterialPathHints({"first.mat", "second.mat"});
+    NLS::Engine::SceneProxySourceRegistry registry;
+    const auto added = registry.Collect(scene, {}, 1u);
+    ASSERT_EQ(added.commands.size(), 2u);
+    const auto& first = added.commands[0].payload.resources;
+    const auto& second = added.commands[1].payload.resources;
+    ASSERT_NE(first.mesh, nullptr);
+    ASSERT_NE(second.mesh, nullptr);
+    EXPECT_EQ(first.requestedMaterialPath, "second.mat");
+    EXPECT_EQ(second.requestedMaterialPath, "first.mat");
+    EXPECT_EQ(first.mesh->GetIndexCount(), 3u);
+    EXPECT_EQ(second.mesh->GetIndexCount(), 3u);
+    EXPECT_EQ(first.mesh->GetVertexBufferView().explicitBuffer, model.GetVertexBufferView().explicitBuffer);
+    ASSERT_TRUE(second.mesh->GetIndexBufferView());
+    EXPECT_EQ(second.mesh->GetIndexBufferView()->explicitBuffer, model.GetIndexBufferView()->explicitBuffer);
+    EXPECT_EQ(second.mesh->GetRHIMesh()->GetIndexBufferOffset(), 3u * sizeof(uint32_t));
+    ASSERT_EQ(second.mesh->GetLODCount(), 2u);
+    EXPECT_EQ(second.mesh->GetLODMesh(1)->GetRHIMesh()->GetIndexBufferOffset(), 3u * sizeof(uint32_t));
+    actor.GetTransform()->SetLocalPosition({2.0f, 0.0f, 0.0f});
+    const auto moved = registry.Collect(scene, {}, 2u);
+    ASSERT_EQ(moved.commands.size(), 2u);
+    EXPECT_EQ(moved.commands[0].kind, NLS::Engine::SceneProxyCommandKind::UpdateTransform);
+    EXPECT_EQ(moved.commands[1].kind, NLS::Engine::SceneProxyCommandKind::UpdateTransform);
+    model.Reload(vertices, indices, 0u, MeshBufferUploadMode::GpuOnly, {});
+    const auto reloaded = registry.Collect(scene, {}, 3u);
+    ASSERT_EQ(reloaded.commands.size(), 2u);
+    EXPECT_EQ(reloaded.commands[0].handle, added.commands[0].handle);
+    EXPECT_EQ(reloaded.commands[1].kind, NLS::Engine::SceneProxyCommandKind::Remove);
+    EXPECT_EQ(reloaded.commands[1].handle, added.commands[1].handle);
+    EXPECT_EQ(registry.GetTrackedPrimitiveProxyCount(), 1u);
+    EXPECT_EQ(second.transientMeshOwner.get(), second.mesh);
+    EXPECT_EQ(second.mesh->GetIndexCount(), 3u);
+}
+
 TEST(RenderSceneCacheTests, SynchronizeResolvesOnlyMaterialSlotUsedByMesh)
 {
     NLS::Engine::PersistentManager::Instance().Clear();
@@ -4629,7 +4680,7 @@ TEST(RenderSceneCacheTests, EditorInspectionRootKeepsImportedHierarchyHLODChildr
     delete proxyMesh;
 }
 
-TEST(RenderSceneCacheTests, SplitMultiPrimitiveChildrenParticipateInHlodCluster)
+TEST(RenderSceneCacheTests, SubMeshesOnOriginalNodeParticipateInHlodCluster)
 {
     RenderableFixture fixture;
     fixture.meshRenderer->gameobject()->SetActive(false);
@@ -4675,7 +4726,7 @@ TEST(RenderSceneCacheTests, SplitMultiPrimitiveChildrenParticipateInHlodCluster)
         NLS::Core::ArtifactType::Prefab, "prefab", "editor", "prefab-path", "prefab-hash"});
     manifest.subAssets.push_back({scene.sourceAssetId, "material:material/body",
         NLS::Core::ArtifactType::Material, "material", "editor", "material-path", "material-hash"});
-    for (const auto& key : {"mesh:mesh/body/primitive/0", "mesh:mesh/body/primitive/1", "mesh:mesh/sibling"})
+    for (const auto& key : {"mesh:mesh/body", "mesh:mesh/sibling"})
     {
         const std::string keyText = key;
         manifest.subAssets.push_back({scene.sourceAssetId, keyText,
@@ -4700,7 +4751,9 @@ TEST(RenderSceneCacheTests, SplitMultiPrimitiveChildrenParticipateInHlodCluster)
     ASSERT_FALSE(instance.diagnostics.HasErrors());
 
     auto* proxyMesh = CreateTriangleMesh(0u, {{0.0f, 0.0f, 0.0f}, 3.0f});
-    size_t childPrimitiveCount = 0u;
+    const std::array<SubMesh, 2> sections{{{0, 3, 0}, {3, 3, 1}}};
+    Mesh body(std::vector<Vertex>(4), {0, 1, 2, 1, 3, 2}, 0, MeshBufferUploadMode::GpuOnly, {{0.0f, 0.0f, 0.0f}, 1.0f}, sections);
+    size_t childRendererCount = 0u;
     size_t proxyCount = 0u;
     for (auto* object : runtimeScene.GetGameObjects())
     {
@@ -4717,15 +4770,14 @@ TEST(RenderSceneCacheTests, SplitMultiPrimitiveChildrenParticipateInHlodCluster)
             meshRenderer->FillWithMaterial(fixture.material);
             ++proxyCount;
         }
-        else if (sourceKey.starts_with("node/body:primitive:") || sourceKey == "node/sibling")
+        else if (sourceKey == "node/body" || sourceKey == "node/sibling")
         {
-            meshFilter->SetMesh(fixture.mesh);
+            meshFilter->SetMesh(sourceKey == "node/body" ? &body : fixture.mesh);
             meshRenderer->FillWithMaterial(fixture.material);
-            ++childPrimitiveCount;
+            ++childRendererCount;
         }
     }
-    // Two body primitives + one sibling primitive.
-    ASSERT_EQ(childPrimitiveCount, 3u) << "Split primitives must instantiate as individual cluster children.";
+    ASSERT_EQ(childRendererCount, 2u);
     ASSERT_EQ(proxyCount, 1u);
 
     NLS::Engine::RenderScene renderScene;

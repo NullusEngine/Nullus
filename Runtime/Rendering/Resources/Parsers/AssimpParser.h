@@ -62,12 +62,20 @@ namespace NLS::Render
 		void ProcessNode(void* p_transform, struct aiNode* p_node, const struct aiScene* p_scene, std::vector<ParsedMeshData>& p_meshes);
 		void ProcessSourceMeshes(const struct aiScene* p_scene, std::vector<ParsedMeshData>& p_meshes);
 		void ProcessMesh(void* p_transform, struct aiMesh* p_mesh, const struct aiScene* p_scene, std::vector<Vertex>& p_outVertices, std::vector<uint32_t>& p_outIndices);
-		void BuildImportedSceneData(
-			const struct aiScene* p_scene,
-			NLS::Render::SceneModelSourceFormat p_sourceFormat,
-			NLS::Render::ImportedScene& p_outScene);
+        /**
+         * @brief Build source records while retaining indexed geometry for material sections.
+         * @param p_scene Imported Assimp hierarchy.
+         * @param p_sourceFormat Source reader format.
+         * @param p_outScene Destination records.
+         * @param geometry Unbaked source meshes in Assimp index order, when available.
+         */
+        void BuildImportedSceneData(
+            const struct aiScene* p_scene,
+            NLS::Render::SceneModelSourceFormat p_sourceFormat,
+            NLS::Render::ImportedScene& p_outScene,
+            std::vector<ParsedMeshData>* geometry = nullptr);
 
-		NLS::Render::ImportedScene m_lastImportedScene;
+        NLS::Render::ImportedScene m_lastImportedScene;
 		bool m_hasImportedSceneData = false;
 	};
 }

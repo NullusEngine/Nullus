@@ -378,8 +378,7 @@ const ParsedMeshData* FindParsedMesh(
         {
             if (primitive->second < found->second.size())
                 return found->second[primitive->second];
-            if (!found->second.empty())
-                return found->second.front();
+            return nullptr;
         }
     }
 
@@ -391,6 +390,38 @@ const ParsedMeshData* FindParsedMesh(
     if (meshes.size() == 1u)
         return &meshes.front();
     return nullptr;
+}
+
+bool AssembleMesh(const std::vector<const ParsedMeshData*>& parts, NLS::Render::MeshArtifactData& mesh)
+{
+    if (parts.empty() || parts.size() > 65536u)
+        return false;
+    size_t vertexCount = 0;
+    size_t indexCount = 0;
+    for (const auto* part : parts)
+    {
+        if (!part || part->vertices.size() > UINT32_MAX - vertexCount || part->indices.size() > UINT32_MAX - indexCount || (parts.size() > 1 && (part->indices.empty() || part->indices.size() % 3u != 0)))
+            return false;
+        vertexCount += part->vertices.size();
+        indexCount += part->indices.size();
+    }
+    mesh.vertices.reserve(vertexCount);
+    mesh.indices.reserve(indexCount);
+    mesh.materialIndex = parts.size() == 1u ? parts.front()->materialIndex : 0u;
+    for (const auto* part : parts)
+    {
+        const auto offset = static_cast<uint32_t>(mesh.vertices.size());
+        if (parts.size() > 1u)
+            mesh.subMeshes.push_back({static_cast<uint32_t>(mesh.indices.size()), static_cast<uint32_t>(part->indices.size()), static_cast<uint32_t>(mesh.subMeshes.size()), part->materialIndex});
+        mesh.vertices.insert(mesh.vertices.end(), part->vertices.begin(), part->vertices.end());
+        for (const auto index : part->indices)
+        {
+            if (index >= part->vertices.size())
+                return false;
+            mesh.indices.push_back(offset + index);
+        }
+    }
+    return true;
 }
 
 int Base64Value(const char character)
@@ -849,6 +880,26 @@ bool CookModelAsset(
     // Authored LOD meshes (Rock_LOD0/Rock_LOD1/...) merge into the LOD0
     // artifact when importMeshLODs is on, matching the editor importer's
     // grouping. Runs after identity stabilization so keys are stable.
+    std::unordered_map<std::string, std::vector<const ParsedMeshData*>> meshesByKey;
+    for (size_t index = 0u; index < meshes.size(); ++index)
+    {
+        const auto key = meshes[index].sourceKey.empty() ? "parser/mesh/" + std::to_string(index) : meshes[index].sourceKey;
+        const auto primitive = NLS::Render::ParsePrimitiveMeshSourceKey(key);
+        const auto baseKey = primitive ? primitive->first : key;
+        const auto stable = parserMeshKeys.find(baseKey);
+        auto& bucket = meshesByKey[stable == parserMeshKeys.end() ? baseKey : stable->second];
+        if (primitive)
+        {
+            if (bucket.size() <= primitive->second)
+                bucket.resize(primitive->second + 1u, nullptr);
+            bucket[primitive->second] = &meshes[index];
+        }
+        else
+        {
+            bucket.push_back(&meshes[index]);
+        }
+    }
+
     std::unordered_map<std::string, std::vector<NLS::Render::StaticMeshSourceModel>>
         authoredLODSourceModels;
     if (scene.importSettings.importMeshLODs)
@@ -898,26 +949,12 @@ bool CookModelAsset(
                     break;
 
                 NLS::Render::MeshArtifactData merged;
-                bool foundAny = false;
-                for (const auto& parsedMesh : meshes)
+                const auto parts = meshesByKey.find(level->second->sourceKey);
+                if (parts == meshesByKey.end() || !AssembleMesh(parts->second, merged))
                 {
-                    const auto primitive = NLS::Render::ParsePrimitiveMeshSourceKey(parsedMesh.sourceKey);
-                    const auto baseKey = primitive ? primitive->first : parsedMesh.sourceKey;
-                    const auto stableKey = parserMeshKeys.find(baseKey);
-                    const auto& resolvedKey = stableKey == parserMeshKeys.end() ? baseKey : stableKey->second;
-                    if (resolvedKey != level->second->sourceKey)
-                        continue;
-                    foundAny = true;
-                    const auto vertexOffset = static_cast<uint32_t>(merged.vertices.size());
-                    merged.vertices.insert(
-                        merged.vertices.end(), parsedMesh.vertices.begin(), parsedMesh.vertices.end());
-                    merged.indices.reserve(merged.indices.size() + parsedMesh.indices.size());
-                    for (const auto index : parsedMesh.indices)
-                        merged.indices.push_back(vertexOffset + index);
-                    merged.materialIndex = parsedMesh.materialIndex;
+                    error = "invalid authored LOD geometry for '" + level->second->sourceKey + "'";
+                    return false;
                 }
-                if (!foundAny)
-                    break;
                 sourceModels.push_back({
                     NLS::Render::StaticMeshLODSourceKind::Authored,
                     std::ldexp(1.0f, -static_cast<int>(lodIndex)),
@@ -1575,31 +1612,6 @@ bool CookModelAsset(
         }
     }
 
-    // Mesh sub-assets. Primitive parsed meshes (glTF JSON reader keys like
-    // "mesh/0/primitive/1") are bucketed under the stable mesh identity in
-    // primitive order so FindParsedMesh can resolve both forms.
-    std::unordered_map<std::string, std::vector<const ParsedMeshData*>> meshesByKey;
-    for (size_t index = 0u; index < meshes.size(); ++index)
-    {
-        const auto key = meshes[index].sourceKey.empty()
-            ? "parser/mesh/" + std::to_string(index)
-            : meshes[index].sourceKey;
-        const auto primitive = NLS::Render::ParsePrimitiveMeshSourceKey(key);
-        const auto baseKey = primitive ? primitive->first : key;
-        const auto stable = parserMeshKeys.find(baseKey);
-        auto& bucket = meshesByKey[stable == parserMeshKeys.end() ? baseKey : stable->second];
-        if (primitive)
-        {
-            if (bucket.size() <= primitive->second)
-                bucket.resize(primitive->second + 1u, nullptr);
-            bucket[primitive->second] = &meshes[index];
-        }
-        else
-        {
-            bucket.push_back(&meshes[index]);
-        }
-    }
-
     std::map<std::string,NLS::Render::MeshArtifactData> distanceFieldMeshes;
     const auto fieldSettings=NLS::Render::ReadDistanceFieldBuildSettings(meta.settings,options.projectRoot);
     for (const auto& subAsset : subAssets)
@@ -1607,17 +1619,14 @@ bool CookModelAsset(
         if (subAsset.type != ImportedSceneSubAssetType::Mesh)
             continue;
 
-        const auto* parsed = FindParsedMesh(meshesByKey, meshes, subAsset.sourceKey);
-        if (parsed == nullptr)
+        NLS::Render::MeshArtifactData mesh;
+        const auto parts = meshesByKey.find(subAsset.sourceKey);
+        const auto* single = parts == meshesByKey.end() ? FindParsedMesh(meshesByKey, meshes, subAsset.sourceKey) : nullptr;
+        if (!(single ? AssembleMesh({single}, mesh) : parts != meshesByKey.end() && AssembleMesh(parts->second, mesh)))
         {
-            error = "the model mesh sub-asset '" + subAsset.key + "' has no matching parsed mesh";
+            error = "the model mesh sub-asset '" + subAsset.key + "' has missing or invalid geometry";
             return false;
         }
-
-        NLS::Render::MeshArtifactData mesh;
-        mesh.vertices = parsed->vertices;
-        mesh.indices = parsed->indices;
-        mesh.materialIndex = parsed->materialIndex;
         std::vector<uint8_t> bytes;
         if (!mesh.vertices.empty() && !mesh.indices.empty())
         {

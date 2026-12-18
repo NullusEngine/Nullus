@@ -5754,7 +5754,8 @@ namespace NLS::Render
                         pending.request.indices,
                         pending.request.materialIndex,
                         Render::MeshBufferUploadMode::GpuOnly,
-                        pending.request.boundingSphere);
+                        pending.request.boundingSphere,
+                        pending.request.subMeshes);
                     if (completed.mesh != nullptr && !pending.request.lodResources.empty())
                     {
                         std::vector<std::unique_ptr<Render::Mesh>> lodMeshes;
@@ -5763,8 +5764,7 @@ namespace NLS::Render
                         for (const auto& lod : pending.request.lodResources)
                         {
                             lodMeshes.push_back(std::make_unique<Render::Mesh>(
-                                lod.vertices, lod.indices, lod.materialIndex,
-                                Render::MeshBufferUploadMode::GpuOnly, lod.boundingSphere));
+                                lod.vertices, lod.indices, lod.materialIndex, Render::MeshBufferUploadMode::GpuOnly, lod.boundingSphere, lod.subMeshes));
                             screenSizes.push_back(lod.screenSize);
                         }
                         completed.mesh->SetLODResources(

@@ -3072,7 +3072,7 @@ NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, GeneratedM
     EXPECT_EQ(proxyFilter->GetModelPath(), "Library/Artifacts/HLOD/7db0044a982d2592b1d91c8f16b54d922af06b2e0643dbe3552a02027ec3e8ff");
 }
 
-NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, GeneratedModelPrefabSplitsMultiPrimitiveMeshIntoPrimitiveRenderers)
+TEST(AssetPrefabBehaviorTests, GeneratedModelPrefabPreservesMultiPrimitiveMeshAndSlotOrder)
 {
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
@@ -3087,7 +3087,9 @@ NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, GeneratedM
     NLS::Render::ImportedSceneNamedRecord mesh;
     mesh.sourceKey = "mesh/body";
     mesh.name = "BodyMesh";
-    mesh.primitiveCount = 2u;
+    mesh.primitiveCount = 4u;
+    mesh.primitives.push_back(secondPrimitive);
+    mesh.primitives.push_back({});
     mesh.primitives.push_back(std::move(firstPrimitive));
     mesh.primitives.push_back(std::move(secondPrimitive));
     scene.meshes.push_back(std::move(mesh));
@@ -3096,24 +3098,13 @@ NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, GeneratedM
 
     NLS::Core::ArtifactManifest manifest;
     manifest.sourceAssetId = scene.sourceAssetId;
-    manifest.subAssets.push_back({
-        NLS::Core::AssetId(NLS::Guid::Parse("35353535-3535-4535-8535-353535353535")),
-        "mesh:mesh/body/primitive/0",
-        NLS::Core::ArtifactType::Mesh,
-        "mesh",
-        "editor-windows",
-        "Library/Artifacts/Multi/meshes/dfbb52541534973df96223ed3b893b0730a390e524ff176c54cb15009f4d424a",
-        "mesh-hash-0"
-    });
-    manifest.subAssets.push_back({
-        NLS::Core::AssetId(NLS::Guid::Parse("36363636-3636-4636-8636-363636363636")),
-        "mesh:mesh/body/primitive/1",
-        NLS::Core::ArtifactType::Mesh,
-        "mesh",
-        "editor-windows",
-        "Library/Artifacts/Multi/meshes/c2a4c16613ac54d03e2b727948c7e9adc06569346e97749ccddea49d55f0f58b",
-        "mesh-hash-1"
-    });
+    manifest.subAssets.push_back({NLS::Core::AssetId(NLS::Guid::Parse("35353535-3535-4535-8535-353535353535")),
+                                  "mesh:mesh/body",
+                                  NLS::Core::ArtifactType::Mesh,
+                                  "mesh",
+                                  "editor-windows",
+                                  "Library/Artifacts/Multi/meshes/dfbb52541534973df96223ed3b893b0730a390e524ff176c54cb15009f4d424a",
+                                  "mesh-hash-0"});
     manifest.subAssets.push_back({
         NLS::Core::AssetId(NLS::Guid::Parse("37373737-3737-4737-8737-373737373737")),
         "material:parser/material/0",
@@ -3142,50 +3133,23 @@ NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, GeneratedM
 
     const auto* body = FindRecord(result.artifact.graph, "Body", "NLS::Engine::GameObject");
     ASSERT_NE(body, nullptr);
-    EXPECT_EQ(FindRecord(result.artifact.graph, "Body MeshFilter", "NLS::Engine::MeshFilter"), nullptr);
-    EXPECT_EQ(FindRecord(result.artifact.graph, "Body MeshRenderer", "NLS::Engine::MeshRenderer"), nullptr);
-
-    const auto* firstMeshFilter = FindRecord(
-        result.artifact.graph,
-        "Body Primitive 0 MeshFilter",
-        "NLS::Engine::MeshFilter");
-    ASSERT_NE(firstMeshFilter, nullptr);
-    const auto* firstMesh = FindProperty(*firstMeshFilter, "mesh");
-    ASSERT_NE(firstMesh, nullptr);
-    EXPECT_EQ(firstMesh->value.GetObjectReference().filePath, "mesh:mesh/body/primitive/0");
-
-    const auto* firstMeshRenderer = FindRecord(
-        result.artifact.graph,
-        "Body Primitive 0 MeshRenderer",
-        "NLS::Engine::MeshRenderer");
-    ASSERT_NE(firstMeshRenderer, nullptr);
-    const auto* firstMaterials = FindProperty(*firstMeshRenderer, "materials");
-    ASSERT_NE(firstMaterials, nullptr);
-    ASSERT_EQ(firstMaterials->value.GetArray().size(), 1u);
-    EXPECT_EQ(firstMaterials->value.GetArray()[0].GetObjectReference().filePath, "material:parser/material/0");
-
-    const auto* secondMeshFilter = FindRecord(
-        result.artifact.graph,
-        "Body Primitive 1 MeshFilter",
-        "NLS::Engine::MeshFilter");
-    ASSERT_NE(secondMeshFilter, nullptr);
-    const auto* secondMesh = FindProperty(*secondMeshFilter, "mesh");
-    ASSERT_NE(secondMesh, nullptr);
-    EXPECT_EQ(secondMesh->value.GetObjectReference().filePath, "mesh:mesh/body/primitive/1");
-
-    const auto* secondMeshRenderer = FindRecord(
-        result.artifact.graph,
-        "Body Primitive 1 MeshRenderer",
-        "NLS::Engine::MeshRenderer");
-    ASSERT_NE(secondMeshRenderer, nullptr);
-    const auto* secondMaterials = FindProperty(*secondMeshRenderer, "materials");
-    ASSERT_NE(secondMaterials, nullptr);
-    ASSERT_EQ(secondMaterials->value.GetArray().size(), 2u);
-    EXPECT_FALSE(secondMaterials->value.GetArray()[0].GetObjectReference().IsValid());
-    EXPECT_EQ(secondMaterials->value.GetArray()[1].GetObjectReference().filePath, "material:parser/material/1");
-
-    EXPECT_TRUE(ContainsResolvedAsset(result.artifact.resolvedAssets, "Mesh", "mesh:mesh/body/primitive/0"));
-    EXPECT_TRUE(ContainsResolvedAsset(result.artifact.resolvedAssets, "Mesh", "mesh:mesh/body/primitive/1"));
+    EXPECT_EQ(FindRecord(result.artifact.graph, "Body Primitive 0", "NLS::Engine::GameObject"), nullptr);
+    const auto* filter = FindRecord(result.artifact.graph, "Body MeshFilter", "NLS::Engine::MeshFilter");
+    ASSERT_NE(filter, nullptr);
+    const auto* meshRef = FindProperty(*filter, "mesh");
+    ASSERT_NE(meshRef, nullptr);
+    EXPECT_EQ(meshRef->value.GetObjectReference().filePath, "mesh:mesh/body");
+    const auto* renderer = FindRecord(result.artifact.graph, "Body MeshRenderer", "NLS::Engine::MeshRenderer");
+    ASSERT_NE(renderer, nullptr);
+    const auto* materials = FindProperty(*renderer, "materials");
+    ASSERT_NE(materials, nullptr);
+    const auto& slots = materials->value.GetArray();
+    ASSERT_EQ(slots.size(), 4u);
+    EXPECT_EQ(slots[0].GetObjectReference().filePath, "material:parser/material/1");
+    EXPECT_FALSE(slots[1].GetObjectReference().IsValid());
+    EXPECT_EQ(slots[2].GetObjectReference().filePath, "material:parser/material/0");
+    EXPECT_EQ(slots[3].GetObjectReference().filePath, "material:parser/material/1");
+    EXPECT_TRUE(ContainsResolvedAsset(result.artifact.resolvedAssets, "Mesh", "mesh:mesh/body"));
 }
 
 NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, DeferredAssetResolutionIgnoresLegacyStringMaterialPaths)

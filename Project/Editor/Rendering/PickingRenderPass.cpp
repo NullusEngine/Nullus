@@ -1010,46 +1010,51 @@ void PickingRenderPass::CapturePickableModels(
             continue;
 
         auto* meshFilter = actor.GetComponent<Engine::MeshFilter>();
-        auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
-        if (mesh == nullptr)
+        auto* model = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
+        if (model == nullptr)
             continue;
 
-        const auto* materials = &modelRenderer->ResolveMaterials();
+        const auto& materials = modelRenderer->ResolveMaterials();
         const auto& modelMatrix = actor.GetTransform()->GetWorldMatrix();
         PreparePickingMaterial(RegisterPickableGameObject(actor), m_gameObjectPickingMaterial);
 
-        auto stateMask = m_gameObjectPickingMaterial.GenerateStateMask();
-        if (materials && mesh->GetMaterialIndex() < materials->size())
+        for (size_t i = 0; i < model->GetSubMeshCount(); ++i)
         {
-            if (auto material = materials->at(mesh->GetMaterialIndex()); material && material->IsValid())
-                stateMask = material->GenerateStateMask();
-        }
+            const auto section = model->GetSubMeshView(i);
+            auto* mesh = section ? section.get() : model;
+            const auto slot = mesh->GetMaterialIndex();
+            auto* sourceMaterial = slot < materials.size() ? materials[slot] : nullptr;
+            auto stateMask = sourceMaterial && sourceMaterial->IsValid() ? sourceMaterial->GenerateStateMask() : m_gameObjectPickingMaterial.GenerateStateMask();
+            NLS::Render::Drawable drawable;
+            drawable.mesh = mesh;
+            auto* shader = sourceMaterial ? sourceMaterial->ResolveShaderForLightMode("Picking") : nullptr;
+            auto picking = shader ? sourceMaterial->CreateDynamicCopy() : nullptr;
+            if (picking)
+            {
+                picking->SetShader(shader);
+                PreparePickingMaterial(RegisterPickableGameObject(actor), *picking);
+            }
+            drawable.material = picking ? picking.get() : &m_gameObjectPickingMaterial;
+            drawable.stateMask = stateMask;
+            Engine::EngineDrawableDescriptor descriptor;
+            descriptor.modelMatrix = modelMatrix;
+            descriptor.requiresImmutableObjectBinding = true;
+            drawable.AddDescriptor(std::move(descriptor));
 
-        NLS::Render::Drawable drawable;
-        drawable.mesh = mesh;
-        auto* sourceMaterial=materials && mesh->GetMaterialIndex()<materials->size()?materials->at(mesh->GetMaterialIndex()):nullptr;
-        auto* shader=sourceMaterial?sourceMaterial->ResolveShaderForLightMode("Picking"):nullptr;
-        auto picking=shader?sourceMaterial->CreateDynamicCopy():nullptr;
-        if(picking){picking->SetShader(shader);PreparePickingMaterial(RegisterPickableGameObject(actor),*picking);}
-        drawable.material = picking?picking.get():&m_gameObjectPickingMaterial;
-        drawable.stateMask = stateMask;
-        Engine::EngineDrawableDescriptor descriptor;
-        descriptor.modelMatrix = modelMatrix;
-        descriptor.requiresImmutableObjectBinding = true;
-        drawable.AddDescriptor(std::move(descriptor));
+            NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
+            unculledOverrides.culling = false;
+            unculledOverrides.wireframe = false;
 
-        NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
-        unculledOverrides.culling = false;
-        unculledOverrides.wireframe = false;
-
-        NLS::Render::RecordedDrawCommandInput drawCommand;
-        if (m_renderer.CaptureRecordedDrawCommand(
-            drawable,
-            unculledOverrides,
-            NLS::Render::EComparaisonAlgorithm::LESS,
-            picking?"Picking":"Forward",drawCommand))
-        {
-            outDrawCommands.push_back(std::move(drawCommand));
+            NLS::Render::RecordedDrawCommandInput drawCommand;
+            if (m_renderer.CaptureRecordedDrawCommand(
+                    drawable,
+                    unculledOverrides,
+                    NLS::Render::EComparaisonAlgorithm::LESS,
+                    picking ? "Picking" : "Forward",
+                    drawCommand))
+            {
+                outDrawCommands.push_back(std::move(drawCommand));
+            }
         }
     }
 }
@@ -1109,36 +1114,29 @@ void PickingRenderPass::DrawPickableModels(
 		if (actor.IsActive() && !IsSceneObjectHidden(m_renderer, actor.GetInstanceID()))
 		{
             auto* meshFilter = actor.GetComponent<Engine::MeshFilter>();
-            if (auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr)
-			{
-                const auto* materials = &modelRenderer->ResolveMaterials();
-					const auto& modelMatrix = actor.GetTransform()->GetWorldMatrix();
+            if (auto* model = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr)
+            {
+                const auto& materials = modelRenderer->ResolveMaterials();
+                const auto& modelMatrix = actor.GetTransform()->GetWorldMatrix();
+                PreparePickingMaterial(RegisterPickableGameObject(actor), m_gameObjectPickingMaterial);
 
-					PreparePickingMaterial(RegisterPickableGameObject(actor), m_gameObjectPickingMaterial);
-
-					auto stateMask = m_gameObjectPickingMaterial.GenerateStateMask();
-
-					// Override the state mask to use the material state mask (if this one is valid)
-					if (materials && mesh->GetMaterialIndex() < materials->size())
-					{
-                        if (auto material = materials->at(mesh->GetMaterialIndex()); material && material->IsValid())
-						    stateMask = material->GenerateStateMask();
-					}
-
-					NLS::Render::Drawable drawable;
-					drawable.mesh = mesh;
-					drawable.material = &m_gameObjectPickingMaterial;
-					drawable.stateMask = stateMask;
-
-					drawable.AddDescriptor<Engine::EngineDrawableDescriptor>({
-						modelMatrix
-					});
-
-					NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
-					unculledOverrides.culling = false;
-					m_renderer.DrawEntity(drawable, unculledOverrides);
-			}
-		}
+                for (size_t i = 0; i < model->GetSubMeshCount(); ++i)
+                {
+                    const auto section = model->GetSubMeshView(i);
+                    auto* mesh = section ? section.get() : model;
+                    const auto slot = mesh->GetMaterialIndex();
+                    auto* material = slot < materials.size() ? materials[slot] : nullptr;
+                    NLS::Render::Drawable drawable;
+                    drawable.mesh = mesh;
+                    drawable.material = &m_gameObjectPickingMaterial;
+                    drawable.stateMask = material && material->IsValid() ? material->GenerateStateMask() : m_gameObjectPickingMaterial.GenerateStateMask();
+                    drawable.AddDescriptor<Engine::EngineDrawableDescriptor>({modelMatrix});
+                    NLS::Render::MaterialPipelineStateOverrides overrides;
+                    overrides.culling = false;
+                    m_renderer.DrawEntity(drawable, overrides);
+                }
+            }
+        }
 	}
 }
 

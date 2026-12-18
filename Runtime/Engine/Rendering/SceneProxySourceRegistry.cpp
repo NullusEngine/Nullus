@@ -324,6 +324,7 @@ namespace NLS::Engine
             const PrimitiveStamp& stamp,
             const MeshRenderer& meshRenderer,
             const MeshFilter* meshFilter,
+            const std::shared_ptr<NLS::Render::Mesh>& sectionView,
             const std::string& ownerToken)
         {
             payload.kind = SceneProxyKind::Primitive;
@@ -339,7 +340,10 @@ namespace NLS::Engine
                 stamp.material,
                 meshFilter != nullptr ? meshFilter->GetModelPath() : std::string {});
             payload.resources.hasExplicitMaterialPath = stamp.hasExplicitMaterialPath;
-            if(meshFilter)payload.resources.transientMeshOwner=meshFilter->GetResolvedTransientMesh();
+            if (sectionView)
+                payload.resources.transientMeshOwner = sectionView;
+            else if (meshFilter)
+                payload.resources.transientMeshOwner = meshFilter->GetResolvedTransientMesh();
             payload.resources.materialResolved = stamp.materialResolved;
             payload.resources.requestedMaterialPath = stamp.requestedMaterialPath;
             payload.resources.requestedMaterialInstanceId = stamp.requestedMaterialInstanceId;
@@ -383,6 +387,22 @@ namespace NLS::Engine
             [[nodiscard]] bool operator==(const CollectionStamp& other) const noexcept = default;
         };
 
+        struct PrimitiveKey
+        {
+            const MeshRenderer* renderer;
+            size_t section;
+
+            bool operator==(const PrimitiveKey&) const = default;
+        };
+
+        struct PrimitiveHash
+        {
+            size_t operator()(const PrimitiveKey& key) const noexcept
+            {
+                return std::hash<const void*>{}(key.renderer) ^ (key.section * 0x9e3779b9u);
+            }
+        };
+
         struct PrimitiveEntry
         {
             SceneProxyHandle handle;
@@ -406,7 +426,7 @@ namespace NLS::Engine
 
         uint64_t sceneId = 0u;
         uint32_t nextProxyIndex = 0u;
-        std::unordered_map<const void*, PrimitiveEntry> primitives;
+        std::unordered_map<PrimitiveKey, PrimitiveEntry, PrimitiveHash> primitives;
         std::unordered_map<const void*, LightEntry> lights;
         std::unordered_map<const void*, SkyBoxEntry> skyboxes;
         std::unordered_map<const void*, std::shared_ptr<const SpriteRenderProxy>> sprites;
@@ -536,7 +556,7 @@ namespace NLS::Engine
 
         const auto& fastAccess = scene.GetFastAccessComponents();
         SortingGroupCaptureContext sortingGroups(collectionStamp.sortingLayers);
-        std::unordered_set<const void*> livePrimitives;
+        std::unordered_set<Impl::PrimitiveKey, Impl::PrimitiveHash> livePrimitives;
         std::unordered_set<const void*> liveLights;
         std::unordered_set<const void*> liveSkyBoxes;
         livePrimitives.reserve(fastAccess.modelRenderers.size());
@@ -554,111 +574,106 @@ namespace NLS::Engine
             if (meshRenderer == nullptr)
                 continue;
 
-            livePrimitives.insert(meshRenderer);
             auto* owner = meshRenderer->gameobject();
             if (owner == nullptr || !owner->IsAlive() || meshRenderer->IsTransientRenderingSuppressed())
-            {
-                const auto found = m_impl->primitives.find(meshRenderer);
-                if (found != m_impl->primitives.end())
-                {
-                    batch.commands.push_back({ SceneProxyCommandKind::Remove, found->second.handle });
-                    m_impl->primitives.erase(found);
-                }
                 continue;
-            }
 
             auto* meshFilter = owner->GetComponent<MeshFilter>();
-            auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
+            auto* model = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
             const auto materialPaths = meshRenderer->GetMaterialPaths();
-            const size_t materialIndex = mesh != nullptr ? mesh->GetMaterialIndex() : 0u;
-            const bool hasExplicitMaterialPath =
-                materialIndex < materialPaths.size() &&
-                !materialPaths[materialIndex].empty();
-            const std::string requestedMaterialPath = hasExplicitMaterialPath
-                ? materialPaths[materialIndex]
-                : std::string {};
-            auto* material = options.overrideMaterial;
-            if (material == nullptr && mesh != nullptr)
-                material = meshRenderer->ResolveMaterialAtIndex(mesh->GetMaterialIndex());
-            const uint64_t requestedMaterialInstanceId =
-                material != nullptr ? material->GetInstanceId() : 0u;
-            const bool materialResolved = material != nullptr && material->IsValid();
-            if (!materialResolved && hasExplicitMaterialPath &&
-                !options.allowDefaultMaterialForUnresolvedExplicitMaterials)
-            {
-                material = nullptr;
-            }
-            else if (!materialResolved)
-                material = options.defaultMaterial;
-
-            PrimitiveStamp stamp;
-            stamp.ownerInstanceId = static_cast<uint64_t>(owner->GetInstanceID());
-            stamp.parentInstanceId = owner->GetParent() != nullptr
-                ? static_cast<uint64_t>(owner->GetParent()->GetInstanceID())
-                : 0u;
-            stamp.ownerRenderRevision = owner->GetRenderStateRevision();
-            stamp.meshFilterRevision = meshFilter != nullptr ? meshFilter->GetRenderRevision() : 0u;
-            stamp.meshRendererRevision = meshRenderer->GetRenderRevision();
-            stamp.meshContentRevision = mesh != nullptr ? mesh->GetContentRevision() : 0u;
-            CaptureMaterialRevisions(stamp, material);
-            stamp.mesh = mesh;
-            stamp.material = material;
-            stamp.hasExplicitMaterialPath = hasExplicitMaterialPath;
-            stamp.materialResolved = materialResolved;
-            stamp.requestedMaterialPath = requestedMaterialPath;
-            stamp.requestedMaterialInstanceId = requestedMaterialInstanceId;
-            stamp.sourceObjectKey = owner->GetSourceObjectKey();
-            stamp.sortingGroups=sortingGroups.Capture(*owner);
             const auto hlodScope = ResolveHLODScope(*owner);
-            stamp.hlodScopeRootInstanceId = hlodScope.rootInstanceId;
-            stamp.hlodScopeMetadata = hlodScope.metadata;
-            stamp.layer = static_cast<uint32_t>(std::clamp(owner->GetLayer(), 0, 31));
-            stamp.frustumBehaviour = static_cast<uint8_t>(meshRenderer->GetFrustumBehaviour());
-            stamp.ownerAlive = owner->IsAlive();
-            stamp.ownerActive = owner->IsActive();
-            stamp.transientRenderingSuppressed = meshRenderer->IsTransientRenderingSuppressed();
-
-            const auto found = m_impl->primitives.find(meshRenderer);
-            if (found == m_impl->primitives.end())
+            const auto sectionCount = model ? model->GetSubMeshCount() : 1u;
+            for (size_t section = 0; section < sectionCount; ++section)
             {
-                const auto handle = m_impl->AllocateHandle();
-                const auto ownerToken = makeOwnerToken(handle);
+                const Impl::PrimitiveKey key{meshRenderer, section};
+                livePrimitives.insert(key);
+                auto sectionView = model ? model->GetSubMeshView(section) : nullptr;
+                auto* mesh = sectionView ? sectionView.get() : model;
+                const size_t materialIndex = mesh != nullptr ? mesh->GetMaterialIndex() : 0u;
+                const bool hasExplicitMaterialPath = materialIndex < materialPaths.size() && !materialPaths[materialIndex].empty();
+                const std::string requestedMaterialPath = hasExplicitMaterialPath ? materialPaths[materialIndex] : std::string{};
+                auto* material = options.overrideMaterial;
+                if (material == nullptr && mesh != nullptr)
+                    material = meshRenderer->ResolveMaterialAtIndex(mesh->GetMaterialIndex());
+                const uint64_t requestedMaterialInstanceId = material != nullptr ? material->GetInstanceId() : 0u;
+                const bool materialResolved = material != nullptr && material->IsValid();
+                if (!materialResolved && hasExplicitMaterialPath && !options.allowDefaultMaterialForUnresolvedExplicitMaterials)
+                {
+                    material = nullptr;
+                }
+                else if (!materialResolved)
+                    material = options.defaultMaterial;
+
+                PrimitiveStamp stamp;
+                stamp.ownerInstanceId = static_cast<uint64_t>(owner->GetInstanceID());
+                stamp.parentInstanceId = owner->GetParent() != nullptr ? static_cast<uint64_t>(owner->GetParent()->GetInstanceID()) : 0u;
+                stamp.ownerRenderRevision = owner->GetRenderStateRevision();
+                stamp.meshFilterRevision = meshFilter != nullptr ? meshFilter->GetRenderRevision() : 0u;
+                stamp.meshRendererRevision = meshRenderer->GetRenderRevision();
+                stamp.meshContentRevision = model != nullptr ? model->GetContentRevision() : 0u;
+                CaptureMaterialRevisions(stamp, material);
+                stamp.mesh = mesh;
+                stamp.material = material;
+                stamp.hasExplicitMaterialPath = hasExplicitMaterialPath;
+                stamp.materialResolved = materialResolved;
+                stamp.requestedMaterialPath = requestedMaterialPath;
+                stamp.requestedMaterialInstanceId = requestedMaterialInstanceId;
+                stamp.sourceObjectKey = owner->GetSourceObjectKey();
+                if (sectionView && !stamp.sourceObjectKey.empty() && !hlodScope.metadata.empty())
+                    stamp.sourceObjectKey += ":primitive:" + std::to_string(section);
+                stamp.sortingGroups = sortingGroups.Capture(*owner);
+                stamp.hlodScopeRootInstanceId = hlodScope.rootInstanceId;
+                stamp.hlodScopeMetadata = hlodScope.metadata;
+                stamp.layer = static_cast<uint32_t>(std::clamp(owner->GetLayer(), 0, 31));
+                stamp.frustumBehaviour = static_cast<uint8_t>(meshRenderer->GetFrustumBehaviour());
+                stamp.ownerAlive = owner->IsAlive();
+                stamp.ownerActive = owner->IsActive();
+                stamp.transientRenderingSuppressed = meshRenderer->IsTransientRenderingSuppressed();
+
+                const auto found = m_impl->primitives.find(key);
+                if (found == m_impl->primitives.end())
+                {
+                    const auto handle = m_impl->AllocateHandle();
+                    const auto ownerToken = makeOwnerToken(handle);
+                    SceneProxyPayload payload;
+                    PopulatePrimitivePayload(
+                        payload,
+                        stamp,
+                        *meshRenderer,
+                        meshFilter,
+                        sectionView,
+                        ownerToken);
+
+                    const auto transform = BuildTransformStamp(*owner);
+                    batch.commands.push_back({SceneProxyCommandKind::Add, handle, std::move(payload), ToProxyTransform(transform)});
+                    m_impl->primitives.emplace(key, Impl::PrimitiveEntry{handle, transform, stamp});
+                    continue;
+                }
+
+                const auto transform = BuildTransformStamp(*owner, &found->second.transform);
+                if (found->second.stamp.PayloadEquals(stamp))
+                {
+                    if (!(found->second.transform == transform))
+                    {
+                        batch.commands.push_back({SceneProxyCommandKind::UpdateTransform, found->second.handle, {}, ToProxyTransform(transform)});
+                        found->second.transform = transform;
+                    }
+                    continue;
+                }
+
+                const auto ownerToken = makeOwnerToken(found->second.handle);
                 SceneProxyPayload payload;
                 PopulatePrimitivePayload(
                     payload,
                     stamp,
                     *meshRenderer,
                     meshFilter,
+                    sectionView,
                     ownerToken);
-
-                const auto transform = BuildTransformStamp(*owner);
-                batch.commands.push_back({ SceneProxyCommandKind::Add, handle, std::move(payload), ToProxyTransform(transform) });
-                m_impl->primitives.emplace(meshRenderer, Impl::PrimitiveEntry { handle, transform, stamp });
-                continue;
+                batch.commands.push_back({SceneProxyCommandKind::UpdatePayload, found->second.handle, std::move(payload), ToProxyTransform(transform)});
+                found->second.stamp = stamp;
+                found->second.transform = transform;
             }
-
-            const auto transform = BuildTransformStamp(*owner, &found->second.transform);
-            if (found->second.stamp.PayloadEquals(stamp))
-            {
-                if (!(found->second.transform == transform))
-                {
-                    batch.commands.push_back({ SceneProxyCommandKind::UpdateTransform, found->second.handle, {}, ToProxyTransform(transform) });
-                    found->second.transform = transform;
-                }
-                continue;
-            }
-
-            const auto ownerToken = makeOwnerToken(found->second.handle);
-            SceneProxyPayload payload;
-            PopulatePrimitivePayload(
-                payload,
-                stamp,
-                *meshRenderer,
-                meshFilter,
-                ownerToken);
-            batch.commands.push_back({ SceneProxyCommandKind::UpdatePayload, found->second.handle, std::move(payload), ToProxyTransform(transform) });
-            found->second.stamp = stamp;
-            found->second.transform = transform;
         }
 
         for (auto* light : fastAccess.lights)

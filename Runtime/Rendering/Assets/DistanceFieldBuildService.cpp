@@ -21,10 +21,35 @@ std::string Digest(std::string_view text)
 Json SourceJson(const DistanceFieldSourceDescription& source)
 {
     Json j; j["version"]=1; j["meshes"]=Json::array();j["groups"]=Json::array();
-    for(const auto& m:source.meshes)j["meshes"].push_back({{"key",m.key},{"logical",m.logicalKey},{"geometry",m.geometryIdentity},{"participates",m.participates}});
+    for (const auto& m : source.meshes)
+    {
+        j["meshes"].push_back({{"key", m.key}, {"logical", m.logicalKey}, {"geometry", m.geometryIdentity}, {"participates", m.participates}});
+        if (!m.sections.empty())
+            j["meshes"].back()["sections"] = m.sections;
+    }
     for(const auto& g:source.groups)j["groups"].push_back({{"key",g.key},{"geometry",g.geometryIdentity},{"members",g.members}});
     return j;
 }
+bool SelectSections(MeshArtifactData& mesh, const std::vector<uint32_t>& sections)
+{
+    if (!ValidSubMeshRanges(mesh.subMeshes, static_cast<uint32_t>(mesh.indices.size())))
+        return false;
+    size_t count = 0;
+    for (const auto ordinal : sections)
+    {
+        if (ordinal >= mesh.subMeshes.size())
+            return false;
+        const auto& part = mesh.subMeshes[ordinal];
+        if (count > part.firstIndex)
+            return false;
+        for (uint32_t i = 0; i < part.indexCount; ++i)
+            mesh.indices[count++] = mesh.indices[part.firstIndex + i];
+    }
+    mesh.indices.resize(count);
+    mesh.subMeshes.clear();
+    return true;
+}
+
 void Sum(DistanceFieldBuildStats& a,const DistanceFieldBuildStats& b)
 {
     a.triangles+=b.triangles;a.builtMips+=b.builtMips;a.cachedMips+=b.cachedMips;a.bvhBuilds+=b.bvhBuilds;
@@ -96,8 +121,27 @@ DistanceFieldSourceDescription DescribeDistanceFieldSource(const ImportedScene& 
         const auto primitive=ParsePrimitiveMeshSourceKey(name);const auto logical=primitive?primitive->first:name;
         const bool deformed=std::any_of(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==logical && m.morphTargetCount;}) ||
             std::any_of(scene.nodes.begin(),scene.nodes.end(),[&](const auto& n){return n.meshKey==logical && !n.skinKey.empty();});
-        const bool participates=!deformed && (mesh.materialIndex>=scene.materials.size() || scene.materials[mesh.materialIndex].alphaMode!="BLEND");
-        result.meshes.push_back({key,"mesh:"+logical,ComputeDistanceFieldGeometryIdentity({&mesh,1}),participates});
+        const auto opaque = [&](uint32_t material)
+        {
+            return material >= scene.materials.size() || scene.materials[material].alphaMode != "BLEND";
+        };
+        std::vector<uint32_t> sections;
+        for (uint32_t i = 0; i < mesh.subMeshes.size(); ++i)
+            if (opaque(mesh.subMeshes[i].sourceMaterialIndex))
+                sections.push_back(i);
+        const bool participates = !deformed && (mesh.subMeshes.empty() ? opaque(mesh.materialIndex) : !sections.empty());
+        if (!participates || sections.size() == mesh.subMeshes.size())
+            sections.clear();
+        auto geometry = [&]()
+        {
+            if (sections.empty())
+                return ComputeDistanceFieldGeometryIdentity({&mesh, 1});
+            auto selected = mesh;
+            if (!SelectSections(selected, sections))
+                return std::string{};
+            return ComputeDistanceFieldGeometryIdentity({&selected, 1});
+        }();
+        result.meshes.push_back({key, "mesh:" + logical, std::move(geometry), participates, std::move(sections)});
         if(participates && primitive){groups["mesh:"+logical].push_back(mesh);members["mesh:"+logical].push_back(key);}
     }
     for(const auto& [key,sections]:groups)result.groups.push_back({key,ComputeDistanceFieldGeometryIdentity(sections),members[key]});
@@ -125,6 +169,9 @@ std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSourcePayl
         for(const auto& m:j.at("meshes"))
         {
             DistanceFieldSourceMesh mesh{m.at("key").get<std::string>(),m.at("logical").get<std::string>(),m.at("geometry").get<std::string>(),m.at("participates").get<bool>()};
+            mesh.sections = m.value("sections", std::vector<uint32_t>{});
+            if (!std::is_sorted(mesh.sections.begin(), mesh.sections.end()) || std::adjacent_find(mesh.sections.begin(), mesh.sections.end()) != mesh.sections.end())
+                return {};
             if(mesh.key.empty() || !keys.emplace(mesh.key,mesh.participates).second)return {};
             source.meshes.push_back(std::move(mesh));
         }
@@ -169,6 +216,10 @@ DistanceFieldModelBuildResult DistanceFieldBuildService::Build(const DistanceFie
     const auto cancelled=[&]{return (cancellation && cancellation->load(std::memory_order_relaxed)) || (importCancellation && importCancellation->IsCancellationRequested());};
     if(!settings.Enabled()){result.success=true;return result;}
     if(!options.loadMesh){result.diagnostics.push_back("Distance field mesh provider is missing");return result;}
+    std::unordered_map<std::string, const std::vector<uint32_t>*> selections;
+    for (const auto& mesh : source.meshes)
+        if (!mesh.sections.empty())
+            selections.emplace(mesh.key, &mesh.sections);
     std::vector<Task> tasks;
     std::unordered_map<std::string,bool> grouped;
     for(const auto& group:source.groups)
@@ -248,6 +299,12 @@ DistanceFieldModelBuildResult DistanceFieldBuildService::Build(const DistanceFie
                     if(cancelled()){result.diagnostics.push_back("Distance field build cancelled");return result;}
                     auto mesh=options.loadMesh(key);++result.meshLoads;
                     if(!mesh){result.diagnostics.push_back("Distance field source mesh could not be loaded: "+key);return result;}
+                    const auto selection = selections.find(key);
+                    if (selection != selections.end() && !SelectSections(*mesh, *selection->second))
+                    {
+                        result.diagnostics.push_back("Invalid distance field mesh sections for " + key);
+                        return result;
+                    }
                     meshes.push_back(std::move(*mesh));
                 }
                 if(ComputeDistanceFieldGeometryIdentity(meshes)!=task.geometry)

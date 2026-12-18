@@ -1883,7 +1883,6 @@ struct PrefabPreviewResourcePlanDrawItem
     std::vector<std::string> materialLoadPaths;
     uint32_t meshVertexCount = 0u;
     uint32_t meshIndexCount = 0u;
-    uint32_t meshMaterialIndex = 0u;
     NLS::Maths::Vector3 worldBoundsCenter {};
     float worldBoundsRadius = 0.0f;
 };
@@ -2037,7 +2036,6 @@ PrefabPreviewResourcePlan BuildPrefabPreviewResourcePlan(
         {
             planned.meshVertexCount = meshHeaderIterator->second->vertexCount;
             planned.meshIndexCount = meshHeaderIterator->second->indexCount;
-            planned.meshMaterialIndex = meshHeaderIterator->second->materialIndex;
         }
         IncludePrefabPreviewProxyBounds(
             plan,
@@ -4225,6 +4223,7 @@ public:
                 auto* filter = object->GetComponent<NLS::Engine::MeshFilter>();
                 auto* renderer = object->GetComponent<NLS::Engine::MeshRenderer>();
                 filter->SetMesh(mesh);
+                result.expectedSceneDrawCount += mesh->GetSubMeshCount();
                 renderer->SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::DISABLED);
                 renderer->FillEmptySlotsWithMaterial(m_meshResources->surface);
                 IncludeBounds(combinedBounds, mesh->GetBounds());
@@ -4245,7 +4244,6 @@ public:
             return result;
         }
 
-        result.expectedSceneDrawCount = m_previewObjects.size();
         ConfigureCamera(AssetThumbnailKind::ModelPreview, BuildMeshPreviewCameraPlacement(combinedBounds), result.width, result.height);
         RenderCurrentPreviewScene(request, result);
 
@@ -6589,6 +6587,12 @@ private:
             resourcePlan.drawItems.size(),
             result.residentPreviewPartial);
         const auto& resourceState = prepared->resourcePumpState;
+        for (const auto& planned : resourcePlan.drawItems)
+        {
+            const auto resolved = resourceState.resolvedMeshes.find(planned.meshLoadPath);
+            if (resolved != resourceState.resolvedMeshes.end() && resolved->second)
+                result.expectedSceneDrawCount += resolved->second->GetSubMeshCount() - 1u;
+        }
         if (!resourceState.terminalDiagnostic.empty())
         {
             result.diagnostic = resourceState.terminalDiagnostic;

@@ -217,7 +217,10 @@ std::vector<std::string> CollectMaterialKeysForMesh(
     {
         for (const auto& primitive : mesh->primitives)
         {
-            AddMaterialKeyToSlots(scene, primitive.materialKey, materialKeys);
+            if (mesh->primitives.size() > 1u)
+                materialKeys.push_back(primitive.materialKey);
+            else
+                AddMaterialKeyToSlots(scene, primitive.materialKey, materialKeys);
         }
         return materialKeys;
     }
@@ -570,7 +573,7 @@ void AddGeneratedRecords(
     const auto* meshRecord = meshRecordIt != buildContext.meshesBySourceKey.end()
         ? meshRecordIt->second
         : nullptr;
-    const auto splitPrimitiveMesh = meshRecord != nullptr && meshRecord->primitives.size() > 1u;
+    const auto splitPrimitiveMesh = meshRecord != nullptr && NLS::Render::RequiresPrimitiveMeshAssets(scene, *meshRecord);
     const auto meshFilterId = MakeObjectId(scene, "component:" + node.sourceKey + ":mesh-filter");
     const auto meshRendererId = MakeObjectId(scene, "component:" + node.sourceKey + ":mesh-renderer");
     if (hasMesh && !splitPrimitiveMesh)
@@ -940,7 +943,7 @@ PrefabImportResult BuildGeneratedModelPrefab(
             std::string ownerKey=binding->meshNode;const auto node=std::find_if(scene.nodes.begin(),scene.nodes.end(),[&](const auto& n){return n.sourceKey==ownerKey;});
             if(node==scene.nodes.end())continue;
             const auto record=std::find_if(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==node->meshKey;});
-            if(record!=scene.meshes.end()&&record->primitives.size()>1)
+            if (record != scene.meshes.end() && NLS::Render::RequiresPrimitiveMeshAssets(scene, *record))
             {const auto end=mesh.id.rfind("/node/");const auto primitive=NLS::Render::ParsePrimitiveMeshSourceKey(mesh.id.substr(0,end));if(primitive)ownerKey+=":primitive:"+std::to_string(primitive->second);}
             const auto ownerId=MakeObjectId(scene,"node:"+ownerKey);const auto id=MakeObjectId(scene,"component:"+mesh.id+":skinned-renderer");
             const auto key="skinned-mesh:"+mesh.id;ObjectRecord renderer;renderer.id=id;renderer.localIdentifierInFile=MakeLocalIdentifierInFile(id);

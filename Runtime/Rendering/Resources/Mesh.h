@@ -12,6 +12,7 @@
 #include "Rendering/Buffers/IndexBuffer.h"
 #include "Rendering/Resources/IMesh.h"
 #include "Rendering/Geometry/Vertex.h"
+#include "Rendering/Geometry/SubMesh.h"
 #include "Rendering/Geometry/Bounds.h"
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Resources/Mesh.generated.h"
@@ -66,13 +67,23 @@ namespace NLS::Render
 			const std::vector<uint32_t>& p_indices,
 			uint32_t p_materialIndex,
 			MeshBufferUploadMode uploadMode);
-		Mesh(
-			const std::vector<Vertex>& p_vertices,
-			const std::vector<uint32_t>& p_indices,
-			uint32_t p_materialIndex,
-			MeshBufferUploadMode uploadMode,
-			const BoundingSphere& boundingSphere);
-		Mesh(const Mesh&) = delete;
+        /**
+         * @brief Create indexed geometry with precomputed bounds.
+         * @param p_vertices Vertex data for all sections.
+         * @param p_indices Triangle indices into the shared vertex buffer.
+         * @param p_materialIndex Material slot when the mesh has no explicit ranges.
+         * @param uploadMode Buffer memory usage.
+         * @param boundingSphere Local bounding sphere.
+         * @param subMeshes Optional ordered partition of the index buffer.
+         */
+        Mesh(
+            const std::vector<Vertex>& p_vertices,
+            const std::vector<uint32_t>& p_indices,
+            uint32_t p_materialIndex,
+            MeshBufferUploadMode uploadMode,
+            const BoundingSphere& boundingSphere,
+            std::span<const SubMesh> subMeshes = {});
+        Mesh(const Mesh&) = delete;
 		Mesh& operator=(const Mesh&) = delete;
 		Mesh(Mesh&&) = delete;
 		Mesh& operator=(Mesh&&) = delete;
@@ -108,7 +119,28 @@ namespace NLS::Render
 		*/
 		uint32_t GetMaterialIndex() const;
 
-		/**
+        /// @brief Count independent material draws including the implicit whole mesh.
+        /// @return Number of submeshes, at least one.
+        size_t GetSubMeshCount() const
+        {
+            return m_subMeshes.empty() ? 1u : m_subMeshes.size();
+        }
+
+        /// @brief Inspect a triangle range and its renderer material slot.
+        /// @param index Zero-based submesh index.
+        /// @return The range, or an empty descriptor for an invalid index.
+        SubMesh GetSubMesh(size_t index) const;
+
+        /// @brief Access geometry for one draw, sharing vertex and index storage with the parent.
+        /// @param index Zero-based submesh index.
+        /// @return A retained view for a split draw. Null for a whole-mesh draw or an invalid index.
+        std::shared_ptr<Mesh> GetSubMeshView(size_t index) const;
+
+        /// @brief Determine the material array size required by all ranges.
+        /// @return Largest used material index plus one.
+        size_t GetMaterialSlotCount() const;
+
+        /**
 		* Returns the bounding sphere of the mesh
 		*/
 		const Render::BoundingSphere& GetBoundingSphere() const;
@@ -125,13 +157,23 @@ namespace NLS::Render
 		float GetLODScreenSize(uint32_t lodIndex) const;
 		void SetLODResources(std::vector<std::unique_ptr<Mesh>> lodResources, std::vector<float> screenSizes, uint32_t minLOD = 0u);
 		uint32_t GetMinLOD() const;
-		void Reload(
-			const std::vector<Vertex>& p_vertices,
-			const std::vector<uint32_t>& p_indices,
-			uint32_t p_materialIndex,
-			MeshBufferUploadMode uploadMode,
-			const BoundingSphere& boundingSphere);
-		bool UpdateVertices(
+        /**
+         * @brief Replace indexed geometry with precomputed bounds.
+         * @param p_vertices Vertex data for all sections.
+         * @param p_indices Triangle indices into the shared vertex buffer.
+         * @param p_materialIndex Material slot when the mesh has no explicit ranges.
+         * @param uploadMode Buffer memory usage.
+         * @param boundingSphere Local bounding sphere.
+         * @param subMeshes Optional ordered partition of the index buffer.
+         */
+        void Reload(
+            const std::vector<Vertex>& p_vertices,
+            const std::vector<uint32_t>& p_indices,
+            uint32_t p_materialIndex,
+            MeshBufferUploadMode uploadMode,
+            const BoundingSphere& boundingSphere,
+            std::span<const SubMesh> subMeshes = {});
+        bool UpdateVertices(
 			const std::vector<Vertex>& p_vertices,
 			const BoundingSphere& boundingSphere,
 			uint32_t destinationVertexOffset = 0u);
@@ -142,7 +184,9 @@ namespace NLS::Render
 
 	private:
 		void TouchContentRevision();
-		bool UpdateVerticesInternal(
+        /// @brief Rebuild range views after replacing buffers or LODs.
+        void RebuildSubMeshViews();
+        bool UpdateVerticesInternal(
 			const std::vector<Vertex>& p_vertices,
 			const BoundingSphere& boundingSphere,
 			uint32_t destinationVertexOffset,
@@ -159,7 +203,9 @@ namespace NLS::Render
 		uint32_t m_vertexCount;
 		uint32_t m_indicesCount;
 		uint32_t m_materialIndex;
-		const size_t m_vertexStride = sizeof(Vertex);
+        std::vector<SubMesh> m_subMeshes;
+        std::vector<std::shared_ptr<Mesh>> m_subMeshViews;
+        const size_t m_vertexStride = sizeof(Vertex);
 		std::shared_ptr<NLS::Render::RHIMesh> m_rhiMesh;
         std::shared_ptr<const SkinningFrame> m_skinning;
 

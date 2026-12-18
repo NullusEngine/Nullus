@@ -2344,7 +2344,7 @@ void ABaseRenderer::SubmitPreparedDraw(const PreparedRecordedDraw& preparedDraw)
     if (indexBuffer != nullptr && indexCount > 0u)
     {
         preparedDraw.commandBuffer->BindIndexBuffer(
-            { indexBuffer, 0, preparedDraw.mesh->GetIndexType() });
+            {indexBuffer, preparedDraw.mesh->GetIndexBufferOffset(), preparedDraw.mesh->GetIndexType()});
         preparedDraw.commandBuffer->DrawIndexed(
             indexCount,
             preparedDraw.instanceCount,

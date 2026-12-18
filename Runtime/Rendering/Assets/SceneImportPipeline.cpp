@@ -260,15 +260,15 @@ void AddSubAsset(
 
 void AddMeshSubAssets(
     std::vector<NLS::Render::GeneratedSceneSubAsset>& outRecords,
-    const std::vector<NLS::Render::ImportedSceneNamedRecord>& meshes)
+    const NLS::Render::ImportedScene& scene)
 {
-    for (const auto& mesh : meshes)
+    for (const auto& mesh : scene.meshes)
     {
         const auto sourceKey = mesh.sourceKey.empty() ? mesh.name : mesh.sourceKey;
         if (sourceKey.empty())
             continue;
 
-        if (mesh.primitives.size() <= 1u)
+        if (!NLS::Render::RequiresPrimitiveMeshAssets(scene, mesh))
         {
             AddSubAsset(outRecords, NLS::Render::ImportedSceneSubAssetType::Mesh, sourceKey, mesh.name);
             continue;
@@ -881,6 +881,12 @@ const char* ToSubAssetPrefix(const ImportedSceneSubAssetType type)
     }
 }
 
+bool RequiresPrimitiveMeshAssets(const ImportedScene& scene, const ImportedSceneNamedRecord& mesh)
+{
+    return mesh.primitives.size() > 1u && (mesh.morphTargetCount != 0u || !mesh.skinKey.empty() || std::any_of(scene.nodes.begin(), scene.nodes.end(), [&](const ImportedSceneNode& node)
+                                                                                                               { return node.meshKey == mesh.sourceKey && !node.skinKey.empty(); }));
+}
+
 std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, const size_t primitiveIndex)
 {
     return meshKey + "/primitive/" + std::to_string(primitiveIndex);
@@ -916,25 +922,13 @@ std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(
     const ImportedScene& scene,
     const std::vector<HlodProxyClusterPlan>& hlodProxyPlans)
 {
-    size_t meshSubAssetCount = 0u;
-    for (const auto& mesh : scene.meshes)
-        meshSubAssetCount += (std::max)(size_t {1u}, mesh.primitives.size());
-
     std::vector<GeneratedSceneSubAsset> records;
     records.reserve(
-        meshSubAssetCount +
-        scene.materials.size() +
-        scene.textures.size() +
-        scene.skeletons.size() +
-        scene.skins.size() +
-        scene.animations.size() +
-        scene.morphTargets.size() +
-        hlodProxyPlans.size() +
-        1u);
+        scene.meshes.size() + scene.materials.size() + scene.textures.size() + scene.skeletons.size() + scene.skins.size() + scene.animations.size() + scene.morphTargets.size() + hlodProxyPlans.size() + 1u);
 
     AddSubAssets(records, ImportedSceneSubAssetType::AnimationClip, scene.animations);
     AddSubAssets(records, ImportedSceneSubAssetType::Material, scene.materials);
-    AddMeshSubAssets(records, scene.meshes);
+    AddMeshSubAssets(records, scene);
     AddSubAssets(records, ImportedSceneSubAssetType::MorphTarget, scene.morphTargets);
     AddSubAssets(records, ImportedSceneSubAssetType::Skeleton, scene.skeletons);
     AddSubAssets(records, ImportedSceneSubAssetType::Skin, scene.skins);

@@ -981,58 +981,58 @@ namespace NLS::Editor::Rendering
                 if (vertexBuffer == nil)
                     continue;
 
-                meshUniforms.baseColorR = 0.72f;
-                meshUniforms.baseColorG = 0.74f;
-                meshUniforms.baseColorB = 0.78f;
-                meshUniforms.baseColorA = 1.0f;
-                meshUniforms.useBaseTexture = 0.0f;
-                meshUniforms.metallic = 0.0f;
-                meshUniforms.roughness = 1.0f;
-                meshUniforms.ambientOcclusion = 1.0f;
-                meshUniforms.emissiveR = 0.0f;
-                meshUniforms.emissiveG = 0.0f;
-                meshUniforms.emissiveB = 0.0f;
-                auto* material = meshRenderer->ResolveMaterialAtIndex(mesh->GetMaterialIndex());
-                ApplyMaterialBaseColor(material, meshUniforms);
-                ApplyMaterialPbrParameters(material, meshUniforms);
-                id<MTLTexture> baseTexture = ResolveMaterialBaseTexture(material);
-                if (baseTexture != nil)
-                    meshUniforms.useBaseTexture = 1.0f;
-                else
-                    baseTexture = m_impl->whiteTexture;
+                for (size_t section = 0; section < mesh->GetSubMeshCount(); ++section) {
+                    const auto range = mesh->GetSubMesh(section);
+                    meshUniforms.baseColorR = 0.72f;
+                    meshUniforms.baseColorG = 0.74f;
+                    meshUniforms.baseColorB = 0.78f;
+                    meshUniforms.baseColorA = 1.0f;
+                    meshUniforms.useBaseTexture = 0.0f;
+                    meshUniforms.metallic = 0.0f;
+                    meshUniforms.roughness = 1.0f;
+                    meshUniforms.ambientOcclusion = 1.0f;
+                    meshUniforms.emissiveR = 0.0f;
+                    meshUniforms.emissiveG = 0.0f;
+                    meshUniforms.emissiveB = 0.0f;
+                    auto* material = meshRenderer->ResolveMaterialAtIndex(range.materialIndex);
+                    ApplyMaterialBaseColor(material, meshUniforms);
+                    ApplyMaterialPbrParameters(material, meshUniforms);
+                    id<MTLTexture> baseTexture = ResolveMaterialBaseTexture(material);
+                    if (baseTexture != nil)
+                        meshUniforms.useBaseTexture = 1.0f;
+                    else
+                        baseTexture = m_impl->whiteTexture;
 
-                std::memcpy(meshUniforms.model, owner->GetTransform()->GetWorldMatrix().data,
-                    sizeof(meshUniforms.model));
-                [encoder setVertexBytes:&meshUniforms length:sizeof(meshUniforms) atIndex:1];
-                [encoder setFragmentBytes:&meshUniforms length:sizeof(meshUniforms) atIndex:1];
-                [encoder setFragmentTexture:baseTexture atIndex:0];
-                [encoder setFragmentSamplerState:m_impl->baseSampler atIndex:0];
-                [encoder setVertexBuffer:vertexBuffer offset:0u atIndex:0];
+                    std::memcpy(meshUniforms.model, owner->GetTransform()->GetWorldMatrix().data,
+                                sizeof(meshUniforms.model));
+                    [encoder setVertexBytes:&meshUniforms length:sizeof(meshUniforms) atIndex:1];
+                    [encoder setFragmentBytes:&meshUniforms length:sizeof(meshUniforms) atIndex:1];
+                    [encoder setFragmentTexture:baseTexture atIndex:0];
+                    [encoder setFragmentSamplerState:m_impl->baseSampler atIndex:0];
+                    [encoder setVertexBuffer:vertexBuffer offset:0u atIndex:0];
 
-                const auto indexBuffer = rhiMesh->GetIndexBuffer();
-                const auto indexCount = rhiMesh->GetIndexCount();
-                if (indexBuffer != nullptr && indexCount > 0u)
-                {
-                    const auto nativeIndexBuffer = indexBuffer->GetNativeBufferHandle();
-                    if (nativeIndexBuffer.backend != NLS::Render::BackendType::Metal ||
-                        nativeIndexBuffer.handle == nullptr)
-                        continue;
-                    id<MTLBuffer> metalIndexBuffer = (__bridge id<MTLBuffer>)nativeIndexBuffer.handle;
-                    if (metalIndexBuffer == nil)
-                        continue;
-                    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                         indexCount:indexCount
-                                          indexType:rhiMesh->GetIndexType() == NLS::Render::IndexType::UInt16
-                                              ? MTLIndexTypeUInt16
-                                              : MTLIndexTypeUInt32
-                                        indexBuffer:metalIndexBuffer
-                                  indexBufferOffset:0u];
-                }
-                else
-                {
-                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                                vertexStart:0u
-                                vertexCount:rhiMesh->GetVertexCount()];
+                    const auto indexBuffer = rhiMesh->GetIndexBuffer();
+                    const auto indexCount = range.indexCount;
+                    if (indexBuffer != nullptr && indexCount > 0u) {
+                        const auto nativeIndexBuffer = indexBuffer->GetNativeBufferHandle();
+                        if (nativeIndexBuffer.backend != NLS::Render::BackendType::Metal ||
+                            nativeIndexBuffer.handle == nullptr)
+                            continue;
+                        id<MTLBuffer> metalIndexBuffer = (__bridge id<MTLBuffer>)nativeIndexBuffer.handle;
+                        if (metalIndexBuffer == nil)
+                            continue;
+                        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                            indexCount:indexCount
+                                             indexType:rhiMesh->GetIndexType() == NLS::Render::IndexType::UInt16
+                                                           ? MTLIndexTypeUInt16
+                                                           : MTLIndexTypeUInt32
+                                           indexBuffer:metalIndexBuffer
+                                     indexBufferOffset:rhiMesh->GetIndexBufferOffset() + range.firstIndex * sizeof(uint32_t)];
+                    } else {
+                        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                                    vertexStart:0u
+                                    vertexCount:rhiMesh->GetVertexCount()];
+                    }
                 }
                 ++renderedMeshCount;
             }

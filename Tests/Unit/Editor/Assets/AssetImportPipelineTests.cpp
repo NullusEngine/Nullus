@@ -3047,6 +3047,122 @@ f 4//2 5//2 6//2
     std::filesystem::remove_all(root);
 }
 
+#if NLS_HAS_ASSIMP_FBX_IMPORTER
+TEST(AssetImportPipelineTests, FoldsStaticFbxPivotAndPreservesMaterialSections)
+{
+    const auto root = std::filesystem::path(NLS_BUILD_DIR) / "fbx-import" / NLS::Guid::New().ToString();
+    const auto path = root / "Assets" / "Panel.fbx";
+    WriteTextFile(path, R"fbx(; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+Objects:  {
+    Geometry: 100, "Geometry::Panel", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0,1,0,0,1,1,0,0,1,0
+        }
+        PolygonVertexIndex: *6 {
+            a: 0,1,-3,0,2,-4
+        }
+        LayerElementMaterial: 0 {
+            Version: 101
+            Name: ""
+            MappingInformationType: "ByPolygon"
+            ReferenceInformationType: "IndexToDirect"
+            Materials: *2 {
+                a: 0,1
+            }
+        }
+        Layer: 0 {
+            Version: 100
+            LayerElement: {
+                Type: "LayerElementMaterial"
+                TypedIndex: 0
+            }
+        }
+    }
+    Model: 200, "Model::Panel", "Mesh" {
+        Version: 232
+        Properties70:  {
+            P: "Lcl Translation", "Lcl Translation", "", "A",4,5,6
+            P: "RotationPivot", "Vector3D", "Vector", "",1,0,0
+            P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,90
+        }
+    }
+    Material: 300, "Material::Red", "" {
+        Version: 102
+        ShadingModel: "phong"
+        Properties70:  {
+            P: "DiffuseColor", "Color", "", "A",1,0,0
+        }
+    }
+    Material: 301, "Material::Blue", "" {
+        Version: 102
+        ShadingModel: "phong"
+        Properties70:  {
+            P: "DiffuseColor", "Color", "", "A",0,0,1
+        }
+    }
+}
+Connections:  {
+    C: "OO",100,200
+    C: "OO",300,200
+    C: "OO",301,200
+    C: "OO",200,0
+}
+)fbx");
+    NLS::Render::AssimpParser parser;
+    std::vector<NLS::Render::ParsedMeshData> geometry;
+    std::vector<std::string> materials;
+    ASSERT_TRUE(parser.LoadModelData(path.string(), geometry, materials, NLS::Render::EModelParserFlags::TRIANGULATE, nullptr, false));
+    NLS::Render::ImportedScene scene;
+    ASSERT_TRUE(parser.PopulateImportedSceneData(path, NLS::Render::SceneModelSourceFormat::Fbx, scene));
+    std::filesystem::remove_all(root);
+    ASSERT_EQ(scene.nodes.size(), 2u);
+    const auto& panel = scene.nodes.back();
+    EXPECT_EQ(panel.name, "Panel");
+    EXPECT_EQ(panel.parentKey, scene.nodes.front().sourceKey);
+    ASSERT_EQ(panel.translation.size(), 3u);
+    EXPECT_NEAR(panel.translation[0], 5.0, 1e-5);
+    EXPECT_NEAR(panel.translation[1], 4.0, 1e-5);
+    EXPECT_NEAR(panel.translation[2], 6.0, 1e-5);
+    ASSERT_EQ(panel.rotation.size(), 4u);
+    EXPECT_NEAR(panel.rotation[2] * panel.rotation[3], 0.5, 1e-5);
+    ASSERT_EQ(scene.meshes.size(), 1u);
+    EXPECT_EQ(scene.meshes[0].sourceKey, panel.meshKey);
+    const auto& sections = scene.meshes[0].primitives;
+    ASSERT_EQ(sections.size(), 2u);
+    EXPECT_NE(sections[0].materialKey, sections[1].materialKey);
+    ASSERT_EQ(geometry.size(), 2u);
+    EXPECT_EQ(geometry[0].sourceKey, panel.meshKey + "/primitive/0");
+    EXPECT_EQ(geometry[1].sourceKey, panel.meshKey + "/primitive/1");
+}
+#endif
+
+TEST(AssetImportPipelineTests, SubMeshGroupingPreservesIndependentSkinAndMorphStreams)
+{
+    using namespace NLS::Render;
+    ImportedScene scene;
+    scene.nodes.push_back({"node/body", "Body", "", "mesh/body", ""});
+    auto& mesh = scene.meshes.emplace_back();
+    mesh.name = "Body";
+    mesh.sourceKey = "mesh/body";
+    mesh.primitives.resize(2u);
+    const auto meshCount = [&]()
+    {
+        const auto assets = GenerateSceneSubAssets(scene);
+        return std::count_if(assets.begin(), assets.end(), [](const auto& asset)
+                             { return asset.type == ImportedSceneSubAssetType::Mesh; });
+    };
+    EXPECT_EQ(meshCount(), 1);
+    scene.nodes.front().skinKey = "skin/body";
+    EXPECT_EQ(meshCount(), 2);
+    scene.nodes.front().skinKey.clear();
+    mesh.morphTargetCount = 1;
+    EXPECT_EQ(meshCount(), 2);
+}
+
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxParserSurfacesTemplateDiffuseAndTexture)
 {
 #if !NLS_HAS_ASSIMP_FBX_IMPORTER
@@ -8894,7 +9010,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalMo
     std::filesystem::remove_all(root);
 }
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalModelImportExportsGltfMultiPrimitiveMeshesAsPrimitiveArtifacts)
+NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalModelImportPreservesGltfMeshesWithSubMeshRanges)
 {
     const auto root = MakeImportTestRoot();
     const auto sourcePath = root / "Assets" / "Models" / "TwoMeshFirstSplit.gltf";
@@ -8967,27 +9083,19 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalMo
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(databaseRoots));
     const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath("Assets/Models/TwoMeshFirstSplit.gltf", databaseRoots);
     ASSERT_TRUE(manifest.has_value());
-    EXPECT_EQ(FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh"), nullptr);
-
-    const auto* firstPrimitiveArtifact = FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh Primitive 0");
-    ASSERT_NE(firstPrimitiveArtifact, nullptr);
-    const auto firstBundle = NLS::Render::DeserializeMeshArtifactBundle(ReadArtifactFile(root, *firstPrimitiveArtifact));
-    ASSERT_TRUE(firstBundle.has_value());
-    ASSERT_EQ(firstBundle->lodResources.size(), 1u);
-    const auto& firstPrimitive = firstBundle->lodResources[0].mesh;
-    ASSERT_EQ(firstPrimitive.vertices.size(), 3u);
-    EXPECT_EQ(firstPrimitive.materialIndex, 0u);
-    EXPECT_FLOAT_EQ(firstPrimitive.vertices[0].position[0], 0.0f);
-
-    const auto* secondPrimitiveArtifact = FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh Primitive 1");
-    ASSERT_NE(secondPrimitiveArtifact, nullptr);
-    const auto secondBundle = NLS::Render::DeserializeMeshArtifactBundle(ReadArtifactFile(root, *secondPrimitiveArtifact));
-    ASSERT_TRUE(secondBundle.has_value());
-    ASSERT_EQ(secondBundle->lodResources.size(), 1u);
-    const auto& secondPrimitive = secondBundle->lodResources[0].mesh;
-    ASSERT_EQ(secondPrimitive.vertices.size(), 3u);
-    EXPECT_EQ(secondPrimitive.materialIndex, 1u);
-    EXPECT_FLOAT_EQ(secondPrimitive.vertices[0].position[0], 10.0f);
+    const auto* grouped = FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh");
+    ASSERT_NE(grouped, nullptr);
+    EXPECT_EQ(FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh Primitive 0"), nullptr);
+    EXPECT_EQ(FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SplitMesh Primitive 1"), nullptr);
+    const auto bundle = NLS::Render::DeserializeMeshArtifactBundle(ReadArtifactFile(root, *grouped));
+    ASSERT_TRUE(bundle.has_value());
+    ASSERT_EQ(bundle->lodResources.size(), 1u);
+    const auto& mesh = bundle->lodResources[0].mesh;
+    ASSERT_EQ(mesh.vertices.size(), 6u);
+    EXPECT_EQ(mesh.indices, (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+    EXPECT_EQ(mesh.subMeshes, (std::vector<NLS::Render::SubMesh>{{0, 3, 0, 0}, {3, 3, 1, 1}}));
+    EXPECT_FLOAT_EQ(mesh.vertices[0].position[0], 0.0f);
+    EXPECT_FLOAT_EQ(mesh.vertices[3].position[0], 10.0f);
 
     const auto* secondMeshArtifact = FindArtifactByName(*manifest, NLS::Core::ArtifactType::Mesh, "SecondMesh");
     ASSERT_NE(secondMeshArtifact, nullptr);

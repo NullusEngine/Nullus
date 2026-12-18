@@ -122,7 +122,7 @@ const std::vector<AssetTypeDescriptor>& BuiltinAssetDescriptors()
 
     static const std::vector<AssetTypeDescriptor> descriptors {
         Make(AssetType::Unknown, "unknown", "unknown", 1u, {}, {}, {}, AssetTypeCapability::None),
-        Make(AssetType::ModelScene, "model-scene", "scene-model", 26u,
+        Make(AssetType::ModelScene, "model-scene", "scene-model", 27u,
             {".fbx", ".obj", ".gltf", ".glb"},
             {ArtifactType::Model, ArtifactType::Mesh, ArtifactType::Material,
              ArtifactType::Texture, ArtifactType::Prefab, ArtifactType::SkeletalMesh,

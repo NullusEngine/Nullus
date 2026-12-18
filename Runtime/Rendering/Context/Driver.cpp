@@ -1464,11 +1464,11 @@ namespace
             const auto vertex = drawCommand.mesh->GetVertexBuffer(), indices = drawCommand.mesh->GetIndexBuffer();
             if (!vertex || !indices || !drawCommand.mesh->GetIndexCount()) return false;
             commandBuffer.BindVertexBuffer(0,{vertex,0,drawCommand.mesh->GetVertexStride()});
-            commandBuffer.BindIndexBuffer({indices,0,drawCommand.mesh->GetIndexType()});
+            commandBuffer.BindIndexBuffer({indices, drawCommand.mesh->GetIndexBufferOffset(), drawCommand.mesh->GetIndexType()});
             const auto result = commandBuffer.DrawIndexedIndirect(drawCommand.indirectArguments,drawCommand.indirectArgumentOffset);
             if (!result.Succeeded()) NLS_LOG_ERROR(result.message);
             if (result.Succeeded())
-                AppendFrameDebugReplayDraw(commandBuffer, drawCommand, FrameReplayDrawVariant::IndexedIndirect, 0u, 0u, 0u, 0, vertex, 0u, drawCommand.mesh->GetVertexStride(), indices, 0u, drawCommand.mesh->GetIndexType(), false);
+                AppendFrameDebugReplayDraw(commandBuffer, drawCommand, FrameReplayDrawVariant::IndexedIndirect, 0u, 0u, 0u, 0, vertex, 0u, drawCommand.mesh->GetVertexStride(), indices, drawCommand.mesh->GetIndexBufferOffset(), drawCommand.mesh->GetIndexType(), false);
             return result.Succeeded();
         }
         if (proceduralDirect)
@@ -1492,6 +1492,7 @@ namespace
         if (meshDraw.indices.buffer && indexCount > 0u)
         {
             meshDraw.indices.indexType = drawCommand.mesh->GetIndexType();
+            meshDraw.indices.offset = drawCommand.mesh->GetIndexBufferOffset();
             meshDraw.elementCount = indexCount;
         }
         else

@@ -18,6 +18,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1587,14 +1588,14 @@ void AddIntScalarChannel(
 	}
 }
 
-void ApplyNodeTransform(const aiNode& node, ImportedSceneNode& record)
+void ApplyNodeTransform(const aiMatrix4x4& transform, ImportedSceneNode& record)
 {
 	aiVector3D scaling;
 	aiQuaternion rotation;
 	aiVector3D position;
-	node.mTransformation.Decompose(scaling, rotation, position);
+    transform.Decompose(scaling, rotation, position);
 
-	record.translation = {position.x, position.y, position.z};
+    record.translation = {position.x, position.y, position.z};
 	record.rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
 	record.scale = {scaling.x, scaling.y, scaling.z};
 }
@@ -1733,95 +1734,165 @@ void BuildMaterials(
 	}
 }
 
-void BuildMeshRecord(const aiScene* source, const uint32_t meshIndex, ImportedScene& scene)
+struct FbxSourceLayout
 {
-	if (meshIndex >= source->mNumMeshes || !source->mMeshes[meshIndex])
-		return;
+    std::vector<ParsedMeshData>* geometry = nullptr;
+    std::vector<const aiNode*> owners;
+    std::unordered_set<const aiNode*> separate;
+    bool preserveTransforms = false;
 
-	const auto meshKey = IndexedKey("parser/mesh", meshIndex);
-	const auto existing = std::find_if(
-		scene.meshes.begin(),
-		scene.meshes.end(),
-		[&meshKey](const ImportedSceneNamedRecord& mesh)
-		{
-			return mesh.sourceKey == meshKey;
-		});
-	if (existing != scene.meshes.end())
-		return;
+    void IndexBindings(const aiNode& node, const aiScene& source)
+    {
+        for (unsigned slot = 0; slot < node.mNumMeshes; ++slot)
+        {
+            const auto index = node.mMeshes[slot];
+            const auto& mesh = *source.mMeshes[index];
+            preserveTransforms |= mesh.HasBones();
+            if (mesh.HasBones() || mesh.mNumAnimMeshes || mesh.mName != source.mMeshes[node.mMeshes[0]]->mName)
+                separate.insert(&node);
 
-	const aiMesh* mesh = source->mMeshes[meshIndex];
-	ImportedSceneNamedRecord record;
-	record.sourceKey = meshKey;
-	record.name = MeshName(*mesh, meshIndex);
-	record.primitiveCount = 1u;
+            auto& owner = owners[index];
+            if (!owner)
+                owner = &node;
+            else if (owner == &node || owner->mNumMeshes != node.mNumMeshes || !std::equal(node.mMeshes, node.mMeshes + node.mNumMeshes, owner->mMeshes))
+            {
+                separate.insert(owner);
+                separate.insert(&node);
+            }
+        }
+        for (unsigned i = 0; i < node.mNumChildren; ++i)
+            IndexBindings(*node.mChildren[i], source);
+    }
 
-	ImportedScenePrimitive primitive;
-	if (mesh->mMaterialIndex < scene.materials.size())
-		primitive.materialKey = IndexedKey("parser/material", mesh->mMaterialIndex);
-	record.primitives.push_back(std::move(primitive));
-	scene.meshes.push_back(std::move(record));
+    bool CanGroup(const aiNode& node) const
+    {
+        if (!geometry || node.mNumMeshes < 2 || separate.contains(&node))
+            return false;
+        for (unsigned i = 0; i < node.mNumMeshes; ++i)
+            if (separate.contains(owners[node.mMeshes[i]]))
+                return false;
+        return true;
+    }
+};
+
+bool IsRepresentableTransform(const aiMatrix4x4& matrix)
+{
+    aiVector3D scale, translation;
+    aiQuaternion rotation;
+    matrix.Decompose(scale, rotation, translation);
+    aiMatrix4x4 t, s;
+    aiMatrix4x4::Translation(translation, t);
+    aiMatrix4x4::Scaling(scale, s);
+    const auto rebuilt = t * aiMatrix4x4(rotation.GetMatrix()) * s;
+    for (unsigned row = 0; row < 4; ++row)
+        for (unsigned column = 0; column < 4; ++column)
+        {
+            const auto value = matrix[row][column];
+            const auto delta = std::abs(value - rebuilt[row][column]);
+            if (!std::isfinite(delta) || delta > 1e-5f * (std::max)(1.0f, std::abs(value)))
+                return false;
+        }
+    return true;
 }
 
-void BuildNodeRecords(
-	const aiNode* node,
-	const aiScene* source,
-	const std::string& parentKey,
-	ImportedScene& scene,
-	uint32_t& nextNodeIndex,
-	const SceneModelSourceFormat sourceFormat)
+void FoldFbxTransformChain(const aiNode*& node, aiMatrix4x4& local, uint32_t& nextNodeIndex)
 {
-	if (!node)
-		return;
+    constexpr std::string_view tag = "_$AssimpFbx$_";
+    const std::string_view name = node->mName.C_Str();
+    const auto tagStart = name.rfind(tag);
+    if (tagStart == std::string_view::npos || !tagStart || !node->mParent || std::string_view(node->mParent->mName.C_Str()).find(tag) != std::string_view::npos)
+        return;
+    const auto base = name.substr(0, tagStart);
+    const auto prefix = name.substr(0, tagStart + tag.size());
+    auto* candidate = node;
+    aiMatrix4x4 combined;
+    uint32_t skipped = 0;
+    while (std::string_view(candidate->mName.C_Str()).starts_with(prefix))
+    {
+        if (candidate->mNumChildren != 1 || candidate->mNumMeshes || candidate->mMetaData)
+            return;
+        combined *= candidate->mTransformation;
+        candidate = candidate->mChildren[0];
+        ++skipped;
+    }
+    if (std::string_view(candidate->mName.C_Str()) != base)
+        return;
+    combined *= candidate->mTransformation;
+    if (!IsRepresentableTransform(combined))
+        return;
+    node = candidate;
+    local = combined;
+    nextNodeIndex += skipped;
+}
 
-	const auto nodeIndex = nextNodeIndex++;
-	const auto nodeKey = IndexedKey("parser/node", nodeIndex);
+std::string BuildMeshRecord(const aiScene& source, std::span<const unsigned> indices,
+                            ImportedScene& scene, const FbxSourceLayout& layout)
+{
+    const auto first = indices.front();
+    const auto key = IndexedKey("parser/mesh", first);
+    if (std::any_of(scene.meshes.begin(), scene.meshes.end(), [&](const auto& mesh)
+                    { return mesh.sourceKey == key; }))
+        return key;
 
-	if (node->mNumMeshes <= 1u)
-	{
-		ImportedSceneNode record;
-		record.sourceKey = nodeKey;
-		record.name = NodeName(*node, nodeIndex);
-		record.parentKey = parentKey;
-		ApplyNodeTransform(*node, record);
-		if (IsAssimpFbxSyntheticRootUnitScale(*node, parentKey, record, sourceFormat))
-			record.scale = {1.0, 1.0, 1.0};
-		if (node->mNumMeshes == 1u)
-		{
-			const auto meshIndex = node->mMeshes[0u];
-			BuildMeshRecord(source, meshIndex, scene);
-			record.meshKey = IndexedKey("parser/mesh", meshIndex);
-		}
-		scene.nodes.push_back(std::move(record));
-	}
-	else
-	{
-		ImportedSceneNode parentRecord;
-		parentRecord.sourceKey = nodeKey;
-		parentRecord.name = NodeName(*node, nodeIndex);
-		parentRecord.parentKey = parentKey;
-		ApplyNodeTransform(*node, parentRecord);
-		if (IsAssimpFbxSyntheticRootUnitScale(*node, parentKey, parentRecord, sourceFormat))
-			parentRecord.scale = {1.0, 1.0, 1.0};
-		scene.nodes.push_back(std::move(parentRecord));
+    ImportedSceneNamedRecord record;
+    record.sourceKey = key;
+    record.name = MeshName(*source.mMeshes[first], first);
+    record.primitiveCount = static_cast<uint32_t>(indices.size());
+    for (const auto index : indices)
+    {
+        if (indices.size() > 1u)
+            (*layout.geometry)[index].sourceKey = BuildPrimitiveMeshSourceKey(key, record.primitives.size());
+        const auto material = source.mMeshes[index]->mMaterialIndex;
+        auto& primitive = record.primitives.emplace_back();
+        if (material < scene.materials.size())
+            primitive.materialKey = IndexedKey("parser/material", material);
+    }
+    scene.meshes.push_back(std::move(record));
+    return key;
+}
 
-		for (uint32_t meshSlot = 0u; meshSlot < node->mNumMeshes; ++meshSlot)
-		{
-			const auto meshIndex = node->mMeshes[meshSlot];
-			BuildMeshRecord(source, meshIndex, scene);
+void BuildNodeRecords(const aiNode* node, const aiScene* source, const std::string& parentKey,
+                      ImportedScene& scene, uint32_t& nextNodeIndex, const SceneModelSourceFormat sourceFormat,
+                      const FbxSourceLayout& layout)
+{
+    if (!node)
+        return;
 
-			ImportedSceneNode record;
-			record.sourceKey = nodeKey + "/mesh/" + std::to_string(meshSlot);
-			record.name = NodeName(*node, nodeIndex) + " Mesh " + std::to_string(meshSlot);
-			record.parentKey = nodeKey;
-			record.meshKey = IndexedKey("parser/mesh", meshIndex);
-			record.rotation = {0.0, 0.0, 0.0, 1.0};
-			record.scale = {1.0, 1.0, 1.0};
-			scene.nodes.push_back(std::move(record));
-		}
-	}
+    auto local = node->mTransformation;
+    if (layout.geometry && !layout.preserveTransforms)
+        FoldFbxTransformChain(node, local, nextNodeIndex);
 
-	for (uint32_t childIndex = 0u; childIndex < node->mNumChildren; ++childIndex)
-		BuildNodeRecords(node->mChildren[childIndex], source, nodeKey, scene, nextNodeIndex, sourceFormat);
+    const auto nodeIndex = nextNodeIndex++;
+    const auto nodeKey = IndexedKey("parser/node", nodeIndex);
+    ImportedSceneNode record;
+    record.sourceKey = nodeKey;
+    record.name = NodeName(*node, nodeIndex);
+    record.parentKey = parentKey;
+    ApplyNodeTransform(local, record);
+    if (IsAssimpFbxSyntheticRootUnitScale(*node, parentKey, record, sourceFormat))
+        record.scale = {1.0, 1.0, 1.0};
+    const std::span<const unsigned> indices(node->mMeshes, node->mNumMeshes);
+    const bool split = indices.size() > 1u && !layout.CanGroup(*node);
+    if (!indices.empty() && !split)
+        record.meshKey = BuildMeshRecord(*source, indices, scene, layout);
+    scene.nodes.push_back(std::move(record));
+
+    if (split)
+    {
+        for (size_t i = 0; i < indices.size(); ++i)
+        {
+            ImportedSceneNode child;
+            child.sourceKey = nodeKey + "/mesh/" + std::to_string(i);
+            child.name = NodeName(*node, nodeIndex) + " Mesh " + std::to_string(i);
+            child.parentKey = nodeKey;
+            child.meshKey = BuildMeshRecord(*source, indices.subspan(i, 1), scene, layout);
+            child.rotation = {0.0, 0.0, 0.0, 1.0};
+            child.scale = {1.0, 1.0, 1.0};
+            scene.nodes.push_back(std::move(child));
+        }
+    }
+    for (unsigned i = 0; i < node->mNumChildren; ++i)
+        BuildNodeRecords(node->mChildren[i], source, nodeKey, scene, nextNodeIndex, sourceFormat, layout);
 }
 }
 
@@ -1946,8 +2017,8 @@ bool AssimpParser::LoadModelData(
 		scene->mNumMaterials);
 
 	const auto sceneDataStart = std::chrono::steady_clock::now();
-	BuildImportedSceneData(scene, sourceFormat, m_lastImportedScene);
-	LogAssimpImportTiming(
+    BuildImportedSceneData(scene, sourceFormat, m_lastImportedScene, p_bakeNodeTransforms ? nullptr : &p_meshes);
+    LogAssimpImportTiming(
 		p_fileName,
 		"BuildImportedSceneRecords",
 		MillisecondsSince(sceneDataStart),
@@ -2149,16 +2220,26 @@ void PopulateEmbeddedTextureBytes(
 }
 
 void AssimpParser::BuildImportedSceneData(
-	const aiScene* p_scene,
-	NLS::Render::SceneModelSourceFormat p_sourceFormat,
-	NLS::Render::ImportedScene& p_outScene)
+    const aiScene* p_scene,
+    NLS::Render::SceneModelSourceFormat p_sourceFormat,
+    NLS::Render::ImportedScene& p_outScene,
+    std::vector<ParsedMeshData>* geometry)
 {
-	std::vector<std::string> unusedMaterialNames;
-	BuildMaterials(p_scene, p_sourceFormat, p_outScene, unusedMaterialNames, nullptr);
+    std::vector<std::string> unusedMaterialNames;
+    BuildMaterials(p_scene, p_sourceFormat, p_outScene, unusedMaterialNames, nullptr);
 	PopulateEmbeddedTextureBytes(p_scene, p_outScene);
 
-	uint32_t nextNodeIndex = 0u;
-	BuildNodeRecords(p_scene->mRootNode, p_scene, {}, p_outScene, nextNodeIndex, p_sourceFormat);
+    FbxSourceLayout layout;
+    if (p_sourceFormat == SceneModelSourceFormat::Fbx && geometry && geometry->size() == p_scene->mNumMeshes)
+    {
+        layout.geometry = geometry;
+        layout.owners.resize(p_scene->mNumMeshes);
+        // Assimp animation builds its skeleton from the complete traversal, including pivot nodes.
+        layout.preserveTransforms = p_scene->HasAnimations() || p_scene->HasLights() || p_scene->HasCameras();
+        layout.IndexBindings(*p_scene->mRootNode, *p_scene);
+    }
+    uint32_t nextNodeIndex = 0u;
+    BuildNodeRecords(p_scene->mRootNode, p_scene, {}, p_outScene, nextNodeIndex, p_sourceFormat, layout);
 }
 
 void AssimpParser::ProcessSourceMeshes(const aiScene* p_scene, std::vector<ParsedMeshData>& p_meshes)

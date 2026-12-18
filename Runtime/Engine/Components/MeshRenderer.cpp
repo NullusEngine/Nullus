@@ -17,16 +17,11 @@ using RenderMaterial = Render::Material;
 
 namespace
 {
-    size_t GetMaterialSlotCountFromIndex(const uint32_t materialIndex)
-    {
-        if (materialIndex == std::numeric_limits<uint32_t>::max())
-            return 1u;
-
-        if (materialIndex >= MeshRenderer::kMaxMaterialCount)
-            return 1u;
-
-        return static_cast<size_t>(materialIndex) + 1u;
-    }
+size_t RequiredMaterialSlots(const NLS::Render::Mesh& mesh)
+{
+    const auto count = mesh.GetMaterialSlotCount();
+    return count <= MeshRenderer::kMaxMaterialCount ? count : 1u;
+}
 
     std::string NormalizeMaterialArtifactPath(const std::string& path)
     {
@@ -529,7 +524,7 @@ void MeshRenderer::UpdateMaterialList()
         if (mesh == nullptr)
             return;
 
-        const auto materialSlotCount = GetMaterialSlotCountFromIndex(mesh->GetMaterialIndex());
+        const auto materialSlotCount = RequiredMaterialSlots(*mesh);
         if (m_materialNames.size() < materialSlotCount)
             m_materialNames.resize(materialSlotCount);
         for (size_t i = 0; i < materialSlotCount; ++i)
@@ -546,7 +541,7 @@ size_t MeshRenderer::GetExpectedMaterialSlotCount()
     {
         if (auto* mesh = meshFilter->ResolveMesh())
         {
-            return GetMaterialSlotCountFromIndex(mesh->GetMaterialIndex());
+            return RequiredMaterialSlots(*mesh);
         }
     }
 

@@ -316,19 +316,13 @@ private:
     {
         std::string nodeKey;
         std::string materialKey;
-        // Geometry artifact key for this residual. Equals the node's meshKey for
-        // a single-primitive node, or the synthesized primitive key for a split.
+        // A primitive key addresses one source range before the mesh is packed.
         std::string meshKey;
-        // Scene node key whose transform positions this residual (the parent node
-        // for primitive residuals).
         std::string transformNodeKey;
         Maths::Vector3 anchor;
     };
 
-    // Expands a mesh node into proxyable residuals. A single-primitive mesh is one
-    // residual; a split multi-primitive mesh becomes one residual per primitive so
-    // the cluster can merge them under their material groups. Nodes that are
-    // skinned, animated, or morph-driven are skipped entirely.
+    // Cluster by material while sharing the original node transform across sections.
     const auto expandNodeResiduals = [&](const ImportedSceneNode& node) -> std::vector<Residual>
     {
         std::vector<Residual> residuals;
@@ -355,8 +349,7 @@ private:
             return residuals;
         }
 
-        // Split mesh: each primitive becomes its own residual keyed by the
-        // synthesized primitive source key the prefab uses for the child object.
+        // The scene proxy registry uses the same per-draw key for grouped meshes.
         for (size_t primitiveIndex = 0u; primitiveIndex < mesh->primitives.size(); ++primitiveIndex)
         {
             const auto materialKey = mesh->primitives[primitiveIndex].materialKey;

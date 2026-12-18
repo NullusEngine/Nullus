@@ -3,6 +3,7 @@
 #include "Rendering/RenderDef.h"
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Rendering/Geometry/Vertex.h"
+#include "Rendering/Geometry/SubMesh.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct NLS_RENDER_API MeshRuntimeUploadRequest
         uint32_t materialIndex = 0u;
         BoundingSphere boundingSphere;
         float screenSize = 0.0f;
+        std::vector<SubMesh> subMeshes;
     };
 
     std::vector<Vertex> vertices;
@@ -38,6 +40,7 @@ struct NLS_RENDER_API MeshRuntimeUploadRequest
     std::string debugName;
     std::vector<LODResource> lodResources;
     uint32_t minLOD = 0u;
+    std::vector<SubMesh> subMeshes;
 
     size_t ByteSize() const
     {

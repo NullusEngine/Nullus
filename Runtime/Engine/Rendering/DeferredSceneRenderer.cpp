@@ -358,9 +358,9 @@ constexpr auto kLightingSource = "DeferredLighting.hlsl";
 		const auto indexCount = rhiMesh->GetIndexCount();
 		if (indexBuffer != nullptr && indexCount > 0u)
 		{
-			commandBuffer->BindIndexBuffer({ indexBuffer, 0, rhiMesh->GetIndexType() });
-			commandBuffer->DrawIndexed(indexCount, instanceCount, 0, 0, 0);
-			return;
+            commandBuffer->BindIndexBuffer({indexBuffer, rhiMesh->GetIndexBufferOffset(), rhiMesh->GetIndexType()});
+            commandBuffer->DrawIndexed(indexCount, instanceCount, 0, 0, 0);
+            return;
 		}
 
 		const auto vertexCount = rhiMesh->GetVertexCount();

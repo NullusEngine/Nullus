@@ -9,6 +9,8 @@ struct DistanceFieldSourceMesh
 {
     std::string key, logicalKey, geometryIdentity;
     bool participates = true;
+    /// Opaque section ordinals for mixed-material meshes. Empty selects the entire mesh.
+    std::vector<uint32_t> sections;
 };
 struct DistanceFieldSourceGroup
 {

@@ -45,7 +45,7 @@ namespace NLS::Engine
     void SceneRenderStore::QueueRetiredResources(
         const SceneProxyResourceBinding& resources)
     {
-        if (resources.meshHandle == nullptr && resources.materialHandle == nullptr && !resources.materialSnapshot)
+        if (!resources.meshHandle && !resources.transientMeshOwner && !resources.materialHandle && !resources.materialSnapshot)
             return;
 
         m_retiredResources.push_back({ resources, std::nullopt });
@@ -127,6 +127,8 @@ namespace NLS::Engine
                 continue;
             if (retired.resources.meshHandle != nullptr)
                 owners.push_back(retired.resources.meshHandle);
+            if (retired.resources.transientMeshOwner)
+                owners.push_back(retired.resources.transientMeshOwner);
             if (retired.resources.materialHandle != nullptr)
                 owners.push_back(retired.resources.materialHandle);
             if (retired.resources.materialSnapshot)

@@ -167,9 +167,11 @@ namespace NLS::Editor
 
             if (meshRenderer != nullptr && meshRenderer->IsSelfEnabled())
             {
-                auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
-                if (mesh != nullptr)
+                auto* model = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
+                for (size_t i = 0; model && i < model->GetSubMeshCount(); ++i)
                 {
+                    const auto section = model->GetSubMeshView(i);
+                    auto* mesh = section ? section.get() : model;
                     NLS::Render::Material* sourceMaterial = nullptr;
                     const auto materialIndex = mesh->GetMaterialIndex();
                     if (materialIndex < meshRenderer->GetMaterials().size())

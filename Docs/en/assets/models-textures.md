@@ -4,7 +4,7 @@ This page covers the two most common asset kinds in the content pipeline: models
 
 ## Model import
 
-Models are imported through Assimp, covering glTF, FBX, OBJ, and related formats. One import produces several sub-assets:
+Model import supports glTF, FBX, OBJ, and related formats. One import produces several sub-assets.
 
 | Sub-asset type | Notes |
 | --- | --- |
@@ -14,6 +14,12 @@ Models are imported through Assimp, covering glTF, FBX, OBJ, and related formats
 | `Prefab` | Prefab generated from the scene hierarchy, marked generated read-only |
 
 After import, the relationships between model, meshes, materials, and textures are recorded in the asset database and the artifact manifest, and resolved at runtime through asset IDs.
+
+### Static meshes with multiple materials
+
+Expand an imported FBX or glTF model in the Asset Browser to browse meshes by source geometry. Drag the model into a scene, select the original mesh node, and replace a material in the MeshRenderer's Materials array. A mesh with two material sections has one MeshFilter and one MeshRenderer. Each SubMesh specifies a triangle index range and a material slot. Sections follow source order, including repeated materials and empty slots.
+
+The Assimp FBX reader groups static sections with unambiguous bindings on the same node. In files without animations, bones, cameras, or lights, it folds unbranched pivot chains into the corresponding node when translation, rotation, and scale can represent the combined transform. Skinned and morph meshes that require independent deformation streams keep separate primitive bindings. Enabling HLOD also generates proxy meshes.
 
 ## Material conversion
 

@@ -5834,15 +5834,9 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
         "MeshRenderer",
         "PreviewSecond/MeshRenderer",
         ObjectRecordState::Alive,
-        {
-            {
-                "materials",
-                PropertyValue::Array({PropertyValue::ObjectReference(ObjectIdentifier::Asset(
-                    NLS::Engine::AssetId(materialBId.GetGuid()),
-                    1,
-                    "material:HeroB"))})
-            }
-        },
+        {{"materials",
+          PropertyValue::Array({PropertyValue::ObjectReference(ObjectIdentifier::Asset(NLS::Engine::AssetId(materialBId.GetGuid()), 1, "material:HeroB")),
+                                PropertyValue::ObjectReference(ObjectIdentifier::Asset(NLS::Engine::AssetId(materialId.GetGuid()), 1, "material:Hero"))})}},
         MakeLocalIdentifierInFile(secondMeshRendererId)});
     prefab.resolvedAssets.push_back({meshBId, "Mesh", "mesh:HeroB", meshBArtifactPath});
     prefab.resolvedAssets.push_back({materialBId, "Material", "material:HeroB", materialBArtifactPath});
@@ -5856,7 +5850,13 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
         1u,
         prefabPayload);
     WriteBinaryFile(root / meshArtifactPath, NLS::Render::SerializeMeshArtifact(LitTriangleMeshArtifact()));
-    WriteBinaryFile(root / meshBArtifactPath, NLS::Render::SerializeMeshArtifact(LitTriangleMeshArtifact()));
+    auto twoSections = LitTriangleMeshArtifact();
+    auto midpoint = twoSections.vertices[0];
+    midpoint.position[0] = 0.0f;
+    twoSections.vertices.push_back(midpoint);
+    twoSections.indices = {0, 3, 2, 3, 1, 2};
+    twoSections.subMeshes = {{0, 3, 0, 1}, {3, 3, 1, 0}};
+    WriteBinaryFile(root / meshBArtifactPath, NLS::Render::SerializeMeshArtifact(twoSections));
     WriteSerializedFileTextFile(
         root / materialArtifactPath,
         ArtifactType::Material,
@@ -5946,17 +5946,17 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
         GTEST_SKIP() << "No explicit GPU backend is available for prefab thumbnail render verification.";
     }
 
-    const auto meshArtifact = LitTriangleMeshArtifact();
-    auto makeMesh = [&meshArtifact]()
+    auto makeMesh = [](const NLS::Render::MeshArtifactData& meshArtifact)
     {
         return new NLS::Render::Mesh(
             meshArtifact.vertices,
             meshArtifact.indices,
             meshArtifact.materialIndex,
             NLS::Render::MeshBufferUploadMode::CpuToGpu,
-            meshArtifact.boundingSphere);
+            meshArtifact.boundingSphere,
+            meshArtifact.subMeshes);
     };
-    meshManager.RegisterResource((root / meshArtifactPath).generic_string(), makeMesh());
+    meshManager.RegisterResource((root / meshArtifactPath).generic_string(), makeMesh(LitTriangleMeshArtifact()));
     auto* shader = shaderManager.GetResource(":Shaders/StandardPBR.hlsl", true);
     ASSERT_NE(shader, nullptr);
     shader->SetImportedShaderLabPassForTesting(
@@ -5964,17 +5964,25 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
         "shader:standardpbr/forward#thumbnail-prefab",
         "Forward",
         {});
+    auto* gBuffer = shaderManager.GetResource(":Shaders/DeferredGBuffer.hlsl", true);
+    ASSERT_NE(gBuffer, nullptr);
+    gBuffer->SetImportedShaderLabPassForTesting(
+        "Assets/Engine/Shaders/ShaderLab/StandardPBR.shader",
+        "shader:standardpbr/gbuffer#thumbnail-prefab",
+        "GBuffer",
+        {});
     auto* whiteTexture = NLS::Render::TextureLoader::CreatePixel(255u, 255u, 255u, 255u);
     auto* blackTexture = NLS::Render::TextureLoader::CreatePixel(0u, 0u, 0u, 255u);
     ASSERT_NE(whiteTexture, nullptr);
     ASSERT_NE(blackTexture, nullptr);
     textureManager.RegisterResource(":test/thumbnail-prefab-white", whiteTexture);
     textureManager.RegisterResource(":test/thumbnail-prefab-black", blackTexture);
-    auto makeMaterial = [shader, whiteTexture, blackTexture](const NLS::Maths::Vector4& color)
+    auto makeMaterial = [shader, gBuffer, whiteTexture, blackTexture](const NLS::Maths::Vector4& color)
     {
         auto* material = new NLS::Render::Material(shader);
         material->SetShaderLabSourcePath("Assets/Engine/Shaders/ShaderLab/StandardPBR.shader");
         material->RegisterShaderLabPassShader(shader);
+        material->RegisterShaderLabPassShader(gBuffer);
         material->SetRawParameter("u_Albedo", color);
         material->SetRawParameter("u_Metallic", 0.0f);
         material->SetRawParameter("u_Roughness", 0.72f);
@@ -6027,7 +6035,7 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
     EXPECT_GT(meshManager.asyncRequestCount, 0u)
         << "The second Mesh must be observed as a missing resource before the completion retry.";
 
-    meshManager.RegisterResource((root / meshBArtifactPath).generic_string(), makeMesh());
+    meshManager.RegisterResource((root / meshBArtifactPath).generic_string(), makeMesh(twoSections));
     materialManager.RegisterResource(
         (root / materialBArtifactPath).generic_string(),
         makeMaterial(NLS::Maths::Vector4(0.20f, 0.70f, 0.95f, 1.0f)));
@@ -6053,9 +6061,9 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewRendersReadyPrefabToVisiblePix
         << "The DX12 preview texture should be publishable before readback/PNG persistence completes.";
     ASSERT_EQ(rendered.width, 64u);
     ASSERT_EQ(rendered.height, 64u);
-    EXPECT_EQ(rendered.expectedSceneDrawCount, 2u);
-    EXPECT_EQ(rendered.rawVisibleDrawCount, 2u);
-    EXPECT_EQ(rendered.submittedSceneDrawCount, 2u);
+    EXPECT_EQ(rendered.expectedSceneDrawCount, 3u);
+    EXPECT_EQ(rendered.rawVisibleDrawCount, 3u);
+    EXPECT_EQ(rendered.submittedSceneDrawCount, 3u);
     const auto reuseStatsAfterFirstRender = renderer.GetReuseStats();
     EXPECT_GE(reuseStatsAfterFirstRender.previewSceneUseCount, 1u);
     EXPECT_EQ(reuseStatsAfterFirstRender.renderTargetAllocationCount, 1u);

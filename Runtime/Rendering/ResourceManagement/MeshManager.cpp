@@ -140,7 +140,8 @@ NLS::Render::Mesh* CreateRuntimeMesh(
         request.indices,
         request.materialIndex,
         NLS::Render::MeshBufferUploadMode::GpuOnly,
-        request.boundingSphere);
+        request.boundingSphere,
+        request.subMeshes);
     if (!request.lodResources.empty())
     {
         std::vector<std::unique_ptr<NLS::Render::Mesh>> lods;
@@ -153,7 +154,8 @@ NLS::Render::Mesh* CreateRuntimeMesh(
                 lod.indices,
                 lod.materialIndex,
                 NLS::Render::MeshBufferUploadMode::GpuOnly,
-                lod.boundingSphere));
+                lod.boundingSphere,
+                lod.subMeshes));
             screenSizes.push_back(lod.screenSize);
         }
         root->SetLODResources(std::move(lods), std::move(screenSizes), request.minLOD);
@@ -1030,15 +1032,14 @@ void PumpAsyncMeshArtifactLoads(
                 uploadRequest.vertices = std::move(lod0.vertices);
                 uploadRequest.indices = std::move(lod0.indices);
                 uploadRequest.materialIndex = lod0.materialIndex;
+                uploadRequest.subMeshes = std::move(lod0.subMeshes);
                 uploadRequest.boundingSphere = lod0.boundingSphere;
                 uploadRequest.minLOD = artifact->minLOD;
                 uploadRequest.lodResources.reserve(artifact->lodResources.size() - 1u);
                 for (size_t lodIndex = 1u; lodIndex < artifact->lodResources.size(); ++lodIndex)
                 {
                     auto& level = artifact->lodResources[lodIndex];
-                    uploadRequest.lodResources.push_back({
-                        std::move(level.mesh.vertices), std::move(level.mesh.indices),
-                        level.mesh.materialIndex, level.mesh.boundingSphere, level.screenSize});
+                    uploadRequest.lodResources.push_back({std::move(level.mesh.vertices), std::move(level.mesh.indices), level.mesh.materialIndex, level.mesh.boundingSphere, level.screenSize, std::move(level.mesh.subMeshes)});
                 }
                 uploadRequest.debugName = request.path;
                 const uint64_t uploadRequestId =
@@ -1752,7 +1753,8 @@ size_t MeshManager::CompleteDeferredLODs(
                 level.mesh.indices,
                 level.mesh.materialIndex,
                 NLS::Render::MeshBufferUploadMode::GpuOnly,
-                level.mesh.boundingSphere));
+                level.mesh.boundingSphere,
+                level.mesh.subMeshes));
             screenSizes.push_back(level.screenSize);
         }
 
@@ -2261,15 +2263,15 @@ void MeshManager::ReloadResource(Mesh* resource, const std::string& path)
         lod0.indices,
         lod0.materialIndex,
         NLS::Render::MeshBufferUploadMode::GpuOnly,
-        lod0.boundingSphere);
+        lod0.boundingSphere,
+        lod0.subMeshes);
     std::vector<std::unique_ptr<MeshManager::Mesh>> lods;
     std::vector<float> screenSizes;
     for (size_t index = 1u; index < meshArtifact->lodResources.size(); ++index)
     {
         const auto& level = meshArtifact->lodResources[index];
         lods.push_back(std::make_unique<MeshManager::Mesh>(
-            level.mesh.vertices, level.mesh.indices, level.mesh.materialIndex,
-            NLS::Render::MeshBufferUploadMode::GpuOnly, level.mesh.boundingSphere));
+            level.mesh.vertices, level.mesh.indices, level.mesh.materialIndex, NLS::Render::MeshBufferUploadMode::GpuOnly, level.mesh.boundingSphere, level.mesh.subMeshes));
         screenSizes.push_back(level.screenSize);
     }
     screenSizes.insert(screenSizes.begin(), meshArtifact->lodResources.front().screenSize);

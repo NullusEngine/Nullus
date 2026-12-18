@@ -4,10 +4,11 @@
 
 namespace NLS::Render
 {
-RHIMeshAdapter::RHIMeshAdapter(const Mesh& mesh)
+RHIMeshAdapter::RHIMeshAdapter(const Mesh& mesh, uint32_t firstIndex, uint32_t indexCount)
 {
     m_vertexCount = mesh.GetVertexCount();
-    m_indexCount = mesh.GetIndexCount();
+    m_indexCount = indexCount ? indexCount : mesh.GetIndexCount();
+    m_indexOffset = static_cast<uint64_t>(firstIndex) * sizeof(uint32_t);
     m_vertexStride = sizeof(Vertex);
 
     // Get formal RHI buffers from mesh's VertexBuffer/IndexBuffer

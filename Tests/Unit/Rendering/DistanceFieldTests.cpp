@@ -157,6 +157,25 @@ TEST(DistanceFieldBuildOptimizationTests, PersistentMipsResumeWithoutRebuildingC
     ASSERT_TRUE(BuildMeshDistanceField({&mesh,1},settings,nullptr,nullptr,&options).success);EXPECT_EQ(stats.builtMips,0u);
 }
 
+TEST(DistanceFieldBuildOptimizationTests, SubMeshesExcludeTransparentTrianglesFromBakedGeometry)
+{
+    NLS::Render::ImportedScene scene;
+    scene.materials.resize(2);
+    scene.materials[0].alphaMode = "BLEND";
+    auto mesh = Box();
+    const auto size = static_cast<uint32_t>(mesh.indices.size());
+    mesh.subMeshes = {{0, 3, 0, 1}, {3, size - 3, 1, 0}};
+    const auto descriptor = DescribeDistanceFieldSource(scene, {{"mesh:glass", mesh}});
+    const auto restored = DeserializeDistanceFieldSource(SerializeDistanceFieldSource(descriptor));
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->meshes.size(), 1u);
+    EXPECT_TRUE(restored->meshes.front().participates);
+    EXPECT_EQ(restored->meshes.front().sections, std::vector<uint32_t>{0u});
+    mesh.indices.resize(3u);
+    mesh.subMeshes.clear();
+    EXPECT_EQ(restored->meshes.front().geometryIdentity, ComputeDistanceFieldGeometryIdentity({&mesh, 1}));
+}
+
 TEST(DistanceFieldBuildOptimizationTests, CoarseJointFieldWorksBeforeFallbackArtifactsExist)
 {
     namespace ca=NLS::Core;

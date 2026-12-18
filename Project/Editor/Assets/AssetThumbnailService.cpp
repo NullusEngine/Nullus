@@ -4779,6 +4779,7 @@ DownsampledThumbnail RenderMeshSetThumbnail(
     };
     for (const auto& mesh : meshes)
     {
+        size_t section = 0;
         for (size_t index = 0u; index + 2u < mesh.indices.size(); index += 3u)
         {
             if (index % (3u * 128u) == 0u && IsThumbnailGenerationCancelled(cancelToken))
@@ -4792,7 +4793,10 @@ DownsampledThumbnail RenderMeshSetThumbnail(
             const auto& v1 = mesh.vertices[i1];
             const auto& v2 = mesh.vertices[i2];
             const auto fallbackNormal = TriangleFallbackNormal(v0, v1, v2);
-            rasterize({{project(v0, fallbackNormal), project(v1, fallbackNormal), project(v2, fallbackNormal)}, mesh.materialIndex});
+            while (section + 1u < mesh.subMeshes.size() && index >= mesh.subMeshes[section + 1u].firstIndex)
+                ++section;
+            const auto material = mesh.subMeshes.empty() ? mesh.materialIndex : mesh.subMeshes[section].sourceMaterialIndex;
+            rasterize({{project(v0, fallbackNormal), project(v1, fallbackNormal), project(v2, fallbackNormal)}, material});
         }
     }
 

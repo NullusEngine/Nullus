@@ -19,6 +19,9 @@ public:
     virtual EPrimitiveMode GetPrimitiveMode() const = 0;
     virtual uint32_t GetVertexStride() const = 0;
     virtual IndexType GetIndexType() const = 0;
+    /// @brief Return the byte offset for binding this view of the index buffer.
+    /// @return Zero for a complete buffer, or the start of the selected submesh.
+    virtual uint64_t GetIndexBufferOffset() const { return 0u; }
     virtual void NotifySubmitted(uint64_t frameId)const {(void)frameId;}
 };
 }

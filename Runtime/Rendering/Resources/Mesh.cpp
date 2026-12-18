@@ -4,6 +4,8 @@
 #include "Rendering/RHI/Core/RHIMeshAdapter.h"
 
 #include <atomic>
+#include <algorithm>
+#include <stdexcept>
 #include <Profiling/PerformanceStageStats.h>
 
 namespace NLS::Render
@@ -15,8 +17,7 @@ std::unique_ptr<Mesh> Mesh::CreateFromArtifact(
     if (bundle.lodResources.empty())
         return nullptr;
     const auto& lod0 = bundle.lodResources.front().mesh;
-    auto root = std::make_unique<Mesh>(lod0.vertices, lod0.indices, lod0.materialIndex,
-        MeshBufferUploadMode::GpuOnly, lod0.boundingSphere);
+    auto root = std::make_unique<Mesh>(lod0.vertices, lod0.indices, lod0.materialIndex, MeshBufferUploadMode::GpuOnly, lod0.boundingSphere, lod0.subMeshes);
     const uint32_t uploadLODCount = static_cast<uint32_t>((std::min)(
         bundle.lodResources.size(),
         static_cast<size_t>(maxLODCount)));
@@ -30,9 +31,7 @@ std::unique_ptr<Mesh> Mesh::CreateFromArtifact(
     for (uint32_t index = 1u; index < uploadLODCount; ++index)
     {
         const auto& level = bundle.lodResources[index];
-        lods.push_back(std::make_unique<Mesh>(level.mesh.vertices, level.mesh.indices,
-            level.mesh.materialIndex, MeshBufferUploadMode::GpuOnly,
-            level.mesh.boundingSphere));
+        lods.push_back(std::make_unique<Mesh>(level.mesh.vertices, level.mesh.indices, level.mesh.materialIndex, MeshBufferUploadMode::GpuOnly, level.mesh.boundingSphere, level.mesh.subMeshes));
         screenSizes.push_back(level.screenSize);
     }
     root->SetLODResources(std::move(lods), std::move(screenSizes), bundle.minLOD);
@@ -109,21 +108,26 @@ Mesh::Mesh(
 }
 
 Mesh::Mesh(
-	const std::vector<Vertex>& vertices,
-	const std::vector<uint32_t>& indices,
-	uint32_t materialIndex,
-	const MeshBufferUploadMode uploadMode,
-	const BoundingSphere& boundingSphere)
-	: m_vertexCount(static_cast<uint32_t>(vertices.size()))
-	, m_indicesCount(static_cast<uint32_t>(indices.size()))
-	, m_materialIndex(materialIndex)
-	, m_boundingSphere(boundingSphere)
-	, m_bounds(Render::ComputeBounds(vertices))
-	, m_instanceId(NextMeshInstanceId())
+    const std::vector<Vertex>& vertices,
+    const std::vector<uint32_t>& indices,
+    uint32_t materialIndex,
+    const MeshBufferUploadMode uploadMode,
+    const BoundingSphere& boundingSphere,
+    std::span<const SubMesh> subMeshes)
+    : m_vertexCount(static_cast<uint32_t>(vertices.size()))
+    , m_indicesCount(static_cast<uint32_t>(indices.size()))
+    , m_materialIndex(subMeshes.empty() ? materialIndex : subMeshes.front().materialIndex)
+    , m_subMeshes(subMeshes.begin(), subMeshes.end())
+    , m_boundingSphere(boundingSphere)
+    , m_bounds(Render::ComputeBounds(vertices))
+    , m_instanceId(NextMeshInstanceId())
 {
-	CreateBuffers(vertices, indices, uploadMode);
-	m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
-	TouchMeshMutationEpoch();
+    if (!ValidSubMeshRanges(subMeshes, m_indicesCount))
+        throw std::invalid_argument("Invalid mesh index ranges");
+    CreateBuffers(vertices, indices, uploadMode);
+    m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
+    RebuildSubMeshViews();
+    TouchMeshMutationEpoch();
 }
 
 Mesh::~Mesh()
@@ -151,17 +155,20 @@ uint32_t Mesh::GetIndexCount() const
 
 MeshBufferView Mesh::GetVertexBufferView() const
 {
-	return MeshBufferView{
-		m_vertexBuffer ? m_vertexBuffer->GetBufferHandle() : nullptr,
-		m_vertexStride,
-		0u
-	};
+    if (!m_vertexBuffer && m_rhiMesh)
+        return {m_rhiMesh->GetVertexBuffer(), m_rhiMesh->GetVertexStride(), 0u};
+    return MeshBufferView{
+        m_vertexBuffer ? m_vertexBuffer->GetBufferHandle() : nullptr,
+        m_vertexStride,
+        0u};
 }
 
 std::optional<MeshBufferView> Mesh::GetIndexBufferView() const
 {
-	if (!m_indexBuffer || m_indicesCount == 0)
-		return std::nullopt;
+    if (!m_indexBuffer && m_rhiMesh && m_indicesCount)
+        return MeshBufferView{m_rhiMesh->GetIndexBuffer(), sizeof(uint32_t), static_cast<size_t>(m_rhiMesh->GetIndexBufferOffset())};
+    if (!m_indexBuffer || m_indicesCount == 0)
+        return std::nullopt;
 
 	return MeshBufferView{
 		m_indexBuffer ? m_indexBuffer->GetBufferHandle() : nullptr,
@@ -173,6 +180,54 @@ std::optional<MeshBufferView> Mesh::GetIndexBufferView() const
 uint32_t Mesh::GetMaterialIndex() const
 {
 	return m_materialIndex;
+}
+
+SubMesh Mesh::GetSubMesh(size_t index) const
+{
+    if (index >= GetSubMeshCount())
+        return {};
+    return m_subMeshes.empty() ? SubMesh{0u, m_indicesCount, m_materialIndex} : m_subMeshes[index];
+}
+
+std::shared_ptr<Mesh> Mesh::GetSubMeshView(size_t index) const
+{
+    return index < m_subMeshViews.size() ? m_subMeshViews[index] : nullptr;
+}
+
+size_t Mesh::GetMaterialSlotCount() const
+{
+    size_t count = static_cast<size_t>(m_materialIndex) + 1u;
+    for (const auto& range : m_subMeshes)
+        count = (std::max)(count, static_cast<size_t>(range.materialIndex) + 1u);
+    return count;
+}
+
+void Mesh::RebuildSubMeshViews()
+{
+    m_subMeshViews.clear();
+    if (m_subMeshes.size() <= 1u)
+        return;
+    m_subMeshViews.reserve(m_subMeshes.size());
+    for (size_t index = 0; index < m_subMeshes.size(); ++index)
+    {
+        const auto makeView = [index](Mesh& level)
+        {
+            const auto range = level.GetSubMesh(index);
+            auto geometry = std::make_shared<RHIMeshAdapter>(level, range.firstIndex, range.indexCount);
+            return std::make_unique<Mesh>(std::move(geometry), range.materialIndex, level.GetBounds(), level.GetBoundingSphere(), level.GetSkinningFrame());
+        };
+        auto view = makeView(*this);
+        view->m_sourceArtifactPath = std::atomic_load(&m_sourceArtifactPath);
+        for (const auto& level : m_lodResources)
+        {
+            if (!level || level->GetSubMeshCount() != m_subMeshes.size() || level->GetSubMesh(index).materialIndex != m_subMeshes[index].materialIndex)
+                break;
+            view->m_lodResources.push_back(makeView(*level));
+        }
+        view->m_lodScreenSizes = m_lodScreenSizes;
+        view->m_minLOD = (std::min)(m_minLOD, view->GetLODCount() - 1u);
+        m_subMeshViews.emplace_back(std::move(view));
+    }
 }
 
 const Render::BoundingSphere& Mesh::GetBoundingSphere() const
@@ -206,6 +261,8 @@ void Mesh::SetSourceArtifactPath(std::string path)
     if (previous != nullptr && *previous == path)
         return;
     std::atomic_store(&m_sourceArtifactPath, std::make_shared<const std::string>(std::move(path)));
+    for (auto& view : m_subMeshViews)
+        std::atomic_store(&view->m_sourceArtifactPath, std::atomic_load(&m_sourceArtifactPath));
     MeshSourceArtifactEpoch().fetch_add(1u, std::memory_order_release);
 }
 
@@ -248,8 +305,9 @@ void Mesh::SetLODResources(
 	if (!m_lodScreenSizes.empty())
 		m_lodScreenSizes[0] = 1.0f;
 	m_minLOD = std::min(minLOD, GetLODCount() - 1u);
-	TouchContentRevision();
-	TouchMeshMutationEpoch();
+    RebuildSubMeshViews();
+    TouchContentRevision();
+    TouchMeshMutationEpoch();
 }
 
 uint32_t Mesh::GetMinLOD() const
@@ -258,21 +316,27 @@ uint32_t Mesh::GetMinLOD() const
 }
 
 void Mesh::Reload(
-	const std::vector<Vertex>& vertices,
-	const std::vector<uint32_t>& indices,
-	const uint32_t materialIndex,
-	const MeshBufferUploadMode uploadMode,
-	const BoundingSphere& boundingSphere)
+    const std::vector<Vertex>& vertices,
+    const std::vector<uint32_t>& indices,
+    const uint32_t materialIndex,
+    const MeshBufferUploadMode uploadMode,
+    const BoundingSphere& boundingSphere,
+    std::span<const SubMesh> subMeshes)
 {
-	m_vertexCount = static_cast<uint32_t>(vertices.size());
-	m_indicesCount = static_cast<uint32_t>(indices.size());
-	m_materialIndex = materialIndex;
-	m_boundingSphere = boundingSphere;
-	m_bounds = Render::ComputeBounds(vertices);
-	CreateBuffers(vertices, indices, uploadMode);
-	m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
-	TouchContentRevision();
-	TouchMeshMutationEpoch();
+    if (!ValidSubMeshRanges(subMeshes, static_cast<uint32_t>(indices.size())))
+        throw std::invalid_argument("Invalid mesh index ranges");
+    m_subMeshes.assign(subMeshes.begin(), subMeshes.end());
+    m_vertexCount = static_cast<uint32_t>(vertices.size());
+    m_indicesCount = static_cast<uint32_t>(indices.size());
+    m_materialIndex = subMeshes.empty() ? materialIndex : subMeshes.front().materialIndex;
+    m_boundingSphere = boundingSphere;
+    m_bounds = Render::ComputeBounds(vertices);
+    m_rhiMesh.reset();
+    CreateBuffers(vertices, indices, uploadMode);
+    m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
+    RebuildSubMeshViews();
+    TouchContentRevision();
+    TouchMeshMutationEpoch();
 }
 
 bool Mesh::UpdateVertices(

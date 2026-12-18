@@ -157,7 +157,7 @@ jobs:
           }
           # No usable GPU on this runner: the rendering suites would wait for a
           # frame that never arrives, so only the CPU-only executables run.
-          ctest --test-dir build/macos -C Release --output-on-failure \
+          ctest --test-dir build/macos -C Release -j 2 --output-on-failure \
             --no-tests=error -LE performance \
             -R '^(NullusBuildTests|NullusPropertyControlsTests)$'
           run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

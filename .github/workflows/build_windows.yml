@@ -259,7 +259,9 @@ jobs:
             Get-Content $unitLog -Tail 200 | ForEach-Object { Write-Output "::error::$_" }
             exit $unitExit
           }
-          & ctest --test-dir build/windows -C "${{ env.NLS_BUILD_CONFIGURATION }}" --output-on-failure `
+          # -j 2: the remaining executables are independent processes. The GPU suites
+          # carry RESOURCE_LOCK/RUN_SERIAL, so they still run alone.
+          & ctest --test-dir build/windows -C "${{ env.NLS_BUILD_CONFIGURATION }}" -j 2 --output-on-failure `
             --no-tests=error -LE performance -E '^NullusUnitTests$'
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE

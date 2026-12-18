@@ -169,6 +169,8 @@ jobs:
           # ThirdPartyPristineCheck is included deliberately: it is the licence and
           # reproducibility gate, and the shared runners are where a tracked vendor
           # tree or a stale notices bundle would otherwise slip through unnoticed.
-          ctest --test-dir build/linux -C Debug --output-on-failure \
+          # -j 2: the remaining executables are independent processes. The GPU suites
+          # carry RUN_SERIAL, so they still run alone.
+          ctest --test-dir build/linux -C Debug -j 2 --output-on-failure \
             --no-tests=error -LE performance -E '^NullusUnitTests$'
           run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

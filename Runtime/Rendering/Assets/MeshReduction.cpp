@@ -48,13 +48,20 @@ bool IsValidInput(const MeshArtifactData& mesh)
 std::optional<MeshArtifactData> CompactMesh(
     const MeshArtifactData& source,
     const uint32_t* indices,
-    const size_t indexCount)
+    const size_t indexCount,
+    std::vector<uint32_t>* sectionRemap = nullptr)
 {
     if (indices == nullptr || indexCount == 0u || indexCount % 3u != 0u)
         return std::nullopt;
 
     constexpr uint32_t kUnmapped = std::numeric_limits<uint32_t>::max();
-    std::vector<uint32_t> remap(source.vertices.size(), kUnmapped);
+    std::vector<uint32_t> localRemap;
+    auto& remap = sectionRemap ? *sectionRemap : localRemap;
+    if (remap.empty())
+        remap.resize(source.vertices.size(), kUnmapped);
+    else
+        for (size_t i = 0; i < indexCount; ++i)
+            remap[indices[i]] = kUnmapped;
 
     MeshArtifactData result;
     result.materialIndex = source.materialIndex;
@@ -136,6 +143,41 @@ std::optional<MeshArtifactData> ReduceMeshArtifactInternal(
         return std::nullopt;
 
     const auto sourceTriangleCount = source.indices.size() / 3u;
+    if (!source.subMeshes.empty())
+    {
+        if (!ValidSubMeshRanges(source.subMeshes, static_cast<uint32_t>(source.indices.size())) || targetTriangleCount < source.subMeshes.size())
+            return std::nullopt;
+
+        MeshArtifactData result;
+        result.materialIndex = source.subMeshes.front().materialIndex;
+        auto remaining = (std::min)(sourceTriangleCount, static_cast<size_t>(targetTriangleCount));
+        auto trianglesLeft = sourceTriangleCount;
+        std::vector<uint32_t> sectionRemap;
+        for (const auto& range : source.subMeshes)
+        {
+            const auto count = range.indexCount / 3u;
+            const size_t reserve = source.subMeshes.size() - result.subMeshes.size() - 1u;
+            const auto target = std::clamp<size_t>(remaining * count / trianglesLeft, 1u, remaining - reserve);
+            auto part = CompactMesh(source, source.indices.data() + range.firstIndex, range.indexCount, &sectionRemap);
+            if (!part)
+                return std::nullopt;
+            if (target < part->indices.size() / 3u)
+                part = ReduceMeshArtifactInternal(*part, static_cast<uint32_t>(target), maximumRelativeError, allowDecimationFallback);
+            if (!part || result.vertices.size() + part->vertices.size() > UINT32_MAX)
+                return std::nullopt;
+
+            const auto base = static_cast<uint32_t>(result.vertices.size());
+            result.subMeshes.push_back({static_cast<uint32_t>(result.indices.size()), static_cast<uint32_t>(part->indices.size()), range.materialIndex, range.sourceMaterialIndex});
+            result.vertices.insert(result.vertices.end(), part->vertices.begin(), part->vertices.end());
+            for (const auto index : part->indices)
+                result.indices.push_back(base + index);
+            remaining -= target;
+            trianglesLeft -= count;
+        }
+        result.boundingSphere = ComputeBoundingSphere(result.vertices);
+        result.hasBoundingSphere = true;
+        return result;
+    }
     if (targetTriangleCount >= sourceTriangleCount)
         return CompactMesh(source, source.indices.data(), source.indices.size());
 

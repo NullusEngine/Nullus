@@ -3,6 +3,7 @@
 #include "RenderDef.h"
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Rendering/Geometry/Vertex.h"
+#include "Rendering/Geometry/SubMesh.h"
 
 #include <atomic>
 #include <cstdint>
@@ -21,6 +22,7 @@ struct MeshArtifactData
     uint32_t materialIndex = 0u;
     BoundingSphere boundingSphere{};
     bool hasBoundingSphere = false;
+    std::vector<SubMesh> subMeshes;
 };
 
 struct MeshArtifactHeaderPreview

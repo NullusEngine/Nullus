@@ -99,6 +99,48 @@ NLS::Render::MeshArtifactData MakeSubdividedCube(
     return mesh;
 }
 
+TEST(StaticMeshLODTests, SubMeshRangesRoundTripAcrossReductionAndLegacyPayloads)
+{
+    using namespace NLS::Render;
+    auto mesh = MakeSubdividedCube(3u, 7u);
+    const auto half = static_cast<uint32_t>(mesh.indices.size() / 2u);
+    auto old = DeserializeMeshArtifact(SerializeMeshArtifact(mesh));
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->materialIndex, 7u);
+    EXPECT_TRUE(old->subMeshes.empty());
+    mesh.subMeshes = {{0, half, 7}, {half, half, 13}};
+    auto reduced = ReduceMeshArtifact(mesh, 18u);
+    ASSERT_TRUE(reduced);
+    ASSERT_EQ(reduced->subMeshes.size(), 2u);
+    EXPECT_EQ(reduced->subMeshes[0].materialIndex, 7u);
+    EXPECT_EQ(reduced->subMeshes[1].materialIndex, 13u);
+    EXPECT_EQ(reduced->subMeshes[1].firstIndex, reduced->subMeshes[0].indexCount);
+    EXPECT_EQ(reduced->subMeshes[1].firstIndex + reduced->subMeshes[1].indexCount, reduced->indices.size());
+    EXPECT_LE(reduced->indices.size(), 54u);
+    MeshArtifactBundle bundle;
+    bundle.lodResources = {{mesh, 1.0f}, {*reduced, 0.5f}};
+    auto roundTrip = DeserializeMeshArtifactBundle(SerializeMeshArtifactBundle(bundle));
+    ASSERT_TRUE(roundTrip);
+    ASSERT_EQ(roundTrip->lodResources.size(), 2u);
+    EXPECT_EQ(roundTrip->lodResources[0].mesh.subMeshes, mesh.subMeshes);
+    EXPECT_EQ(roundTrip->lodResources[1].mesh.subMeshes, reduced->subMeshes);
+    EXPECT_EQ(roundTrip->lodResources[0].mesh.indices, mesh.indices);
+}
+
+TEST(StaticMeshLODTests, RejectsInvalidSubMeshCoverageAndVertexReferences)
+{
+    using namespace NLS::Render;
+    auto mesh = MakeSubdividedCube(1u);
+    mesh.subMeshes = {{0, 18, 0}, {15, 18, 1}};
+    EXPECT_TRUE(SerializeMeshArtifactPayload(mesh).empty());
+    mesh.subMeshes[1] = {18, 21, 1};
+    EXPECT_TRUE(SerializeMeshArtifactPayload(mesh).empty());
+    mesh.subMeshes[1] = {18, 18, 1};
+    EXPECT_FALSE(ReduceMeshArtifact(mesh, 1u));
+    mesh.indices.back() = static_cast<uint32_t>(mesh.vertices.size());
+    EXPECT_TRUE(SerializeMeshArtifactPayload(mesh).empty());
+}
+
 TEST(StaticMeshLODTests, BuiltinPresetsMatchUE426Defaults)
 {
     const StaticMeshLODSettingsRegistry registry;

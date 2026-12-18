@@ -24,6 +24,8 @@ constexpr uint32_t kMeshArtifactMagic = 0x484D4E4Eu; // "NNMH" little-endian.
 constexpr uint32_t kMeshArtifactVersion = 1u;
 constexpr uint32_t kMeshArtifactVersionWithBoundingSphere = 2u;
 constexpr uint32_t kMeshArtifactVersionPacked = 3u;
+constexpr uint32_t kMeshArtifactVersionSubMeshes = 4u;
+constexpr size_t kSubMeshRecordBytes = 4u * sizeof(uint32_t);
 constexpr uint32_t kMeshArtifactContainerSchemaVersion = 3u;
 constexpr uint32_t kMeshArtifactBundleMagic = 0x444F4C4Eu; // "NLOD"
 constexpr uint32_t kMeshArtifactBundleVersion = 2u;
@@ -164,11 +166,7 @@ bool ReadHeader(const ByteView bytes, MeshArtifactHeader& header)
         return false;
     }
 
-    return header.magic == kMeshArtifactMagic &&
-        (header.version == kMeshArtifactVersion ||
-            header.version == kMeshArtifactVersionWithBoundingSphere ||
-            header.version == kMeshArtifactVersionPacked) &&
-        header.vertexStride == MeshVertexStride(header.version);
+    return header.magic == kMeshArtifactMagic && (header.version == kMeshArtifactVersion || header.version == kMeshArtifactVersionWithBoundingSphere || header.version == kMeshArtifactVersionPacked || header.version == kMeshArtifactVersionSubMeshes) && header.vertexStride == MeshVertexStride(header.version);
 }
 
 bool ReadFloat(const ByteView bytes, size_t& offset, float& value)
@@ -203,7 +201,16 @@ std::vector<uint8_t> SerializeMeshArtifactPayload(const MeshArtifactData& mesh)
     MeshArtifactHeader header;
     header.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
     header.indexCount = static_cast<uint32_t>(mesh.indices.size());
-    header.materialIndex = mesh.materialIndex;
+    if (!ValidSubMeshRanges(mesh.subMeshes, header.indexCount))
+        return {};
+    if (!mesh.subMeshes.empty())
+    {
+        if (std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](uint32_t index)
+                        { return index >= header.vertexCount; }))
+            return {};
+        header.version = kMeshArtifactVersionSubMeshes;
+    }
+    header.materialIndex = mesh.subMeshes.empty() ? mesh.materialIndex : mesh.subMeshes.front().materialIndex;
     const auto boundingSphere = mesh.hasBoundingSphere
         ? mesh.boundingSphere
         : ComputeBoundingSphere(mesh.vertices);
@@ -216,12 +223,16 @@ std::vector<uint8_t> SerializeMeshArtifactPayload(const MeshArtifactData& mesh)
 
     std::vector<uint8_t> bytes;
     bytes.reserve(
-        sizeof(MeshArtifactHeader) +
-        sizeof(float) * 4u +
-        mesh.vertices.size() * sizeof(PackedMeshVertex) +
-        static_cast<size_t>(indexBytes));
+        sizeof(MeshArtifactHeader) + sizeof(float) * 4u + mesh.vertices.size() * sizeof(PackedMeshVertex) + static_cast<size_t>(indexBytes) + mesh.subMeshes.size() * kSubMeshRecordBytes);
     AppendHeader(bytes, header);
     AppendBoundingSphere(bytes, boundingSphere);
+    for (const auto& range : mesh.subMeshes)
+    {
+        AppendUInt32(bytes, range.firstIndex);
+        AppendUInt32(bytes, range.indexCount);
+        AppendUInt32(bytes, range.materialIndex);
+        AppendUInt32(bytes, range.sourceMaterialIndex);
+    }
 
     std::vector<PackedMeshVertex> packedVertices;
     packedVertices.reserve(mesh.vertices.size());
@@ -280,11 +291,14 @@ struct MeshArtifactPayloadLayout
     uint32_t indexStride = sizeof(uint32_t);
     bool hasBoundingSphere = false;
     bool packed = false;
+    std::vector<SubMesh> subMeshes;
 };
 
 std::optional<MeshArtifactPayloadLayout> ParseMeshArtifactPayloadLayout(
-    const ByteView payloadPrefix,
-    const uint64_t payloadSize)
+    ByteView payloadPrefix,
+    const uint64_t payloadSize,
+    NLS::Core::SerializedFileFileStream* stream = nullptr,
+    uint64_t payloadOffset = 0u)
 {
     MeshArtifactPayloadLayout layout;
     if (!ReadHeader(payloadPrefix, layout.header))
@@ -304,8 +318,7 @@ std::optional<MeshArtifactPayloadLayout> ParseMeshArtifactPayloadLayout(
 
     const auto dataBytes = layout.vertexBytes + layout.indexBytes;
     const auto headerAndBoundsBytes = static_cast<uint64_t>(sizeof(MeshArtifactHeader) + boundsBytes);
-    if (dataBytes > (std::numeric_limits<uint64_t>::max)() - headerAndBoundsBytes ||
-        headerAndBoundsBytes + dataBytes != payloadSize)
+    if (dataBytes > (std::numeric_limits<uint64_t>::max)() - headerAndBoundsBytes || headerAndBoundsBytes + dataBytes > payloadSize)
     {
         return std::nullopt;
     }
@@ -317,6 +330,36 @@ std::optional<MeshArtifactPayloadLayout> ParseMeshArtifactPayloadLayout(
             return std::nullopt;
         layout.hasBoundingSphere = true;
     }
+
+    const auto rangeBytes = payloadSize - headerAndBoundsBytes - dataBytes;
+    if (layout.header.version == kMeshArtifactVersionSubMeshes)
+    {
+        if (!rangeBytes || rangeBytes % kSubMeshRecordBytes || rangeBytes / kSubMeshRecordBytes > layout.header.indexCount / 3u)
+            return std::nullopt;
+        std::vector<uint8_t> table;
+        size_t offset = layout.dataOffset;
+        if (rangeBytes > payloadPrefix.size - offset)
+        {
+            if (!stream || rangeBytes > (std::numeric_limits<size_t>::max)())
+                return std::nullopt;
+            table.resize(static_cast<size_t>(rangeBytes));
+            if (!stream->ReadAt(payloadOffset + offset, table.data(), table.size()))
+                return std::nullopt;
+            payloadPrefix = {table.data(), table.size()};
+            offset = 0u;
+        }
+        layout.dataOffset += static_cast<size_t>(rangeBytes);
+        layout.subMeshes.resize(static_cast<size_t>(rangeBytes / kSubMeshRecordBytes));
+        for (auto& range : layout.subMeshes)
+        {
+            if (!ReadUInt32(payloadPrefix, offset, range.firstIndex) || !ReadUInt32(payloadPrefix, offset, range.indexCount) || !ReadUInt32(payloadPrefix, offset, range.materialIndex) || !ReadUInt32(payloadPrefix, offset, range.sourceMaterialIndex))
+                return std::nullopt;
+        }
+        if (!ValidSubMeshRanges(layout.subMeshes, layout.header.indexCount) || layout.subMeshes.front().materialIndex != layout.header.materialIndex)
+            return std::nullopt;
+    }
+    else if (rangeBytes != 0)
+        return std::nullopt;
     return layout;
 }
 
@@ -391,7 +434,7 @@ std::optional<MeshArtifactData> DecodeMeshPayload(const ByteView payload)
         }
     } telemetry {deserializeBegin, payload.size};
 
-    const auto layout = ParseMeshArtifactPayloadLayout(payload, payload.size);
+    auto layout = ParseMeshArtifactPayloadLayout(payload, payload.size);
     if (!layout.has_value() ||
         layout->vertexBytes > (std::numeric_limits<size_t>::max)() ||
         layout->indexBytes > (std::numeric_limits<size_t>::max)())
@@ -401,6 +444,7 @@ std::optional<MeshArtifactData> DecodeMeshPayload(const ByteView payload)
 
     MeshArtifactData mesh;
     mesh.materialIndex = layout->header.materialIndex;
+    mesh.subMeshes = std::move(layout->subMeshes);
     mesh.boundingSphere = layout->boundingSphere;
     mesh.hasBoundingSphere = layout->hasBoundingSphere;
 
@@ -450,6 +494,9 @@ std::optional<MeshArtifactData> DecodeMeshPayload(const ByteView payload)
         mesh.hasBoundingSphere = true;
     }
 
+    if (!mesh.subMeshes.empty() && std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](uint32_t index)
+                                               { return index >= mesh.vertices.size(); }))
+        return std::nullopt;
     return mesh;
 }
 
@@ -505,7 +552,7 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
 
     const auto cpuDeserializeBegin = std::chrono::steady_clock::now();
     const ByteView payloadPrefix {prefix->bytes.data(), prefix->bytes.size()};
-    const auto layout = ParseMeshArtifactPayloadLayout(payloadPrefix, prefix->payloadSize);
+    auto layout = ParseMeshArtifactPayloadLayout(payloadPrefix, prefix->payloadSize, &stream, prefix->payloadOffset);
     if (!layout.has_value() ||
         layout->vertexBytes > (std::numeric_limits<size_t>::max)() ||
         layout->indexBytes > (std::numeric_limits<size_t>::max)())
@@ -515,6 +562,7 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
 
     MeshArtifactData mesh;
     mesh.materialIndex = layout->header.materialIndex;
+    mesh.subMeshes = std::move(layout->subMeshes);
     mesh.boundingSphere = layout->boundingSphere;
     mesh.hasBoundingSphere = layout->hasBoundingSphere;
     const auto allocationBegin = std::chrono::steady_clock::now();
@@ -580,6 +628,9 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
             prefixReadElapsed + payloadReadElapsed),
         static_cast<size_t>(fileSize),
         path.generic_string()});
+    if (!mesh.subMeshes.empty() && std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](uint32_t index)
+                                               { return index >= mesh.vertices.size(); }))
+        return std::nullopt;
     if (layout->header.version < kMeshArtifactVersionWithBoundingSphere)
     {
         const auto boundsBegin = std::chrono::steady_clock::now();

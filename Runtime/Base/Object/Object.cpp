@@ -36,15 +36,33 @@ ObjectRegistryState& Registry()
     static ObjectRegistryState registry;
     return registry;
 }
+
+InstanceID TakeNextInstanceIDNoLock(ObjectRegistryState& registry)
+{
+    while (registry.nextInstanceID == InstanceID_None || registry.objectByInstanceID.contains(registry.nextInstanceID) || registry.reservedInstanceIDs.contains(registry.nextInstanceID))
+    {
+        if (registry.nextInstanceID == std::numeric_limits<InstanceID>::max())
+            registry.nextInstanceID = 1;
+        else
+            ++registry.nextInstanceID;
+    }
+
+    const InstanceID allocated = registry.nextInstanceID;
+    if (registry.nextInstanceID == std::numeric_limits<InstanceID>::max())
+        registry.nextInstanceID = 1;
+    else
+        ++registry.nextInstanceID;
+    return allocated;
+}
 }
 
 Object::Object()
-    : Object(AllocateInstanceID())
+    : Object(InstanceID_None)
 {
 }
 
 Object::Object(const InstanceID instanceID)
-    : m_instanceID(instanceID != InstanceID_None ? instanceID : AllocateInstanceID())
+    : m_instanceID(instanceID)
 {
     RegisterInstance(*this);
 }
@@ -391,32 +409,18 @@ InstanceID Object::AllocateInstanceID()
 {
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);
-    while (registry.nextInstanceID == InstanceID_None ||
-           registry.objectByInstanceID.contains(registry.nextInstanceID) ||
-           registry.reservedInstanceIDs.contains(registry.nextInstanceID))
-    {
-        if (registry.nextInstanceID == std::numeric_limits<InstanceID>::max())
-            registry.nextInstanceID = 1;
-        else
-            ++registry.nextInstanceID;
-    }
-
-    const InstanceID allocated = registry.nextInstanceID;
-    if (registry.nextInstanceID == std::numeric_limits<InstanceID>::max())
-        registry.nextInstanceID = 1;
-    else
-        ++registry.nextInstanceID;
+    const auto allocated = TakeNextInstanceIDNoLock(registry);
     registry.reservedInstanceIDs.insert(allocated);
     return allocated;
 }
 
 void Object::RegisterInstance(Object& object)
 {
-    if (object.m_instanceID == InstanceID_None)
-        return;
-
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);
+    // Only IDs that escape the lock before publication need a reservation.
+    if (object.m_instanceID == InstanceID_None)
+        object.m_instanceID = TakeNextInstanceIDNoLock(registry);
     RegisterInstanceIDNoLock(&object);
 }
 

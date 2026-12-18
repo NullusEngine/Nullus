@@ -1,10 +1,11 @@
 #pragma once
 
 #include "BaseDef.h"
-#include "Profiling/AllocationTracker.h"
+#include "Profiling/AllocationCategory.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "BaseDef.h"
+#include "Profiling/AllocationCategory.h"
+#include "Profiling/UnifiedMemory.h"
 
 #include <array>
 #include <cstddef>
@@ -15,21 +17,6 @@
 
 namespace NLS::Base
 {
-enum class AllocationCategory : uint8_t
-{
-    Unknown = 0u,
-    Engine,
-    Rendering,
-    Physics,
-    UI,
-    Animation,
-    Scripting,
-    Profiler,
-    Jobs,
-    Count
-};
-
-[[nodiscard]] NLS_BASE_API const char* AllocationCategoryName(AllocationCategory category);
 
 struct NLS_BASE_API AllocationRecord
 {
@@ -190,8 +177,6 @@ public:
     static void ResetForTesting();
 };
 
-class UnifiedMemory;
-
 // STL-compatible allocator routing every allocation through the unified
 // memory system (which records into AllocationTracker). The category is a
 // compile-time property of the allocator type; the tag is the allocated
@@ -251,4 +236,3 @@ bool operator!=(
 }
 }
 
-#include "Profiling/UnifiedMemory.h"

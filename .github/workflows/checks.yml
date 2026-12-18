@@ -67,6 +67,11 @@ jobs:
         with:
           python-version: '3.x'
 
+      # Project/Launcher/Gen is a build artifact and is not in the checkout, so the
+      # launcher icon ids have to be generated before the manifest is validated.
+      - name: Generate icon assets
+        run: python Tools/Icons/iconbaker.py
+
       - name: Validate manifest and generated files
         run: python Tools/Icons/validate_icons.py --baseline-ref origin/main
 

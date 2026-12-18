@@ -35,7 +35,7 @@ using namespace NLS::UI;
 using namespace NLS::Engine;
 using namespace NLS::Engine;
 using namespace NLS::Editor;
-using namespace NLS::Editor::UIToolsTest;  // ScopedDocumentDirectory / ScopedUndoService
+using namespace NLS::Tests;  // ScopedDocumentDirectory / ScopedUndoService
 
 namespace
 {

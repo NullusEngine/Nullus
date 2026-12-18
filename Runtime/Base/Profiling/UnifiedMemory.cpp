@@ -1,4 +1,5 @@
 #include "Profiling/UnifiedMemory.h"
+#include "Profiling/AllocationTracker.h"
 
 #include <algorithm>
 #include <array>

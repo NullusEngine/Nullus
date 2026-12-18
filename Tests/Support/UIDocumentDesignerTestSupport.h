@@ -19,7 +19,7 @@
 
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::UIToolsTest
+namespace NLS::Tests
 {
     class ScopedDocumentDirectory final
     {

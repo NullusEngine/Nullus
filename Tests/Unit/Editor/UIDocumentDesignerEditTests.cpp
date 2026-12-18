@@ -15,7 +15,7 @@
 namespace
 {
     using namespace NLS::Editor;
-using namespace NLS::Editor::UIToolsTest;  // ScopedDocumentDirectory / ScopedUndoService
+using namespace NLS::Tests;  // ScopedDocumentDirectory / ScopedUndoService
     using namespace NLS::Editor;
 
     bool CoversField(

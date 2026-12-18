@@ -73,7 +73,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND BUILD_TESTING)
         "${NLS_INPUT_BENCH_ROOT}/Tests/Unit/Input/GamepadUIInputTests.cpp"
         # GamepadUIInput moved from Runtime/Engine/UI to Runtime/UI/Input in 2827d56d, together with
         # the UI tree; this project kept the old path and has not configured since.
-        "${NLS_INPUT_BENCH_ROOT}/Runtime/UI/Input/GamepadUIInput.cpp"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/UI/Events/GamepadUIInput.cpp"
         "${NLS_INPUT_BENCH_ROOT}/Runtime/Platform/Windowing/Inputs/ControllerInput.cpp"
         "${NLS_INPUT_BENCH_ROOT}/Runtime/Core/Inputs/InputSerialization.cpp")
     target_include_directories(NullusInputReleaseTests PRIVATE

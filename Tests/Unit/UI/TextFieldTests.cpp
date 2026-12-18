@@ -6,6 +6,7 @@
 #include <thread>
 
 #include <gtest/gtest.h>
+#include "Jobs/JoinableThread.h"
 
 // A text field's editing state machine, tested without a pointer, a font or an IME.
 //
@@ -54,10 +55,10 @@ TEST(TextFieldTests, ConcurrentPaintingPublishesOnlyLiveFieldRectangles)
         rows[i]->LayoutWith({512.0f, 24.0f});
     }
     {
-        std::array<std::jthread, count> painters;
+        NLS::Base::JoinableThreadGroup painters;
         for (size_t i = 0; i < count; ++i)
         {
-            painters[i] = std::jthread([row = rows[i].get()]
+            painters.Start([row = rows[i].get()]
                                        {
                 for (size_t pass = 0; pass < 32; ++pass)
                 {

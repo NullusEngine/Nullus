@@ -1,5 +1,7 @@
 #include "UI/Controls/NumericField.h"
 
+#include "Common/ParseFloatingPoint.h"
+
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -179,9 +181,18 @@ namespace NLS::UI
         const bool valid = !text.empty() && std::visit([&]<class T>(T) -> bool
         {
             T number {};
-            const auto result = std::from_chars(text.data(), text.data() + text.size(), number);
-            if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !Finite(number))
-                return false;
+            if constexpr (std::is_floating_point_v<T>)
+            {
+                // std::from_chars has no floating-point overload in libc++.
+                if (!NLS::Base::ParseFloatingPoint(text, number) || !Finite(number))
+                    return false;
+            }
+            else
+            {
+                const auto result = std::from_chars(text.data(), text.data() + text.size(), number);
+                if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !Finite(number))
+                    return false;
+            }
             const T low = m_options.minimum ? std::get<T>(*m_options.minimum) : (std::numeric_limits<T>::lowest)();
             const T high = m_options.maximum ? std::get<T>(*m_options.maximum) : (std::numeric_limits<T>::max)();
             parsed = std::clamp(number, low, high);

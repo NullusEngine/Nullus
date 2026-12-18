@@ -78,6 +78,12 @@ public:
         m_threads.clear();
     }
 
+    /// @brief Joins and forgets every thread, leaving the group empty.
+    void clear() { JoinAll(); }
+
+    /// @brief True when the group holds no threads.
+    [[nodiscard]] bool empty() const { return m_threads.empty(); }
+
     /// @brief Number of threads started so far.
     [[nodiscard]] size_t Size() const { return m_threads.size(); }
 

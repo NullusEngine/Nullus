@@ -61,6 +61,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include "Jobs/JoinableThread.h"
 
 
 // This file names Render types unqualified alongside the qualified ones; NLS::Render in scope covers both.
@@ -7896,7 +7897,8 @@ TEST(AssetThumbnailBehaviorTests, GpuPreviewInFlightCacheWriteIsCancelledDuringS
             std::this_thread::yield();
         release.store(true, std::memory_order_release);
     };
-    std::jthread releaseAfterCancellation(releaseOnCancellation);
+    NLS::Base::JoinableThread releaseAfterCancellation;
+    releaseAfterCancellation.Start(releaseOnCancellation);
     service.Shutdown();
     NLS::Base::Complete(blocker);
     EXPECT_TRUE(token->cancelled.load());

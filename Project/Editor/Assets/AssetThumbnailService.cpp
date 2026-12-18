@@ -84,12 +84,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "Core/Filesystem/FileSystemQuery.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
-#include "Core/Filesystem/FileSystemQuery.h"
 #endif
 
 namespace NLS::Editor
@@ -564,7 +565,7 @@ bool UsesPreviewBlit(const AssetThumbnailRequest& request)
 constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v21";
 constexpr const char* kImportedModelThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v40";
 constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v41";
-constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v22";
+constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v23";
 
 std::string FallbackIconForKind(const AssetThumbnailKind kind)
 {

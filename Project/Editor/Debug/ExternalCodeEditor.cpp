@@ -12,12 +12,13 @@
 #include <system_error>
 #include <string_view>
 
+#include "Core/Filesystem/FileSystemQuery.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include "Core/Filesystem/FileSystemQuery.h"
 #endif
 
 namespace NLS::Editor

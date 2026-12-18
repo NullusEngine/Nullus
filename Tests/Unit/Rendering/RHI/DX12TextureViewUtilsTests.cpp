@@ -14,6 +14,7 @@
 #include "Rendering/RHI/Backends/DX12/DX12Resource.h"
 #include "Rendering/RHI/Backends/DX12/DX12TextureViewUtils.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
+#include "Jobs/JoinableThread.h"
 
 #if defined(_WIN32)
 TEST(DX12TextureViewUtilsTests, BuildsCubeSrvAndSkipsRenderTargetViewsForSampledCubemap)
@@ -412,10 +413,10 @@ TEST(DX12TextureViewUtilsTests, ConcurrentFirstReadOnlyDepthStencilAccessPublish
             std::array<NLS::Render::NativeHandle, workerCount> handles{};
             std::array<bool, workerCount> stable{};
             std::barrier start(static_cast<ptrdiff_t>(workerCount));
-            std::vector<std::jthread> workers;
+            NLS::Base::JoinableThreadGroup workers;
             for (size_t worker = 0u; worker < workerCount; ++worker)
             {
-                workers.emplace_back([&, worker]
+                workers.Start([&, worker]
                 {
                     start.arrive_and_wait();
                     handles[worker] = view->GetNativeDepthStencilView(

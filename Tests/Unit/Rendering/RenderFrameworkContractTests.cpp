@@ -2423,6 +2423,55 @@ TEST(RenderFrameworkContractTests, ScenePreviewRoutesShadedAssetsAndIsolatesMesh
     EXPECT_TRUE(normal.viewOptions.postProcessing);
 }
 
+TEST(RenderFrameworkContractTests, ScenePreviewEffectUsesOnlyDeclaredViewsAndFreezesTheSubmittedConfiguration)
+{
+    using namespace NLS::Engine;
+    Scene scene;
+    const auto resolve = [](ScenePreviewKind view, SceneRendererKind path = SceneRendererKind::Deferred)
+    {
+        return ResolveScenePreviewEffects(view, path);
+    };
+    const auto original = resolve(ScenePreviewKind::Material);
+    const auto prefab = resolve(ScenePreviewKind::Prefab);
+    const auto forward = resolve(ScenePreviewKind::Material, SceneRendererKind::Forward);
+    ScenePreviewEffect effect;
+    effect.views = {ScenePreviewKind::Material};
+    effect.renderer = SceneRendererKind::Deferred;
+    effect.configuration = "wire";
+    effect.configure = [](SceneRenderOptions& options)
+    { options.geometryMode = SceneGeometryDrawMode::Wireframe; };
+    {
+        ScenePreviewEffectRegistration registration("Test.Wire", effect);
+        const auto active = resolve(ScenePreviewKind::Material);
+        EXPECT_NE(original->fingerprint, active->fingerprint);
+        EXPECT_EQ(prefab->fingerprint, resolve(ScenePreviewKind::Prefab)->fingerprint);
+        EXPECT_EQ(forward->fingerprint, resolve(ScenePreviewKind::Material, SceneRendererKind::Forward)->fingerprint);
+        registration.Update(effect);
+        EXPECT_EQ(active->fingerprint, resolve(ScenePreviewKind::Material)->fingerprint);
+
+        effect.configuration = "shaded-wire";
+        effect.configure = [](SceneRenderOptions& options)
+        { options.geometryMode = SceneGeometryDrawMode::ShadedWireframe; };
+        registration.Update(effect);
+        const auto changed = resolve(ScenePreviewKind::Material);
+        EXPECT_NE(active->fingerprint, changed->fingerprint);
+        EXPECT_EQ(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Material, active).viewOptions.geometryMode, SceneGeometryDrawMode::Wireframe);
+        EXPECT_EQ(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Material).viewOptions.geometryMode, SceneGeometryDrawMode::ShadedWireframe);
+        EXPECT_EQ(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Prefab).viewOptions.geometryMode, SceneGeometryDrawMode::Shaded);
+
+        ++effect.version;
+        registration.Update(effect);
+        EXPECT_NE(changed->fingerprint, resolve(ScenePreviewKind::Material)->fingerprint);
+        effect.enabled = false;
+        registration.Update(effect);
+        EXPECT_EQ(original->fingerprint, resolve(ScenePreviewKind::Material)->fingerprint);
+        EXPECT_EQ(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Material).viewOptions.geometryMode, SceneGeometryDrawMode::Shaded);
+        effect.enabled = true;
+        registration.Update(effect);
+    }
+    EXPECT_EQ(original->fingerprint, resolve(ScenePreviewKind::Material)->fingerprint);
+}
+
 TEST(RenderFrameworkContractTests, DeferredBackgroundPreviewAbortsPrewarmAndChecksPipelineReadiness)
 {
     using namespace NLS::Engine;

@@ -133,4 +133,9 @@ namespace NLS::Render
 		std::unique_ptr<IShaderCompilerBackend> m_backend;
 		std::optional<std::string> m_cacheDatabasePath;
 	};
+
+    /// @brief Hashes a built-in HLSL file and the includes resolved by the shader compiler.
+    /// @param path Source file path with includes relative to its directory.
+    /// @return Fingerprint including diagnostics for missing dependencies.
+    NLS_RENDER_API uint64_t HashShaderSourceDependencies(const std::string& path);
 }

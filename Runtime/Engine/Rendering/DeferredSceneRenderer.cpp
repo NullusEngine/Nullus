@@ -2,6 +2,7 @@
 #include "Rendering/EngineFrameObjectBindingProvider.h"
 #include "Rendering/EngineDrawableDescriptor.h"
 #include "Rendering/SceneLightingProvider.h"
+#include "Rendering/SceneRendererFactory.h"
 
 #include <fg/Blackboard.hpp>
 
@@ -55,6 +56,10 @@
 
 namespace
 {
+constexpr auto kGBufferSource = "DeferredGBuffer.hlsl";
+constexpr auto kDeferredDecalSource = "DeferredDecal.hlsl";
+constexpr auto kLightingSource = "DeferredLighting.hlsl";
+
 	using LightingDescriptor = NLS::Render::LightingDescriptor;
 	constexpr size_t kMaterialResolveCacheMaxEntries = 1024u;
 
@@ -565,6 +570,19 @@ namespace
 
 namespace NLS::Engine
 {
+namespace
+{
+const ScenePreviewEffectRegistration deferredShading("Deferred.Shading", {.views = {ScenePreviewKind::Material, ScenePreviewKind::Prefab},
+                                                                          .renderer = SceneRendererKind::Deferred,
+                                                                          .shaderSources = []
+                                                                          { return std::vector<std::string>{ResolveEngineShaderPath(kGBufferSource), ResolveEngineShaderPath(kLightingSource)}; }});
+
+const ScenePreviewEffectRegistration deferredDecals("Deferred.Decals", {.views = {ScenePreviewKind::Prefab},
+                                                                        .renderer = SceneRendererKind::Deferred,
+                                                                        .shaderSources = []
+                                                                        { return std::vector<std::string>{ResolveEngineShaderPath(kDeferredDecalSource)}; }});
+} // namespace
+
 	struct DeferredSceneRenderer::GBufferBatchCache
 	{
 		struct SourceKey
@@ -1877,9 +1895,9 @@ void DeferredSceneRenderer::DrawFrame()
 			return shader;
 		};
 
-		m_gBufferShader = loadShader("DeferredGBuffer.hlsl");
-		m_deferredDecalShader = loadShader("DeferredDecal.hlsl");
-		m_lightingShader = loadShader("DeferredLighting.hlsl");
+        m_gBufferShader = loadShader(kGBufferSource);
+        m_deferredDecalShader = loadShader(kDeferredDecalSource);
+        m_lightingShader = loadShader(kLightingSource);
 		m_hzbBuildShader = loadShader("HZBBuild.hlsl");
 		m_hzbOcclusionShader = loadShader("HZBOcclusion.hlsl");
 

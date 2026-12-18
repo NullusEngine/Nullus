@@ -5,6 +5,7 @@
 #include "Rendering/BaseSceneRenderer.h"
 #include "Rendering/DeferredSceneRenderer.h"
 #include "Rendering/ForwardSceneRenderer.h"
+#include "Rendering/ScenePreviewEffects.h"
 #include "EngineDef.h"
 
 namespace NLS::Engine
@@ -36,9 +37,10 @@ namespace NLS::Engine
      * @brief Builds an isolated view with the scene's own preview lights and transparent output.
      * @param scene Preview scene containing only preview objects and lights.
      * @param preview Purpose of the view.
+     * @param effects Snapshot captured when the request was keyed. Defaults to the current scene path.
      * @return Scene descriptor for a background render.
      */
-    inline BaseSceneRenderer::SceneDescriptor CreatePreviewSceneDescriptor(Scene& scene, ScenePreviewKind preview)
+    inline BaseSceneRenderer::SceneDescriptor CreatePreviewSceneDescriptor(Scene& scene, ScenePreviewKind preview, std::shared_ptr<const ScenePreviewEffects> effects = {})
     {
         BaseSceneRenderer::SceneDescriptor descriptor{scene, std::nullopt, nullptr};
         descriptor.includeSkyboxes = false;
@@ -47,6 +49,9 @@ namespace NLS::Engine
         descriptor.viewOptions.previewKind = preview;
         descriptor.viewOptions.includeParticles = false;
         descriptor.viewOptions.postProcessing = false;
+        if (!effects)
+            effects = ResolveScenePreviewEffects(preview, ResolveSceneRendererKind(preview));
+        effects->Apply(descriptor.viewOptions);
         descriptor.viewOptions.backgroundColor = {0.0f, 0.0f, 0.0f, 0.0f};
         return descriptor;
     }

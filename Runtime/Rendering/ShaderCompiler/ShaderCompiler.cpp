@@ -2309,4 +2309,15 @@ namespace NLS::Render
 			reflections[index] = futures[index].get();
 		return reflections;
 	}
+
+    uint64_t HashShaderSourceDependencies(const std::string& path)
+    {
+        const std::filesystem::path source(path);
+        std::set<std::filesystem::path> visited;
+        std::vector<std::string> dependencies;
+        std::string hashInput;
+        std::string diagnostics;
+        ResolveSourceDependencies(source, {source.parent_path().string()}, visited, dependencies, hashInput, diagnostics);
+        return HashStringFNV1a(hashInput + diagnostics);
+    }
 }

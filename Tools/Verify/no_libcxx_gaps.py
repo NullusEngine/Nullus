@@ -75,6 +75,56 @@ FORBIDDEN = [
         "the header only exists in C++23",
         "the engine replacement for that facility",
     ),
+    (
+        r"\bstd::ranges::to\b",
+        "std::ranges::to is C++23 and absent from libc++",
+        "an explicit loop or std::transform into the target container",
+    ),
+    (
+        r"\bstd::ranges::(?:starts_with|ends_with|contains)\b",
+        "these range predicates are C++23 and absent from libc++",
+        "std::equal / std::search / std::find on the subrange",
+    ),
+    (
+        r"\bstd::byteswap\b",
+        "std::byteswap is C++23 and absent from libc++",
+        "a manual shift-and-or swap in the owning module",
+    ),
+    (
+        r"\bstd::to_underlying\b",
+        "std::to_underlying is C++23 and absent from libc++",
+        "static_cast<std::underlying_type_t<T>>",
+    ),
+    (
+        r"\bstd::unreachable\b",
+        "std::unreachable is C++23 and absent from libc++",
+        "NLS_ASSERT(false) followed by a return, or a default case that logs",
+    ),
+    (
+        r"\bstd::move_only_function\b",
+        "std::move_only_function is C++23 and absent from libc++",
+        "a std::function with a shared_ptr payload, or a virtual interface",
+    ),
+    (
+        r"\bstd::flat_(?:map|set)\b",
+        "the flat containers are C++23 and absent from libc++",
+        "std::vector of pairs kept sorted, or std::map",
+    ),
+    (
+        r"\bstd::spanstream\b",
+        "std::spanstream is C++23 and absent from libc++",
+        "a std::string_view parser over the buffer",
+    ),
+    (
+        r"\bstd::osyncstream\b",
+        "libc++ does not implement std::osyncstream",
+        "NLS_LOG_*  (Runtime/Base/Debug/Logger.h), which serialises internally",
+    ),
+    (
+        r"std::format\s*\(\s*\"\{:[^\"}]*%",
+        "libc++ has no chrono support in std::format",
+        "NLS::Base::FormatFileTime, or format the components yourself",
+    ),
 ]
 
 SCAN_ROOTS = ("Runtime", "Project", "Tests")

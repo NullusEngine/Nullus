@@ -114,6 +114,13 @@ TEST(PropertyFieldTests, AxisCaptionMovesInsideTheFieldAndIndentsItsText)
     EXPECT_FLOAT_EQ(editorRaw->GetLayout().anchorMin.x, 0.0f);
     EXPECT_FLOAT_EQ(editorRaw->GetLayout().offsetMin.x, 0.0f);
     EXPECT_FLOAT_EQ(editorRaw->GetOptions().textPadding, kAxisCaptionWidth);
+    // The letter keeps the field's own text inset rather than sitting flush against the border,
+    // while the caption cell itself still starts at the edge so the whole cell scrubs.
+    field.LayoutWith({300.0f, 20.0f});
+    UIDrawSnapshot captionSnapshot;
+    field.GetAxisCaption()->BuildDrawSnapshot(captionSnapshot);
+    ASSERT_EQ(captionSnapshot.textRuns.size(), 1u);
+    EXPECT_NEAR(captionSnapshot.textRuns.front().x, field.GetAxisCaption()->GetLayoutRect().x + kTextPadding, 0.01f);
     // The caption is a child above the editor so a press on the letter reaches it.
     const auto& children = field.GetChildren();
     ASSERT_EQ(children.size(), 2u);

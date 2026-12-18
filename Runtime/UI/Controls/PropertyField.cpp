@@ -157,6 +157,12 @@ void PropertyField::RefreshAxisCaption()
     {
         auto caption = std::make_unique<Label>(GetName() + "/axis");
         caption->AddClass("ui-property-field__axis");
+        // The letter starts at the same inset the field gives its own text instead of sitting
+        // flush against the border. The caption cell itself still starts at the field's edge,
+        // so the whole leading cell remains the scrub handle.
+        UIStyle captionStyle = caption->GetStyle();
+        captionStyle.textIndent = kTextPadding;
+        caption->SetStyle(captionStyle);
         caption->SetInteractive(true);
         caption->SetFocusable(false);
         UILayoutParams layout;

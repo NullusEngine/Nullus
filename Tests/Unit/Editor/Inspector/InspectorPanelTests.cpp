@@ -536,6 +536,13 @@ TEST_F(InspectorPanelTests, AxisCaptionsPaintInTheirChannelColour)
         auto* caption = axis->FindByName(axis->GetName() + "/axis");
         ASSERT_NE(caption, nullptr);
         colours[index] = caption->GetStyle().color;
+        // The editor theme must not undo the caption's inset: a letter painted flush against the
+        // field's border reads as if the box clipped it.
+        EXPECT_FLOAT_EQ(caption->GetStyle().textIndent, UI::kTextPadding);
+        UI::UIDrawSnapshot captionSnapshot;
+        caption->BuildDrawSnapshot(captionSnapshot);
+        ASSERT_EQ(captionSnapshot.textRuns.size(), 1u);
+        EXPECT_NEAR(captionSnapshot.textRuns.front().x, caption->GetLayoutRect().x + UI::kTextPadding, 0.01f);
     }
     EXPECT_NE(colours[0], colours[1]);
     EXPECT_NE(colours[1], colours[2]);

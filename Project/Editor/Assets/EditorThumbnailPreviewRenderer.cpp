@@ -2716,13 +2716,14 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
     return prepared;
 }
 
-std::future<PreparedPrefabPreview> SchedulePrefabPreviewPreparation(const AssetThumbnailRequest& request)
+std::future<PreparedPrefabPreview> SchedulePrefabPreviewPreparation(
+    const AssetThumbnailRequest& request, bool speculative)
 {
     return ScheduleThumbnailJobFuture(
         "EditorThumbnailPreviewRenderer.PreparePrefab",
         [request]
         { return PreparePrefabPreviewInBackground(request); },
-        NLS::Base::JobPriority::High);
+        speculative ? NLS::Base::JobPriority::Normal : NLS::Base::JobPriority::High);
 }
 
 template <typename ResourceManager>
@@ -3571,6 +3572,35 @@ public:
         return request.kind == AssetThumbnailKind::MaterialSphere ||
             request.kind == AssetThumbnailKind::ModelPreview ||
             request.kind == AssetThumbnailKind::PrefabPreview;
+    }
+
+    void PrefetchPreviewResources(const AssetThumbnailRequest& request)
+    {
+        if (request.kind != AssetThumbnailKind::PrefabPreview || !request.assetId.IsValid() || request.subAssetKey.empty() || request.artifactPath.empty() || !NLS::Base::IsJobSystemInitialized())
+            return;
+
+        const auto key = BuildPreviewSnapshotCacheKey(request);
+        if (TryGetPreparedPrefabPreviewFromCache(key))
+            return;
+        for (const auto& entry : m_pendingPrefabPreviewPreparations)
+        {
+            if (entry.key == key)
+                return;
+            if (entry.speculative && entry.future.valid() && entry.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+        }
+
+        PruneCompletedPrefabPreviewPreparations(key);
+        if (m_pendingPrefabPreviewPreparations.size() + 1u >= kMaxPendingPrefabPreviewPreparations)
+            return;
+        try
+        {
+            m_pendingPrefabPreviewPreparations.push_back({key, SchedulePrefabPreviewPreparation(request, true), false, true});
+        }
+        catch (const std::runtime_error&)
+        {
+            // The foreground request can retry when the background queue accepts work again.
+        }
     }
 
     bool PrewarmMaterialPreviewRenderPath(const uint32_t requestedSize)
@@ -4566,6 +4596,7 @@ private:
         std::string key;
         std::future<PreparedPrefabPreview> future;
         bool pendingTelemetryRecorded = false;
+        bool speculative = false;
     };
 
     struct ThumbnailPreviewTextureUpload
@@ -6106,7 +6137,7 @@ private:
             try
             {
                 auto prepared = iterator->future.get();
-                if (IsResidentSnapshotPendingDiagnostic(prepared.diagnostic))
+                if (IsResidentSnapshotPendingDiagnostic(prepared.diagnostic) || (iterator->speculative && !prepared.diagnostic.empty()))
                 {
                     iterator = m_pendingPrefabPreviewPreparations.erase(iterator);
                     continue;
@@ -6150,6 +6181,7 @@ private:
             });
         if (pending != m_pendingPrefabPreviewPreparations.end())
         {
+            pending->speculative = false;
             if (pending->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             {
                 if (!pending->pendingTelemetryRecorded)
@@ -6276,10 +6308,8 @@ private:
                     "|prepare-cache-miss|cacheKeyHash=" +
                     std::to_string(std::hash<std::string> {}(cacheKey))
             });
-            m_pendingPrefabPreviewPreparations.push_back({
-                cacheKey,
-                SchedulePrefabPreviewPreparation(request)
-            });
+            m_pendingPrefabPreviewPreparations.push_back({cacheKey,
+                                                          SchedulePrefabPreviewPreparation(request, false)});
             diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-prepare=1";
         }
         catch (const std::exception& exception)
@@ -8171,6 +8201,12 @@ bool EditorThumbnailPreviewRenderer::PrewarmMaterialPreviewRenderPath(const uint
     return m_impl != nullptr && m_impl->PrewarmMaterialPreviewRenderPath(requestedSize);
 }
 
+void EditorThumbnailPreviewRenderer::PrefetchPreviewResources(const AssetThumbnailRequest& request)
+{
+    if (m_impl)
+        m_impl->PrefetchPreviewResources(request);
+}
+
 EditorThumbnailPreviewResourcePumpResult EditorThumbnailPreviewRenderer::PumpResources(
     const AssetThumbnailRequest& request)
 {
@@ -8273,6 +8309,11 @@ EditorThumbnailPreviewRendererAdapter::EditorThumbnailPreviewRendererAdapter(
 bool EditorThumbnailPreviewRendererAdapter::Supports(const AssetThumbnailRequest& request) const
 {
     return m_renderer.Supports(request);
+}
+
+void EditorThumbnailPreviewRendererAdapter::PrefetchPreviewResources(const AssetThumbnailRequest& request)
+{
+    m_renderer.PrefetchPreviewResources(request);
 }
 
 EditorThumbnailPreviewResourcePumpResult EditorThumbnailPreviewRendererAdapter::PumpResources(

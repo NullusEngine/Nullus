@@ -15,6 +15,7 @@
 #include "Assets/ArtifactWriter.h"
 #include "Assets/AudioWaveform.h"
 #include "Assets/EditorThumbnailPreviewRenderer.h"
+#include "Assets/ThumbnailRendererRegistry.h"
 #include "Assets/ImportedPrefabRendererDependencyTemplates.h"
 #include "Assets/SerializedFile.h"
 #include "Assets/PreviewRenderableSnapshot.h"
@@ -1745,6 +1746,13 @@ public:
     {
         return request.kind == NLS::Editor::AssetThumbnailKind::PrefabPreview;
     }
+
+    void PrefetchPreviewResources(const NLS::Editor::AssetThumbnailRequest& request) override
+    {
+        prefetched.push_back(request.subAssetKey);
+    }
+
+    std::vector<std::string> prefetched;
 
     NLS::Editor::EditorThumbnailPreviewResourcePumpResult PumpResources(
         const NLS::Editor::AssetThumbnailRequest& request) override
@@ -5268,6 +5276,49 @@ TEST(AssetThumbnailCacheTests, LightGpuPumpServesVisibleMaterialBeforeContinuing
     EXPECT_EQ(service.GetThumbnailState(prefab), ThumbnailState::WaitingForResources);
     ASSERT_TRUE(service.GenerateNextThumbnail(waiting, false));
     EXPECT_EQ(waiting.pumpCount, 2u);
+    service.Shutdown();
+    std::filesystem::remove_all(root);
+}
+
+TEST(AssetThumbnailCacheTests, VisiblePrefabPreparesOnlyTheNextVisibleAssetWithoutTakingItsRenderTurn)
+{
+    const ScopedAssetThumbnailCacheJobSystem jobs;
+    using namespace NLS::Editor;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    auto renderer = std::make_shared<ResourcesPendingThumbnailPreviewRenderer>();
+    ThumbnailRendererRegistry registry;
+    registry.Register(AssetThumbnailKind::PrefabPreview, renderer);
+    AssetThumbnailService service;
+    const auto enqueue = [&](const std::string& name, ThumbnailRequestPriority priority)
+    {
+        auto request = MakeThumbnailRequest(root, "prefab:" + name);
+        request.kind = AssetThumbnailKind::PrefabPreview;
+        request.assetId = NLS::Core::AssetId::New();
+        request.sourceAssetPath = "Assets/" + name + ".fbx";
+        request.priority = priority;
+        request.artifactPath = "Library/Artifacts/71/" + name;
+        request.freshnessInputs = {{"artifact", name}};
+        WriteBinaryFile(root / request.artifactPath, std::vector<uint8_t>{'p'});
+        EXPECT_EQ(service.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Pending);
+        return request;
+    };
+    const auto first = enqueue("First", ThumbnailRequestPriority::Visible);
+    const auto second = enqueue("Second", ThumbnailRequestPriority::Visible);
+    const auto third = enqueue("Third", ThumbnailRequestPriority::Visible);
+    enqueue("Offscreen", ThumbnailRequestPriority::Prefetch);
+    EXPECT_FALSE(service.GenerateNextThumbnail(registry, false));
+    EXPECT_TRUE(renderer->prefetched.empty());
+    ASSERT_TRUE(service.GenerateNextThumbnail(registry, true));
+    EXPECT_EQ(renderer->prefetched, std::vector<std::string>{second.subAssetKey});
+    EXPECT_EQ(service.GetThumbnailState(second), ThumbnailState::Queued);
+    service.InvalidateThumbnail(second);
+    ASSERT_TRUE(service.GenerateNextThumbnail(registry, true));
+    EXPECT_EQ(renderer->prefetched, (std::vector<std::string>{second.subAssetKey, third.subAssetKey}));
+    EXPECT_EQ(renderer->pumpKeys, (std::vector<std::string>{first.subAssetKey, first.subAssetKey}));
+    service.InvalidateThumbnail(third);
+    ASSERT_TRUE(service.GenerateNextThumbnail(registry, true));
+    EXPECT_EQ(renderer->prefetched.size(), 2u);
+    EXPECT_EQ(renderer->renderCount, 0u);
     service.Shutdown();
     std::filesystem::remove_all(root);
 }

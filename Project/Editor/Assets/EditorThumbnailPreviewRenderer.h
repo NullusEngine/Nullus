@@ -362,6 +362,12 @@ public:
     virtual ~IEditorThumbnailPreviewRenderer() = default;
 
     virtual bool Supports(const AssetThumbnailRequest& request) const = 0;
+    /// @brief Starts optional CPU preparation for a visible request without submitting a frame.
+    /// @param request Next queued asset. Repeated hints may refer to the same request.
+    virtual void PrefetchPreviewResources(const AssetThumbnailRequest& request)
+    {
+        (void)request;
+    }
     virtual EditorThumbnailPreviewResourcePumpResult PumpResources(const AssetThumbnailRequest& request);
     virtual EditorThumbnailPreviewResult Render(const AssetThumbnailRequest& request) = 0;
     virtual EditorThumbnailPreviewSubmitResult SubmitPreview(const AssetThumbnailRequest& request)
@@ -421,6 +427,9 @@ public:
 
     bool Supports(const AssetThumbnailRequest& request) const override;
     bool PrewarmMaterialPreviewRenderPath(uint32_t requestedSize);
+    /// @brief Forwards a visible asset to the renderer's background preparation queue.
+    /// @param request Asset whose immutable preview inputs may be prepared early.
+    void PrefetchPreviewResources(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResourcePumpResult PumpResources(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResult Render(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewSubmitResult SubmitPreview(const AssetThumbnailRequest& request) override;
@@ -445,6 +454,9 @@ public:
     explicit EditorThumbnailPreviewRendererAdapter(EditorThumbnailPreviewRenderer& renderer);
 
     bool Supports(const AssetThumbnailRequest& request) const override;
+    /// @brief Forwards a visible asset to the renderer's background preparation queue.
+    /// @param request Asset whose immutable preview inputs may be prepared early.
+    void PrefetchPreviewResources(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResourcePumpResult PumpResources(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResult Render(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewSubmitResult SubmitPreview(const AssetThumbnailRequest& request) override;

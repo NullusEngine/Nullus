@@ -35,6 +35,12 @@ bool ThumbnailRendererRegistry::Supports(const AssetThumbnailRequest& request) c
     return renderer != nullptr && renderer->Supports(request);
 }
 
+void ThumbnailRendererRegistry::PrefetchPreviewResources(const AssetThumbnailRequest& request)
+{
+    if (const auto renderer = Find(request.kind))
+        renderer->PrefetchPreviewResources(request);
+}
+
 EditorThumbnailPreviewResourcePumpResult ThumbnailRendererRegistry::PumpResources(
     const AssetThumbnailRequest& request)
 {

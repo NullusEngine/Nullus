@@ -8941,6 +8941,33 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             continue;
         }
 
+        const auto prefetchNextPrefab = [&]()
+        {
+            if (!includeHeavyGpuPreviews || request.priority != ThumbnailRequestPriority::Visible || request.kind != AssetThumbnailKind::PrefabPreview || pollingPendingReadback)
+                return;
+
+            const auto& queue = m_featureConfig.explicitLanes ? m_queuedVisibleCacheKeys : m_queuedCacheKeys;
+            size_t scanned = 0u;
+            for (const auto& nextKey : queue)
+            {
+                if (++scanned > kMaxDeferredLightGpuPreviewScanPerCall)
+                    break;
+                if (nextKey == *cacheKey || m_offscreenSinceByCacheKey.contains(nextKey))
+                    continue;
+                const auto queued = m_queuedRequestsByCacheKey.find(nextKey);
+                if (queued == m_queuedRequestsByCacheKey.end())
+                    continue;
+                const auto& next = queued->second;
+                if (next.priority != ThumbnailRequestPriority::Visible || next.kind != AssetThumbnailKind::PrefabPreview || next.artifactPath.empty() || !next.assetId.IsValid() || next.subAssetKey.empty() || (next.assetId == request.assetId && next.subAssetKey == request.subAssetKey))
+                    continue;
+                const auto state = m_thumbnailStatesByCacheKey.find(nextKey);
+                if (state == m_thumbnailStatesByCacheKey.end() || state->second != ThumbnailState::Queued || HasLiveResidentThumbnailSnapshot(next) || IsPresentationInvalidated(next) || IsPresentationRevisionSuperseded(next) || !previewRenderer.Supports(next))
+                    continue;
+                previewRenderer.PrefetchPreviewResources(next);
+                break;
+            }
+        };
+
         auto completeTerminalResourcePumpFailure = [&](const auto& pump, const auto& evaluation)
             -> std::optional<AssetThumbnailServiceResult>
         {
@@ -9177,6 +9204,8 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
 
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
+            if (pump.supported && (pump.resourcesPending || pump.diagnostic.empty()))
+                prefetchNextPrefab();
             NLS::Core::RecordArtifactLoadTelemetry({
                 NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -9327,6 +9356,8 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         {
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
+            if (pump.supported && (pump.resourcesPending || pump.diagnostic.empty()))
+                prefetchNextPrefab();
             NLS::Core::RecordArtifactLoadTelemetry({
                 NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
                 std::chrono::duration_cast<std::chrono::microseconds>(

@@ -17,6 +17,9 @@ public:
     void Clear();
 
     [[nodiscard]] bool Supports(const AssetThumbnailRequest& request) const override;
+    /// @brief Forwards a visible asset to the renderer's background preparation queue.
+    /// @param request Asset whose immutable preview inputs may be prepared early.
+    void PrefetchPreviewResources(const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResourcePumpResult PumpResources(
         const AssetThumbnailRequest& request) override;
     EditorThumbnailPreviewResult Render(const AssetThumbnailRequest& request) override;

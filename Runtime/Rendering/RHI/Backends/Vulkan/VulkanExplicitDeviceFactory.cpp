@@ -5832,9 +5832,12 @@ namespace NLS::Render
 				// The exclusive struct wants an HMONITOR: the display the window is on, taken
 				// from the same handle the surface was created from. MONITOR_DEFAULTTONEAREST
 				// covers a window that straddles two displays or is off-screen momentarily.
+				// MonitorFromWindow is a Win32 API, so the probe is Windows-only.
+#if defined(_WIN32)
 				if (desc.nativeWindowHandle != nullptr)
 					m_hmonitor = MonitorFromWindow(static_cast<HWND>(desc.nativeWindowHandle),
 						MONITOR_DEFAULTTONEAREST);
+#endif
 				swapchain->EnableFullScreenExclusiveSupport(m_hmonitor);
 
 				return swapchain;

@@ -1766,6 +1766,7 @@ TEST(AssetThumbnailBehaviorTests, BackgroundGenerationSelectsNonGpuWorkBehindHea
     EXPECT_EQ(service.GetThumbnailState(textureRequest), ThumbnailState::Preparing);
     EXPECT_TRUE(service.HasInFlightRequest());
 
+    service.Shutdown();
     std::filesystem::remove_all(root);
 }
 

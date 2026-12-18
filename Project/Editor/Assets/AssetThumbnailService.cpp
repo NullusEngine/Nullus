@@ -1,5 +1,7 @@
 #include "Assets/AssetThumbnailService.h"
 #include "Assets/TexturePreviewBlit.h"
+#include "Assets/ThumbnailScenePreview.h"
+#include "Assets/ShaderLabMaterialDefaults.h"
 #include "Assets/ThumbnailJob.h"
 #include "Scripting/EditorScriptHost.h"
 #include "Core/Filesystem/FileSystem.h"
@@ -6470,6 +6472,73 @@ std::string BuildPrefabThumbnailDependencyStamp(
 
 namespace
 {
+std::string PreviewShaderFingerprint(const AssetThumbnailRequest& request)
+{
+    const auto& snapshot = request.assetDatabaseSnapshot;
+    if (!snapshot || !snapshot->importedAssets)
+        return {};
+
+    using namespace NLS::Core;
+    const auto& publication = *snapshot->importedAssets;
+    std::vector<std::string> shaders;
+    std::unordered_set<AssetId> visited;
+    const auto collect = [&](const auto& self, const ArtifactManifest& manifest, const ImportedArtifact* selected) -> void
+    {
+        if (!visited.insert(manifest.sourceAssetId).second)
+            return;
+
+        const auto follow = [&](const auto& dependencies)
+        {
+            for (const auto& dependency : dependencies)
+            {
+                if (!IsAssetDependencyReferenceKind(dependency.kind))
+                    continue;
+                const auto guid = Guid::TryParse(dependency.value);
+                if (!guid || !guid->IsValid())
+                    continue;
+                const auto source = publication.find(AssetId(*guid));
+                if (source == publication.end())
+                    continue;
+                const auto& linked = source->second.manifest;
+                const auto* primary = linked.FindPrimaryArtifact();
+                if (primary && (primary->artifactType == ArtifactType::Shader || primary->artifactType == ArtifactType::Material || primary->artifactType == ArtifactType::Prefab))
+                    self(self, linked, primary);
+            }
+        };
+        for (const auto& artifact : manifest.subAssets)
+        {
+            if (artifact.artifactType == ArtifactType::Shader)
+                shaders.push_back(artifact.subAssetKey + "=" + artifact.contentHash + "|" + artifact.artifactPath);
+            if (artifact.artifactType == ArtifactType::Material && artifact.dependencies && (!selected || selected->artifactType != ArtifactType::Material || &artifact == selected))
+                follow(*artifact.dependencies);
+        }
+        if (selected && selected->dependencies && selected->artifactType == ArtifactType::Prefab)
+            follow(*selected->dependencies);
+        follow(manifest.dependencies);
+    };
+    if (const auto* source = AssetDatabase::FindPublishedManifest(*snapshot, request.sourceAssetPath, request.assetId))
+    {
+        const auto* selected = request.subAssetKey.empty() ? source->FindPrimaryArtifact() : source->FindSubAsset(request.subAssetKey);
+        collect(collect, *source, selected);
+    }
+    if (shaders.empty() || request.kind == AssetThumbnailKind::PrefabPreview)
+    {
+        if (const auto* standard = AssetDatabase::FindPublishedManifest(*snapshot, kDefaultShaderLabMaterialShaderPath, {}))
+            collect(collect, *standard, nullptr);
+    }
+    if (shaders.empty())
+        return {};
+    std::sort(shaders.begin(), shaders.end());
+    uint64_t hash = 14695981039346656037ull;
+    for (const auto& shader : shaders)
+    {
+        for (const unsigned char c : shader)
+            hash = (hash ^ c) * 1099511628211ull;
+        hash = (hash ^ 0xffu) * 1099511628211ull;
+    }
+    return "|shaders=" + std::to_string(hash);
+}
+
 std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContext(
     const std::filesystem::path& projectRoot,
     const AssetBrowserItem& item,
@@ -6708,6 +6777,14 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
 
     if (provider != nullptr)
         request.previewRendererVersion = "script-static-preview:v1:" + provider->providerTypeName;
+
+    const auto preview = ResolveThumbnailScenePreview(request.kind);
+    if (preview.purpose != Engine::ScenePreviewKind::None)
+    {
+        request.settingsFingerprint += preview.Fingerprint();
+        if (preview.purpose != Engine::ScenePreviewKind::Mesh)
+            request.settingsFingerprint += PreviewShaderFingerprint(request);
+    }
 
     ThumbnailArtifactFile artifact;
     {

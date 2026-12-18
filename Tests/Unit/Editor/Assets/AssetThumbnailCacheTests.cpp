@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Assets/AssetThumbnailCache.h"
+#include "Assets/ThumbnailScenePreview.h"
 #include "Assets/AssetThumbnailPack.h"
 #include "Assets/AssetThumbnailPreviewCamera.h"
 #include "Assets/AssetThumbnailService.h"
@@ -3326,6 +3327,101 @@ TEST(AssetThumbnailCacheTests, GpuPreviewReadbackKeyIncludesProjectAndFreshnessI
 #endif
 }
 
+TEST(AssetThumbnailCacheTests, ThumbnailPipelineSeparatesShadedViewsButKeepsMeshWirePreviewsStable)
+{
+    using namespace NLS::Editor;
+    using NLS::Engine::SceneRendererKind;
+    const auto material = AssetThumbnailKind::MaterialSphere;
+    const auto mesh = AssetThumbnailKind::ModelPreview;
+    const auto forward = ResolveThumbnailScenePreview(material, SceneRendererKind::Forward);
+    const auto deferred = ResolveThumbnailScenePreview(material, SceneRendererKind::Deferred);
+    EXPECT_NE(forward.Fingerprint(), deferred.Fingerprint());
+    EXPECT_EQ(ResolveThumbnailScenePreview(mesh, SceneRendererKind::Forward).Fingerprint(),
+              ResolveThumbnailScenePreview(mesh, SceneRendererKind::Deferred).Fingerprint());
+    EXPECT_EQ(ResolveThumbnailScenePreview(AssetThumbnailKind::Texture).purpose, NLS::Engine::ScenePreviewKind::None);
+}
+
+TEST(AssetThumbnailCacheTests, ThumbnailPipelineUsesTransparentDecalSpheresWithoutChangingPrefabDecals)
+{
+    using namespace NLS::Editor;
+    using namespace NLS::Render;
+    Material decal;
+    decal.SetSurfaceMode(MaterialSurfaceMode::Decal);
+    auto sphere = decal.CreateDynamicCopy();
+    auto prefab = decal.CreateDynamicCopy();
+    ResolveThumbnailScenePreview(AssetThumbnailKind::MaterialSphere).ConfigureMaterialSurface(*sphere);
+    ResolveThumbnailScenePreview(AssetThumbnailKind::PrefabPreview).ConfigureMaterialSurface(*prefab);
+    EXPECT_TRUE(sphere->IsTransparentSurface());
+    EXPECT_TRUE(sphere->IsBlendable());
+    EXPECT_TRUE(prefab->IsDecal());
+    EXPECT_TRUE(decal.IsDecal());
+}
+
+TEST(AssetThumbnailCacheTests, PreviewShaderReimportChangesOnlyDependentThumbnailKeys)
+{
+    using namespace NLS::Editor;
+    using namespace NLS::Core;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    AssetBrowserItem item;
+    item.kind = AssetBrowserItemKind::SourceAsset;
+    item.type = AssetBrowserItemType::Material;
+    item.assetId = NLS::Core::AssetId::New();
+    item.artifactType = ArtifactType::Material;
+    item.sourceAssetPath = "Assets/Hero.mat";
+    item.subAssetKey = "material:Hero";
+    item.artifactPath = "Library/Artifacts/ab/hero";
+    const auto shader = NLS::Core::AssetId::New();
+    const auto unrelated = NLS::Core::AssetId::New();
+    const auto build = [&](const std::string& version, const std::string& otherVersion)
+    {
+        auto records = std::make_shared<ImportedAssetDB::Publication>();
+        auto& material = (*records)[item.assetId].manifest;
+        material.sourceAssetId = item.assetId;
+        material.sourcePath = item.sourceAssetPath;
+        material.primarySubAssetKey = item.subAssetKey;
+        auto& artifact = material.subAssets.emplace_back();
+        artifact.sourceAssetId = item.assetId;
+        artifact.artifactType = item.artifactType;
+        artifact.subAssetKey = item.subAssetKey;
+        artifact.artifactPath = item.artifactPath;
+        material.dependencies.push_back({AssetDependencyKind::SourceAssetGuid, shader.ToString(), {}});
+        const auto addShader = [&](NLS::Core::AssetId id, const std::string& hash)
+        {
+            auto& manifest = (*records)[id].manifest;
+            manifest.sourceAssetId = id;
+            manifest.primarySubAssetKey = "shader:main";
+            auto& pass = manifest.subAssets.emplace_back();
+            pass.sourceAssetId = id;
+            pass.artifactType = ArtifactType::Shader;
+            pass.subAssetKey = manifest.primarySubAssetKey;
+            pass.contentHash = hash;
+        };
+        addShader(shader, version);
+        addShader(unrelated, otherVersion);
+        auto snapshot = std::make_shared<AssetDatabasePublishedState>();
+        snapshot->sources = std::make_shared<SourceAssetDBRefreshResult>();
+        snapshot->sourceAliases = std::make_shared<EditorSourceAliases>();
+        snapshot->importedAssets = records;
+        EditorAssetSnapshot source;
+        source.assetId = item.assetId;
+        source.sourceAssetPath = item.sourceAssetPath;
+        source.subAssets.push_back({item.subAssetKey, item.artifactPath, item.artifactType, "Hero"});
+        snapshot->snapshotIndex = BuildValidatedEditorAssetSnapshotIndex({source});
+        AssetThumbnailRequestBuildContext context;
+        context.assetDatabaseSnapshot = snapshot;
+        context.deferManifestLookups = true;
+        return BuildAssetThumbnailRequestForItem(root, item, 96u, context);
+    };
+    const auto original = build("v1", "other");
+    const auto unrelatedChange = build("v1", "new");
+    const auto changed = build("v2", "new");
+    ASSERT_TRUE(original && unrelatedChange && changed);
+    EXPECT_EQ(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*unrelatedChange));
+    EXPECT_NE(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*changed));
+    EXPECT_NE(BuildAssetThumbnailPresentationKey(*original), BuildAssetThumbnailPresentationKey(*changed));
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
 {
     using namespace NLS::Core;
@@ -3370,7 +3466,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     ASSERT_TRUE(materialRequest.has_value());
     EXPECT_EQ(materialRequest->kind, AssetThumbnailKind::MaterialSphere);
     EXPECT_EQ(materialRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v23");
-    EXPECT_EQ(materialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback");
+    EXPECT_EQ(materialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback" + ResolveThumbnailScenePreview(materialRequest->kind).Fingerprint());
     EXPECT_FALSE(materialRequest->dependencyStamp.empty());
     EXPECT_EQ(materialRequest->colorSpaceMode, "srgb");
     EXPECT_EQ(materialRequest->hdrMode, "ldr");
@@ -3390,7 +3486,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     EXPECT_EQ(sourceMaterialRequest->sourceAssetPath, "Assets/Materials/New.mat");
     EXPECT_EQ(sourceMaterialRequest->subAssetKey, "material:New");
     EXPECT_TRUE(sourceMaterialRequest->artifactPath.empty());
-    EXPECT_EQ(sourceMaterialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback");
+    EXPECT_EQ(sourceMaterialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback" + ResolveThumbnailScenePreview(sourceMaterialRequest->kind).Fingerprint());
 
     AssetBrowserItem modelSource;
     modelSource.kind = AssetBrowserItemKind::SourceAsset;
@@ -3405,7 +3501,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     ASSERT_TRUE(modelRequest.has_value());
     EXPECT_EQ(modelRequest->kind, AssetThumbnailKind::PrefabPreview);
     EXPECT_EQ(modelRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v40");
-    EXPECT_EQ(modelRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback");
+    EXPECT_EQ(modelRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback" + ResolveThumbnailScenePreview(modelRequest->kind).Fingerprint());
     EXPECT_FALSE(modelRequest->dependencyStamp.empty());
     EXPECT_EQ(modelRequest->colorSpaceMode, "srgb");
     EXPECT_EQ(modelRequest->hdrMode, "ldr");
@@ -3424,7 +3520,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     ASSERT_TRUE(meshRequest.has_value());
     EXPECT_EQ(meshRequest->kind, AssetThumbnailKind::ModelPreview);
     EXPECT_EQ(meshRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v21");
-    EXPECT_EQ(meshRequest->settingsFingerprint, "mesh-static-preview:1.000000");
+    EXPECT_EQ(meshRequest->settingsFingerprint, "mesh-static-preview:1.000000" + ResolveThumbnailScenePreview(meshRequest->kind).Fingerprint());
     EXPECT_FALSE(meshRequest->dependencyStamp.empty());
     EXPECT_EQ(meshRequest->colorSpaceMode, "srgb");
     EXPECT_EQ(meshRequest->hdrMode, "ldr");
@@ -3442,7 +3538,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     ASSERT_TRUE(prefabRequest.has_value());
     EXPECT_EQ(prefabRequest->kind, AssetThumbnailKind::PrefabPreview);
     EXPECT_EQ(prefabRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v41");
-    EXPECT_EQ(prefabRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback");
+    EXPECT_EQ(prefabRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback" + ResolveThumbnailScenePreview(prefabRequest->kind).Fingerprint());
     EXPECT_FALSE(prefabRequest->dependencyStamp.empty());
     EXPECT_EQ(prefabRequest->colorSpaceMode, "srgb");
     EXPECT_EQ(prefabRequest->hdrMode, "ldr");

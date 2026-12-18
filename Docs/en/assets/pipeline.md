@@ -95,6 +95,8 @@ Thumbnails are generated per type: textures, material spheres, model previews, P
 
 Material spheres, meshes, models, Prefabs, cubemap spheres and audio waveforms have transparent thumbnail backgrounds. The grid, subasset group or selection color shows through the empty areas. For regular textures, the transparency import setting controls whether the preview uses the texture’s own alpha channel.
 
+Material spheres and Prefabs use the engine’s default scene rendering path. The main model in an FBX or glTF file uses the Prefab preview. The preview camera uses separate lighting and omits the scene skybox, particles and debug overlays. Expand a model to see its mesh subassets rendered with a forward wire overlay and its materials on spheres. After a rendering path change or a referenced shader reimport, the next preview request checks whether the cached image still applies.
+
 When you browse an imported FBX or glTF model in the grid, the editor loads the meshes and materials for its preview over multiple frames. You can preview the model without placing it in the scene. For large models, the type icon may appear first. The preview replaces it automatically when ready. Expand the model and scroll to its material subassets to see each material on a sphere.
 
 A preview request is scheduled when a previewable object appears in the Project grid. Expand a model to request previews of its visible children. List rows prefer existing icons. Native asset producers can set `AssetObjectRecord::thumbnail` to a shared `AssetThumbnailComposedImage` with packed RGBA8 pixels for `AssetDatabase::CreateAsset` or `AssetDatabase::AddObjectToAsset`. A supplied image enters the browser cache after publication. Omitting it leaves preview generation to the browser.

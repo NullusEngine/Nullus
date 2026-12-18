@@ -26,7 +26,7 @@
 #include "Core/ResourceManagement/ShaderManager.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Engine/Assets/PrefabAsset.h"
-#include "Engine/Rendering/SceneRendererFactory.h"
+#include "Assets/ThumbnailScenePreview.h"
 #include "GameObject.h"
 #include "Jobs/BackgroundJobQueue.h"
 #include "Jobs/JobSystem.h"
@@ -3459,21 +3459,13 @@ public:
         uint64_t materialManagerInstanceId = 0u;
         std::string colorSpaceMode;
         std::string hdrMode;
-        uint64_t visualContractVersion = 1u;
+        Engine::ScenePreviewKind purpose = Engine::ScenePreviewKind::None;
 
         friend bool operator==(
             const StablePreviewMaterialKey& left,
             const StablePreviewMaterialKey& right)
         {
-            return left.source == right.source &&
-                left.sourceInstanceId == right.sourceInstanceId &&
-                left.parameterRevision == right.parameterRevision &&
-                left.renderStateRevision == right.renderStateRevision &&
-                left.bindingRevision == right.bindingRevision &&
-                left.materialManagerInstanceId == right.materialManagerInstanceId &&
-                left.colorSpaceMode == right.colorSpaceMode &&
-                left.hdrMode == right.hdrMode &&
-                left.visualContractVersion == right.visualContractVersion;
+            return left.source == right.source && left.sourceInstanceId == right.sourceInstanceId && left.parameterRevision == right.parameterRevision && left.renderStateRevision == right.renderStateRevision && left.bindingRevision == right.bindingRevision && left.materialManagerInstanceId == right.materialManagerInstanceId && left.colorSpaceMode == right.colorSpaceMode && left.hdrMode == right.hdrMode && left.purpose == right.purpose;
         }
     };
 
@@ -3495,7 +3487,7 @@ public:
             combine(key.materialManagerInstanceId);
             combine(std::hash<std::string> {}(key.colorSpaceMode));
             combine(std::hash<std::string> {}(key.hdrMode));
-            combine(key.visualContractVersion);
+            combine(static_cast<uint64_t>(key.purpose));
             return hash;
         }
     };
@@ -3508,9 +3500,6 @@ public:
 
     explicit Impl(NLS::Render::Driver& driver)
         : m_driver(driver)
-        , m_renderer(NLS::Engine::CreateSceneRenderer(
-              driver,
-              NLS::Engine::SceneRendererKind::Forward))
         , m_previewProxyPool(m_scene)
     {
         auto& cameraObject = m_scene.CreateEditorTransientGameObject("Thumbnail Preview Camera");
@@ -3565,7 +3554,7 @@ public:
         PruneGlobalRetiredPreviewReadbacks();
         if (m_pendingReadback.active)
             return false;
-        if (m_renderer == nullptr || m_camera == nullptr || m_camera->GetCamera() == nullptr)
+        if (m_camera == nullptr || m_camera->GetCamera() == nullptr)
             return false;
         const auto threadedTelemetry =
             NLS::Render::DriverRendererAccess::TryGetThreadedFrameTelemetry(m_driver);
@@ -4096,7 +4085,7 @@ public:
             result.diagnostic = "thumbnail-gpu-preview-kind-unsupported";
             return result;
         }
-        if (m_renderer == nullptr || m_camera == nullptr || m_camera->GetCamera() == nullptr)
+        if (m_camera == nullptr || m_camera->GetCamera() == nullptr)
         {
             ReleaseTextureInterests();
             result.diagnostic = "thumbnail-gpu-preview-renderer-unavailable";
@@ -6317,7 +6306,8 @@ private:
                 m_materialPreviewMaterial = GetStablePreviewMaterial(
                     *material,
                     request.colorSpaceMode,
-                    request.hdrMode);
+                    request.hdrMode,
+                    request.kind);
                 EnsureMaterialPreviewObject(
                     *sphere,
                     *m_materialPreviewMaterial,
@@ -6403,9 +6393,12 @@ private:
     std::shared_ptr<NLS::Render::Material> GetStablePreviewMaterial(
         NLS::Render::Material& source,
         std::string colorSpaceMode = "srgb",
-        std::string hdrMode = "ldr")
+        std::string hdrMode = "ldr",
+        AssetThumbnailKind kind = AssetThumbnailKind::PrefabPreview)
     {
+        const auto preview = ResolveThumbnailScenePreview(kind);
         StablePreviewMaterialKey key;
+        key.purpose = preview.purpose;
         key.source = &source;
         key.sourceInstanceId = source.GetInstanceId();
         key.parameterRevision = source.GetParameterRevision();
@@ -6428,6 +6421,7 @@ private:
         }
 
         auto material = CreateSharedStablePreviewMaterial(source);
+        preview.ConfigureMaterialSurface(*material);
         if (m_stablePreviewMaterialCache.size() >= kMaxStablePreviewMaterialCacheEntries)
         {
             auto eviction = m_stablePreviewMaterialCache.end();
@@ -6839,30 +6833,31 @@ private:
         }
         ++m_previewSceneUseCount;
 
-        using PreviewSceneDescriptor =
-            NLS::Engine::BaseSceneRenderer::SceneDescriptor;
+        const auto preview = ResolveThumbnailScenePreview(request.kind);
+        auto& renderer = preview.renderer == Engine::SceneRendererKind::Deferred ? m_deferredRenderer : m_forwardRenderer;
+        if (!renderer)
+        {
+            Engine::DeferredSceneRenderer::ConstructionOptions options;
+            options.deferPipelineResourcesUntilFirstFrame = true;
+            renderer = Engine::CreateSceneRenderer(m_driver, preview.renderer, options);
+        }
+        using PreviewSceneDescriptor = Engine::BaseSceneRenderer::SceneDescriptor;
         const auto attachPreviewSceneDescriptor = [&]()
         {
-            if (m_renderer->HasDescriptor<PreviewSceneDescriptor>())
-                m_renderer->RemoveDescriptor<PreviewSceneDescriptor>();
-            PreviewSceneDescriptor descriptor {
-                m_scene,
-                std::nullopt,
-                nullptr,
-                {},
-                false
-            };
+            if (renderer->HasDescriptor<PreviewSceneDescriptor>())
+                renderer->RemoveDescriptor<PreviewSceneDescriptor>();
+            auto descriptor = Engine::CreatePreviewSceneDescriptor(m_scene, preview.purpose);
             // Keep canonical prefab geometry while imported material textures
             // are still resolving. Requiring explicit textures here silently
             // removes the entire primitive from the preview scene.
             descriptor.requireExplicitMaterialTextures = false;
             descriptor.allowDefaultMaterialForUnresolvedExplicitMaterials = true;
-            if (request.kind == AssetThumbnailKind::ModelPreview)
+            if (preview.purpose == Engine::ScenePreviewKind::Mesh)
             {
                 descriptor.viewOptions.forwardCullFace = NLS::Render::ECullFace::FRONT;
                 descriptor.viewOptions.forwardWireMaterial = m_meshWireMaterial;
             }
-            m_renderer->AddDescriptor<PreviewSceneDescriptor>(std::move(descriptor));
+            renderer->AddDescriptor<PreviewSceneDescriptor>(std::move(descriptor));
         };
         attachPreviewSceneDescriptor();
 
@@ -6899,7 +6894,7 @@ private:
             !completeResidentPreview &&
             !m_prefabPreviewSceneAssembly.drawPrewarmComplete)
         {
-            const auto prewarm = m_renderer->PrewarmBackgroundPreviewDraws(
+            const auto prewarm = renderer->PrewarmBackgroundPreviewDraws(
                 frameDescriptor,
                 m_prefabPreviewSceneAssembly.nextDrawPrewarmIndex,
                 kThumbnailPreviewPrefabSceneAssemblyMaximumBatch,
@@ -6991,10 +6986,10 @@ private:
             readbackRequest.destinationKeepAlive = threadedReadback.rgbaPixels;
         }
 
-        m_renderer->BeginFrameForBackgroundPreview(frameDescriptor);
-        if (!m_renderer->IsFrameActive())
+        renderer->BeginFrameForBackgroundPreview(frameDescriptor);
+        if (!renderer->IsFrameActive())
         {
-            m_renderer->EndFrame();
+            renderer->EndFrame();
             result.rgbaPixels.clear();
             result.diagnostic = "thumbnail-gpu-preview-render-busy";
             return;
@@ -7007,13 +7002,13 @@ private:
                 if (renderer != nullptr && renderer->IsFrameActive())
                     renderer->EndFrame();
             }
-        } rendererFrameGuard { m_renderer.get() };
+        } rendererFrameGuard{renderer.get()};
         if (threadedReadback.active)
-            m_renderer->SetNextFramePostSubmitTextureReadback(std::move(readbackRequest));
-        m_renderer->DrawFrame();
+            renderer->SetNextFramePostSubmitTextureReadback(std::move(readbackRequest));
+        renderer->DrawFrame();
         if (!validateSceneOnReadback)
         {
-            const auto& drawStats = m_renderer->GetLastDrawCallOptimizationStats();
+            const auto& drawStats = renderer->GetLastDrawCallOptimizationStats();
             result.objectDataOverflowDroppedObjectCount =
                 drawStats.objectDataOverflowDroppedObjectCount;
             result.rawVisibleDrawCount = drawStats.rawVisibleObjectCount;
@@ -7042,7 +7037,7 @@ private:
                 "SubmitPreviewRender",
                 NLS::Base::PerformanceStageThread::Main);
             const auto submitTelemetryBegin = std::chrono::steady_clock::now();
-            m_renderer->EndFrame();
+            renderer->EndFrame();
             NLS::Core::RecordArtifactLoadTelemetry({
             NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewSubmit,
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -7053,7 +7048,7 @@ private:
         }
         if (usesThreadedRendering)
         {
-            if (!m_renderer->WasLastThreadedFramePublished())
+            if (!renderer->WasLastThreadedFramePublished())
             {
                 result.rgbaPixels.clear();
                 result.diagnostic = "thumbnail-gpu-preview-render-busy";
@@ -8024,7 +8019,8 @@ private:
     }
 
     NLS::Render::Driver& m_driver;
-    std::unique_ptr<NLS::Engine::BaseSceneRenderer> m_renderer;
+    std::unique_ptr<NLS::Engine::BaseSceneRenderer> m_forwardRenderer;
+    std::unique_ptr<NLS::Engine::BaseSceneRenderer> m_deferredRenderer;
     NLS::Engine::Scene m_scene;
     ThumbnailPreviewProxyPool m_previewProxyPool;
     NLS::Engine::CameraComponent* m_camera = nullptr;

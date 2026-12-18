@@ -498,6 +498,7 @@ struct RendererResourceResolutionTask
     NLS::Array<std::string> materialPaths;
     bool materialHintsApplied = false;
     bool failed = false;
+    size_t uploadedBytes = 0u;
     size_t nextMaterialSlot = 0u;
     size_t nextTextureSlot = 0u;
     std::shared_ptr<MeshArtifactLoadState> meshLoad;
@@ -535,7 +536,6 @@ struct RendererResourceResolutionState
     std::shared_ptr<struct RendererResourceResolutionStats> stats;
     size_t completedTasks = 0u;
     size_t totalTasks = 0u;
-    std::chrono::steady_clock::time_point lastResidentLiveResourcePublishAttempt;
     bool rootRenderingSuppressedUntilRendererResourcesReady = false;
     bool keepRootRenderingSuppressedOnFailure = false;
     bool allowProgressiveRevealBeforeAllResourcesReady = false;
@@ -2697,9 +2697,7 @@ size_t CountPendingRendererResourceMaterialPrewarmPaths(
 
 void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& state)
 {
-    if (!state.shareSceneLoadFrameBudget ||
-        state.materialPrewarmPaths.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
+    if (state.materialPrewarmPaths.empty() || !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
         return;
     }
@@ -2778,9 +2776,7 @@ void PrewarmRendererResourceMeshArtifacts(
     NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
 {
-    if (!state.shareSceneLoadFrameBudget ||
-        !state.prioritizeMeshArtifactLoadsUntilSaturated ||
-        state.remainingTasks.empty())
+    if ((state.shareSceneLoadFrameBudget && !state.prioritizeMeshArtifactLoadsUntilSaturated) || state.remainingTasks.empty())
     {
         return;
     }
@@ -2794,7 +2790,7 @@ void PrewarmRendererResourceMeshArtifacts(
     // A/B diagnosis of startup-only rendering regressions.
     size_t maxScheduledLoads = state.streamingBudget.meshPrewarmsPerFrame;
     if (const char* override = std::getenv("NLS_STARTUP_MESH_PREWARM");
-        override != nullptr && std::string_view(override) == "all")
+        state.shareSceneLoadFrameBudget && override != nullptr && std::string_view(override) == "all")
     {
         maxScheduledLoads = state.streamingBudget.maxInflightMeshLoads;
     }
@@ -2816,7 +2812,7 @@ void PrewarmRendererResourceMeshArtifacts(
     size_t sharedLoads = 0u;
     for (auto& task : state.remainingTasks)
     {
-        if (task.kind != RendererResourceResolutionTaskKind::Mesh)
+        if (task.kind != RendererResourceResolutionTaskKind::Mesh || task.meshLoad)
             continue;
 
         const std::string pathKey = NormalizePreviewResourcePathKey(task.modelPath);
@@ -2831,7 +2827,7 @@ void PrewarmRendererResourceMeshArtifacts(
             break;
     }
 
-    if (scheduledLoads != 0u || sharedLoads != 0u)
+    if (state.shareSceneLoadFrameBudget && (scheduledLoads != 0u || sharedLoads != 0u))
     {
         NLS_LOG_INFO(
             "Prewarmed renderer mesh artifact loads for scene restore: scheduled=" + std::to_string(scheduledLoads) + " shared=" + std::to_string(sharedLoads) + " uniquePaths=" + std::to_string(requestedPaths.size()));
@@ -2840,10 +2836,7 @@ void PrewarmRendererResourceMeshArtifacts(
 
 void PrewarmRendererResourceMaterialTextures(RendererResourceResolutionState& state)
 {
-    if (!state.shareSceneLoadFrameBudget ||
-        state.materialLoadsByPath.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
+    if (state.materialLoadsByPath.empty() || !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>() || !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
         return;
     }
@@ -3250,7 +3243,7 @@ bool BindDeferredMeshPath(
     NLS::Engine::MeshRenderer& meshRenderer,
     RendererResourceResolutionTask& task,
     std::string* pendingReason = nullptr,
-    const bool useBatchedGpuOnlyUpload = false)
+    const bool postponeUpload = false)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::BindMeshPath");
     const auto markPending = [pendingReason](const char* reason)
@@ -3301,7 +3294,7 @@ bool BindDeferredMeshPath(
     }
 
     std::shared_ptr<NLS::Render::Mesh> transientMesh;
-    std::shared_ptr<const NLS::Render::MeshArtifactData> data;
+    std::shared_ptr<const NLS::Render::MeshArtifactBundle> data;
     bool loadAccepted = true;
     bool loadFailed = false;
     bool loadCompleted = false;
@@ -3358,15 +3351,22 @@ bool BindDeferredMeshPath(
         else
         {
             NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::CreateTransientMesh");
-            auto owner = std::shared_ptr<NLS::Render::Mesh>(
-                new NLS::Render::Mesh(
-                    data->vertices,
-                    data->indices,
-                    data->materialIndex,
-                    useBatchedGpuOnlyUpload
-                        ? NLS::Render::MeshBufferUploadMode::GpuOnly
-                        : NLS::Render::MeshBufferUploadMode::CpuToGpu,
-                    data->boundingSphere));
+            if (postponeUpload)
+            {
+                markPending("mesh-waiting-for-upload-batch");
+                return false;
+            }
+            std::shared_ptr<NLS::Render::Mesh> owner = NLS::Render::Mesh::CreateFromArtifact(*data);
+            if (!owner || !TransientMeshBuffersAreUploaded(*owner))
+            {
+                task.failed = true;
+                return true;
+            }
+            for (const auto& lod : data->lodResources)
+            {
+                task.uploadedBytes += lod.mesh.vertices.size() * sizeof(NLS::Render::Vertex);
+                task.uploadedBytes += lod.mesh.indices.size() * sizeof(uint32_t);
+            }
             {
                 std::lock_guard lock(task.meshLoad->mutex);
                 if (!task.meshLoad->transientMesh)
@@ -3790,7 +3790,7 @@ bool RunRendererResourceResolutionTask(
     const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
     const std::shared_ptr<RendererResourceResolutionStats>& stats,
     const FrameBudgetExpired& frameBudgetExpired,
-    const bool useBatchedGpuOnlyUpload = false)
+    const bool postponeUpload = false)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::Task");
     auto* object = ResolveLiveTaskObject(liveObjectsBySourceId, task);
@@ -3812,7 +3812,7 @@ bool RunRendererResourceResolutionTask(
             *meshRenderer,
             task,
             &pendingReason,
-            useBatchedGpuOnlyUpload);
+            postponeUpload);
         if (!completed)
         {
             state.lastMeshBindPendingPath = task.modelPath;
@@ -3972,92 +3972,66 @@ bool StartMeshArtifactLoad(
         RegisterSharedSceneLoadMeshArtifactLoad(sharedPathKey, state);
     auto loadMeshArtifact =
         [state, path = std::move(path)]
+    {
+        std::optional<NLS::Render::MeshArtifactBundle> data;
+        bool artifactExists = false;
+        try
         {
-            std::optional<NLS::Render::MeshArtifactData> data;
-            bool artifactExists = false;
-            try
+            std::filesystem::path artifactPath = path;
+            if (!artifactPath.is_absolute() && NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
             {
-                std::filesystem::path artifactPath = path;
-                if (!artifactPath.is_absolute() &&
-                    NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
-                {
-                    artifactPath = NLS::Core::MeshManager::ResolveResourcePath(path);
-                }
-
-                artifactExists = NLS::Core::FilesystemQuery::IsRegularFile(artifactPath).value;
-                if (artifactExists)
-                    data = NLS::Render::LoadMeshArtifact(artifactPath, state->cancelled.get());
-            }
-            catch (const std::exception& exception)
-            {
-                NLS_LOG_ERROR(std::string("Renderer mesh artifact load failed: ") + path + " error=" + exception.what());
-            }
-            catch (...)
-            {
-                NLS_LOG_ERROR("Renderer mesh artifact load failed: " + path + " error=unknown");
+                artifactPath = NLS::Core::MeshManager::ResolveResourcePath(path);
             }
 
-            std::lock_guard lock(state->mutex);
-            if (state->cancelled && state->cancelled->load(std::memory_order_acquire))
+            artifactExists = NLS::Core::FilesystemQuery::IsRegularFile(artifactPath).value;
+            if (artifactExists && !state->cancelled->load(std::memory_order_acquire))
+                data = NLS::Render::LoadMeshArtifactBundle(artifactPath);
+        }
+        catch (const std::exception& exception)
+        {
+            NLS_LOG_ERROR(std::string("Renderer mesh artifact load failed: ") + path + " error=" + exception.what());
+        }
+        catch (...)
+        {
+            NLS_LOG_ERROR("Renderer mesh artifact load failed: " + path + " error=unknown");
+        }
+
+        std::lock_guard lock(state->mutex);
+        if (state->cancelled && state->cancelled->load(std::memory_order_acquire))
+        {
+            state->data.reset();
+            state->transientMesh.reset();
+            state->failed = true;
+        }
+        else if (data.has_value())
+        {
+            state->data = std::make_shared<NLS::Render::MeshArtifactBundle>(std::move(*data));
+            state->failed = false;
+            state->artifactMissing = false;
+            state->retryCount = 0u;
+            state->firstRetryTime = {};
+            state->nextRetryTime = {};
+        }
+        else
+        {
+            state->data.reset();
+            if (!artifactExists)
             {
-                state->data.reset();
-                state->transientMesh.reset();
-                state->failed = true;
-            }
-            else if (data.has_value())
-            {
-                state->data = std::make_shared<NLS::Render::MeshArtifactData>(std::move(*data));
-                state->failed = false;
-                state->artifactMissing = false;
-                state->retryCount = 0u;
-                state->firstRetryTime = {};
-                state->nextRetryTime = {};
+                MarkMeshArtifactLoadMissingRetryOrFailed(*state);
             }
             else
             {
-                state->data.reset();
-                if (!artifactExists)
-                {
-                    MarkMeshArtifactLoadMissingRetryOrFailed(*state);
-                }
-                else
-                {
-                    state->failed = true;
-                    state->artifactMissing = false;
-                }
+                state->failed = true;
+                state->artifactMissing = false;
             }
-            state->completed = true;
-        };
-    bool accepted = false;
-    if (resolutionState.shareSceneLoadFrameBudget)
-    {
-        // Scene-load mesh artifacts are opportunistic while the editor has
-        // spare background capacity, but they are still required to finish
-        // renderer-resource resolution. Falling back to the required queue
-        // prevents a full opportunistic queue from stranding the task in
-        // in-flight retry forever, which also keeps resident thumbnails from
-        // remaining permanently partial. The foreground compute pool is tried
-        // first: it has far more workers than the background I/O queue, and
-        // these loads are CPU parse work with no render-thread affinity.
-        accepted = TryScheduleForegroundMeshLoad(
-            std::function<void()>(loadMeshArtifact));
-        if (!accepted)
-        {
-            accepted = actions.TrackOpportunisticBackgroundTask(
-                loadMeshArtifact,
-                NLS::Base::JobPriority::High);
         }
-        if (!accepted)
-            accepted = actions.TrackBackgroundTask(
-                std::move(loadMeshArtifact),
-                NLS::Base::JobPriority::High);
-    }
-    else
-    {
-        accepted = actions.TrackBackgroundTask(
-            std::move(loadMeshArtifact),
-            NLS::Base::JobPriority::High);
-    }
+        state->completed = true;
+    };
+    bool accepted = TryScheduleForegroundMeshLoad(loadMeshArtifact);
+    if (!accepted && resolutionState.shareSceneLoadFrameBudget)
+        accepted = actions.TrackOpportunisticBackgroundTask(loadMeshArtifact, NLS::Base::JobPriority::High);
+    if (!accepted)
+        accepted = actions.TrackBackgroundTask(std::move(loadMeshArtifact), NLS::Base::JobPriority::High);
     if (!accepted)
     {
         {
@@ -4205,10 +4179,7 @@ void RunRendererResourceResolutionStep(
     size_t meshBindsThisFrame = 0u;
     size_t scheduledTasksThisFrame = 0u;
 
-    // GPU uploads (mesh binds below) run on an independent 2ms / ring-buffer slice,
-    // separate from the main-thread frame budget that gates task processing.
-    // Bind and byte counts are metered into the resolution stats and ready log.
-    const auto gpuUploadStart = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration gpuUploadTime{};
     size_t gpuUploadBytesThisStep = 0u;
     size_t gpuBindsThisStep = 0u;
     bool batchGpuUploadActive = false;
@@ -4219,50 +4190,38 @@ void RunRendererResourceResolutionStep(
         std::string modelPath;
     };
     std::vector<BatchCreatedMeshRecord> batchCreatedMeshes;
-    auto accountMeshGpuUpload = [&state, &gpuUploadBytesThisStep, &gpuBindsThisStep,
-        &batchGpuUploadActive, &batchCreatedMeshes](
-        const RendererResourceResolutionTask& task)
+    auto accountMeshGpuUpload = [&state, &gpuUploadBytesThisStep, &gpuBindsThisStep, &batchGpuUploadActive, &batchCreatedMeshes](
+                                    const RendererResourceResolutionTask& task)
     {
-        size_t uploadBytes = 0u;
-        std::shared_ptr<NLS::Render::Mesh> createdTransientMesh;
-        if (task.meshLoad != nullptr)
-        {
-            std::lock_guard loadLock(task.meshLoad->mutex);
-            if (task.meshLoad->data != nullptr)
-            {
-                uploadBytes = task.meshLoad->data->vertices.size() * sizeof(NLS::Render::Vertex) +
-                    task.meshLoad->data->indices.size() * sizeof(uint32_t);
-            }
-            else if (task.meshLoad->transientMesh != nullptr)
-            {
-                // Binding releases the decoded payload after transient creation;
-                // the resident mesh still carries the uploaded element counts.
-                uploadBytes = task.meshLoad->transientMesh->GetVertexCount() * sizeof(NLS::Render::Vertex) +
-                    task.meshLoad->transientMesh->GetIndexCount() * sizeof(uint32_t);
-            }
-            createdTransientMesh = task.meshLoad->transientMesh;
-        }
-        gpuUploadBytesThisStep += uploadBytes;
+        if (task.uploadedBytes == 0u || !task.meshLoad)
+            return;
+        gpuUploadBytesThisStep += task.uploadedBytes;
         ++gpuBindsThisStep;
-        if (state->stats != nullptr)
+        if (state->stats)
         {
             ++state->stats->gpuUploadBinds;
-            state->stats->gpuUploadBytes += uploadBytes;
+            state->stats->gpuUploadBytes += task.uploadedBytes;
         }
-        if (batchGpuUploadActive && createdTransientMesh != nullptr)
+        std::shared_ptr<NLS::Render::Mesh> mesh;
         {
-            if (const auto foundObject = state->liveObjects.objectsBySourceId.find(task.sourceObject);
-                foundObject != state->liveObjects.objectsBySourceId.end() && foundObject->second != nullptr)
-            {
-                if (auto* meshFilter = foundObject->second->GetComponent<NLS::Engine::MeshFilter>())
-                {
-                    batchCreatedMeshes.push_back(
-                        BatchCreatedMeshRecord{meshFilter, std::move(createdTransientMesh), task.modelPath});
-                }
-            }
+            std::lock_guard lock(task.meshLoad->mutex);
+            mesh = task.meshLoad->transientMesh;
+        }
+        if (!mesh)
+            return;
+        if (!batchGpuUploadActive)
+        {
+            NLS_SERVICE(NLS::Core::MeshManager).RegisterSharedResourceIfAbsent(task.modelPath, mesh);
+            return;
+        }
+        const auto found = state->liveObjects.objectsBySourceId.find(task.sourceObject);
+        if (found != state->liveObjects.objectsBySourceId.end() && found->second)
+        {
+            auto* filter = found->second->GetComponent<NLS::Engine::MeshFilter>();
+            batchCreatedMeshes.push_back({filter, std::move(mesh), task.modelPath});
         }
     };
-    auto gpuUploadBudgetExhausted = [&actions, &state, &gpuUploadStart, &gpuUploadBytesThisStep, &gpuBindsThisStep]
+    auto gpuUploadBudgetExhausted = [&actions, &state, &gpuUploadTime, &gpuUploadBytesThisStep, &gpuBindsThisStep]
     {
         if (gpuBindsThisStep == 0u)
             return false;
@@ -4273,7 +4232,7 @@ void RunRendererResourceResolutionStep(
             return false;
         return NLS::Editor::IsGpuUploadBudgetExhausted(
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - gpuUploadStart),
+                gpuUploadTime),
             state->streamingBudget.gpuUploadBudget,
             gpuUploadBytesThisStep,
             state->streamingBudget.gpuRingBufferBytes);
@@ -4363,6 +4322,12 @@ void RunRendererResourceResolutionStep(
         return;
     }
 
+    if (state->failed)
+    {
+        finishFailed();
+        return;
+    }
+
     auto* liveInstance = ResolveLivePrefabInstance(actions, *state);
     if (!liveInstance)
     {
@@ -4370,30 +4335,6 @@ void RunRendererResourceResolutionStep(
         finishCancelled(true);
         return;
     }
-
-    auto publishResidentLiveResources = [&actions, &state, liveInstance]
-    {
-        auto& context = actions.GetContext();
-        if (context.residentPrefabPreviewRegistry == nullptr)
-            return;
-
-        // Publishing the live-prefab preview walks the whole instance, so keep it off the
-        // scene-load resolution path; publish once when everything is bound.
-        if (state->shareSceneLoadFrameBudget &&
-            state->completedTasks < state->totalTasks)
-            return;
-
-        const auto now = std::chrono::steady_clock::now();
-        if (state->lastResidentLiveResourcePublishAttempt !=
-                std::chrono::steady_clock::time_point {} &&
-            now - state->lastResidentLiveResourcePublishAttempt < std::chrono::seconds(1))
-        {
-            return;
-        }
-        state->lastResidentLiveResourcePublishAttempt = now;
-        PublishResidentPrefabPreviewFromLiveInstance(actions, *liveInstance);
-    };
-    publishResidentLiveResources();
 
     auto reportTaskProgress = [&tracker, &state]
     {
@@ -4474,6 +4415,8 @@ void RunRendererResourceResolutionStep(
     // gated until the mesh queue drains because it shares the scene-load frame
     // budget and previously consumed the entire slice before a second mesh
     // task could be scheduled.
+    if (!state->shareSceneLoadFrameBudget && hasPendingMeshTasks)
+        PrewarmRendererResourceMeshArtifacts(actions, *state);
     PrewarmRendererResourceMaterialArtifacts(*state);
     if (!meshArtifactPhaseActive)
     {
@@ -4565,7 +4508,6 @@ void RunRendererResourceResolutionStep(
                     state->ownerToken,
                     *state->instanceRoot);
                 markRenderContentChanged();
-                publishResidentLiveResources();
                 NLS_LOG_INFO(
                     "Fast-completed live renderer resource resolution: mesh=" +
                     std::to_string(liveResourceStats.boundMeshes) + "/" +
@@ -4623,7 +4565,6 @@ void RunRendererResourceResolutionStep(
             state->remainingTasks.clear();
             state->inFlightTasks.clear();
             markRenderContentChanged();
-            publishResidentLiveResources();
         }
     }
 
@@ -4634,11 +4575,7 @@ void RunRendererResourceResolutionStep(
                 std::chrono::steady_clock::now() - stepStart).count());
     }
 
-    // Scene-load binds submit through one initial-upload batch: per-buffer
-    // fence waits and committed allocations collapse into a single submit.
-    // The guard ends the batch on every step exit (including failure paths)
-    // and detaches any mesh whose buffers did not upload, mirroring the
-    // MeshManager pipelined-prewarm repair pattern.
+    // Finish the batch before publishing renderer readiness, including on early exits.
     struct InitialUploadBatchGuard
     {
         std::shared_ptr<NLS::Render::RHIDevice> device;
@@ -4646,10 +4583,13 @@ void RunRendererResourceResolutionStep(
         RendererResourceResolutionState* state = nullptr;
         std::vector<BatchCreatedMeshRecord>* createdMeshes = nullptr;
 
-        ~InitialUploadBatchGuard()
+        ~InitialUploadBatchGuard() { Finish(); }
+
+        void Finish()
         {
             if (!active || device == nullptr)
                 return;
+            active = false;
             const bool uploaded = device->EndInitialBufferUploadBatch();
             if (createdMeshes != nullptr)
             {
@@ -4664,6 +4604,10 @@ void RunRendererResourceResolutionStep(
                         if (state != nullptr)
                             state->failed = true;
                     }
+                    else
+                    {
+                        NLS_SERVICE(NLS::Core::MeshManager).RegisterSharedResourceIfAbsent(record.modelPath, record.mesh);
+                    }
                 }
             }
             if (!uploaded)
@@ -4676,41 +4620,27 @@ void RunRendererResourceResolutionStep(
     };
     InitialUploadBatchGuard uploadBatchGuard;
     std::set<std::pair<NLS::Engine::ObjectId, std::string>> batchedMeshKeys;
-    if (state->shareSceneLoadFrameBudget && actions.GetContext().driver != nullptr)
+    if (actions.GetContext().driver != nullptr)
     {
-        // Pre-declare the placed-heap batch from meshes whose payloads are
-        // already decoded, so this step's binds allocate from one heap with a
-        // single submit instead of per-buffer committed allocations. Meshes
-        // not collected here (loads finishing mid-step) keep the synchronous
-        // upload path below.
+        // Only meshes reserved in this batch may allocate from its placed heap.
         std::vector<uint64_t> batchBufferSizes;
         uint64_t batchBytes = 0u;
+        const size_t maxBatchMeshes = state->shareSceneLoadFrameBudget ? 128u : 8u;
+        const uint64_t maxBatchBytes = state->shareSceneLoadFrameBudget ? 32u * 1024u * 1024u : 4u * 1024u * 1024u;
         const auto collectReadyMeshSizes = [&](const std::deque<RendererResourceResolutionTask>& tasks)
         {
             for (const auto& task : tasks)
             {
+                if (batchedMeshKeys.size() >= maxBatchMeshes)
+                    break;
                 if (task.kind != RendererResourceResolutionTaskKind::Mesh || !task.meshLoad)
                     continue;
                 std::lock_guard loadLock(task.meshLoad->mutex);
                 if (!task.meshLoad->completed || task.meshLoad->failed || !task.meshLoad->data)
                     continue;
-                const uint64_t vertexBytes =
-                    task.meshLoad->data->vertices.size() * sizeof(NLS::Render::Vertex);
-                if (vertexBytes == 0u)
+                if (!NLS::Editor::AppendPrefabMeshUploadBuffers(
+                        *task.meshLoad->data, maxBatchBytes, batchBufferSizes, batchBytes))
                     continue;
-                const uint64_t indexBytes =
-                    task.meshLoad->data->indices.size() * sizeof(uint32_t);
-                const uint64_t meshBufferCount = indexBytes > 0u ? 2u : 1u;
-                const uint64_t meshBytes = vertexBytes + indexBytes;
-                if (batchBufferSizes.size() + meshBufferCount > 256u ||
-                    meshBytes > (32u * 1024u * 1024u) - batchBytes)
-                {
-                    continue;
-                }
-                batchBufferSizes.push_back(vertexBytes);
-                if (indexBytes > 0u)
-                    batchBufferSizes.push_back(indexBytes);
-                batchBytes += meshBytes;
                 batchedMeshKeys.emplace(task.sourceObject, task.modelPath);
             }
         };
@@ -4747,8 +4677,7 @@ void RunRendererResourceResolutionStep(
                 ++scheduledTasksThisFrame;
         }
         const auto taskRunBegin = std::chrono::steady_clock::now();
-        const bool useBatchedUpload = batchGpuUploadActive &&
-            batchedMeshKeys.contains({task.sourceObject, task.modelPath});
+        const bool postponeUpload = batchGpuUploadActive && task.kind == RendererResourceResolutionTaskKind::Mesh && batchedMeshKeys.erase({task.sourceObject, task.modelPath}) == 0u;
         const bool completed = RunRendererResourceResolutionTask(
             actions,
             *liveInstance,
@@ -4757,12 +4686,14 @@ void RunRendererResourceResolutionStep(
             *liveObjectsBySourceId,
             state->stats,
             frameBudgetExpired,
-            useBatchedUpload);
+            postponeUpload);
+        const auto taskDuration = std::chrono::steady_clock::now() - taskRunBegin;
+        if (task.uploadedBytes != 0u)
+            gpuUploadTime += taskDuration;
         if (state->stats != nullptr)
         {
             const uint64_t taskRunMicros = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - taskRunBegin).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(taskDuration).count());
             if (task.kind == RendererResourceResolutionTaskKind::Mesh)
                 state->stats->meshBindMicros += taskRunMicros;
             else
@@ -4794,10 +4725,13 @@ void RunRendererResourceResolutionStep(
 
         if (state->failed)
         {
+            uploadBatchGuard.Finish();
             LogSceneLoadRendererResourceResolutionDiagnostics(*state, "failed");
             finishFailed();
             return;
         }
+        if (batchGpuUploadActive && !state->shareSceneLoadFrameBudget && !batchedMeshKeys.empty())
+            continue;
         if (frameBudgetExpired())
         {
             scheduleNextStep();
@@ -4853,8 +4787,7 @@ void RunRendererResourceResolutionStep(
         }
 
         const auto taskRunBegin = std::chrono::steady_clock::now();
-        const bool useBatchedUpload = batchGpuUploadActive &&
-            batchedMeshKeys.contains({task.sourceObject, task.modelPath});
+        const bool postponeUpload = batchGpuUploadActive && task.kind == RendererResourceResolutionTaskKind::Mesh && batchedMeshKeys.erase({task.sourceObject, task.modelPath}) == 0u;
         const bool completed = RunRendererResourceResolutionTask(
             actions,
             *liveInstance,
@@ -4863,12 +4796,14 @@ void RunRendererResourceResolutionStep(
             *liveObjectsBySourceId,
             state->stats,
             frameBudgetExpired,
-            useBatchedUpload);
+            postponeUpload);
+        const auto taskDuration = std::chrono::steady_clock::now() - taskRunBegin;
+        if (task.uploadedBytes != 0u)
+            gpuUploadTime += taskDuration;
         if (state->stats != nullptr)
         {
             const uint64_t taskRunMicros = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - taskRunBegin).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(taskDuration).count());
             if (task.kind == RendererResourceResolutionTaskKind::Mesh)
                 state->stats->meshBindMicros += taskRunMicros;
             else
@@ -4898,10 +4833,13 @@ void RunRendererResourceResolutionStep(
 
         if (state->failed)
         {
+            uploadBatchGuard.Finish();
             LogSceneLoadRendererResourceResolutionDiagnostics(*state, "failed");
             finishFailed();
             return;
         }
+        if (batchGpuUploadActive && !state->shareSceneLoadFrameBudget && !batchedMeshKeys.empty())
+            continue;
         if (frameBudgetExpired())
         {
             scheduleNextStep();
@@ -4914,6 +4852,13 @@ void RunRendererResourceResolutionStep(
             scheduleNextStep();
             return;
         }
+    }
+
+    uploadBatchGuard.Finish();
+    if (state->failed)
+    {
+        finishFailed();
+        return;
     }
 
     if (!state->remainingTasks.empty() || !state->inFlightTasks.empty())
@@ -4931,13 +4876,6 @@ void RunRendererResourceResolutionStep(
             NLS::Core::ArtifactLoadBudgetKind::PrefabRendererResolutionStep,
             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed),
             state->prefabAssetId.ToString());
-        if (state->failed)
-        {
-            LogSceneLoadRendererResourceResolutionDiagnostics(*state, "failed");
-            finishFailed();
-            return;
-        }
-
         LogSceneLoadRendererResourceResolutionDiagnostics(*state, "progress");
         scheduleNextStep();
         return;
@@ -4955,8 +4893,6 @@ void RunRendererResourceResolutionStep(
 
     if (state->scene)
         state->scene->MarkRenderContentChanged();
-    // Preview publication is deferred during scene-load resolution; publish once here.
-    publishResidentLiveResources();
     LogSceneLoadRendererResourceResolutionDiagnostics(*state, "ready");
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - stepStart);

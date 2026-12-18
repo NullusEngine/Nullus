@@ -257,6 +257,7 @@ struct InstantiatePrefabRequest
     // Optional canonical source path used to publish a scene-resident preview
     // snapshot after drag/drop instantiation.
     std::string prefabAssetPath;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedSourcePrefab;
 };
 
 struct PrefabEditorOperationResult

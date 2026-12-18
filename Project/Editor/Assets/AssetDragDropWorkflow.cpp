@@ -568,17 +568,17 @@ AssetDragDropResult AssetDragDropWorkflow::InstantiatePrefabInHierarchy(
         return result;
     }
 
-    auto instantiate = PrefabEditorWorkflow().InstantiatePrefab({
-        request.payload.prefab,
-        request.payload.assetId,
-        request.payload.subAssetKey,
-        request.sceneAssetId,
-        request.deferAssetReferenceResolution,
-        prefab == request.payload.prefab ? nullptr : prefab,
-        request.synchronousAssetReferencePrewarm,
-        false,
-        request.payload.assetPath
-    }, *request.target.scene);
+    auto instantiate = PrefabEditorWorkflow().InstantiatePrefab({request.payload.prefab,
+                                                                 request.payload.assetId,
+                                                                 request.payload.subAssetKey,
+                                                                 request.sceneAssetId,
+                                                                 request.deferAssetReferenceResolution,
+                                                                 prefab == request.payload.prefab ? nullptr : prefab,
+                                                                 request.synchronousAssetReferencePrewarm,
+                                                                 request.deferAssetReferenceResolution && request.prefabInstanceRegistry != nullptr,
+                                                                 request.payload.assetPath,
+                                                                 request.payload.sharedPrefab},
+                                                                *request.target.scene);
 
     result.status = ConvertStatus(instantiate.status);
     for (const auto& diagnostic : instantiate.diagnostics)

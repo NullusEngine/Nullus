@@ -1,7 +1,11 @@
 #pragma once
 
+#include "Rendering/Assets/MeshArtifact.h"
+
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace NLS::Editor
 {
@@ -91,6 +95,44 @@ namespace NLS::Editor
         kPrefabRendererResourceStreamingBudget.gpuUploadBudget;
     inline constexpr size_t kPrefabRendererResourceGpuRingBufferBytes =
         kPrefabRendererResourceStreamingBudget.gpuRingBufferBytes;
+
+    /**
+     * @brief Reserve all LOD buffers together so partial meshes never reach an upload batch.
+     * @param bundle Decoded mesh with its LODs in upload order.
+     * @param maxBytes Staging bytes available to the entire batch.
+     * @param sizes Existing buffer sizes, extended only on success.
+     * @param bytes Total reserved bytes, advanced only on success.
+     * @return Whether the full mesh fits the byte and buffer limits.
+     */
+    inline bool AppendPrefabMeshUploadBuffers(
+        const NLS::Render::MeshArtifactBundle& bundle,
+        uint64_t maxBytes,
+        std::vector<uint64_t>& sizes,
+        uint64_t& bytes)
+    {
+        constexpr size_t maxBuffers = 256u;
+        const size_t initialSize = sizes.size();
+        if (bundle.lodResources.empty() || bytes > maxBytes)
+            return false;
+
+        uint64_t nextBytes = bytes;
+        for (const auto& lod : bundle.lodResources)
+        {
+            const uint64_t vertices = lod.mesh.vertices.size() * sizeof(NLS::Render::Vertex);
+            const uint64_t indices = lod.mesh.indices.size() * sizeof(uint32_t);
+            if (!vertices || sizes.size() + (indices ? 2u : 1u) > maxBuffers || vertices > maxBytes - nextBytes || indices > maxBytes - nextBytes - vertices)
+            {
+                sizes.resize(initialSize);
+                return false;
+            }
+            sizes.push_back(vertices);
+            if (indices)
+                sizes.push_back(indices);
+            nextBytes += vertices + indices;
+        }
+        bytes = nextBytes;
+        return true;
+    }
 
     /**
      * @brief Reports whether the independent GPU upload slice is exhausted for this step.

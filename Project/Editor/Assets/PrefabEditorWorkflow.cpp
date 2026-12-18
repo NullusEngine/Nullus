@@ -620,47 +620,6 @@ std::string ComponentTypeName(const NLS::Engine::Component& component)
     return component.GetType().GetName();
 }
 
-void MapInstanceHierarchy(
-    const PrefabArtifact& prefab,
-    const ObjectRecord& sourceRecord,
-    GameObject& instanceObject,
-    PrefabInstanceRecord& instance)
-{
-    const auto instanceSeed = instance.instanceRoot != nullptr
-        ? std::to_string(instance.instanceRoot->GetInstanceID())
-        : NLS::Guid::New().ToString();
-    instance.sourceByInstanceObject.emplace(&instanceObject, sourceRecord.id);
-    instance.sourceToInstance.emplace(
-        sourceRecord.id,
-        MakePrefabInstanceObjectId(instanceSeed, sourceRecord.id));
-
-    const auto sourceComponents = ReadOwnedArray(sourceRecord, "components");
-    const auto& liveComponents = instanceObject.GetComponents();
-    const auto componentCount = std::min(sourceComponents.size(), liveComponents.size());
-    for (size_t index = 0; index < componentCount; ++index)
-    {
-        const auto* component = liveComponents[index].get();
-        const auto* componentRecord = FindObjectRecord(prefab.graph, sourceComponents[index]);
-        if (!component || !componentRecord)
-            continue;
-
-        instance.sourceToInstance.emplace(
-            componentRecord->id,
-            MakePrefabInstanceObjectId(instanceSeed, componentRecord->id));
-    }
-
-    const auto sourceChildren = ReadOwnedArray(sourceRecord, "children");
-    auto& liveChildren = instanceObject.GetChildren();
-    const auto childCount = std::min(sourceChildren.size(), liveChildren.size());
-    for (size_t index = 0; index < childCount; ++index)
-    {
-        auto* child = liveChildren[index];
-        const auto* childRecord = FindObjectRecord(prefab.graph, sourceChildren[index]);
-        if (child && childRecord)
-            MapInstanceHierarchy(prefab, *childRecord, *child, instance);
-    }
-}
-
 void ApplyRecordToLiveGameObject(GameObject& gameObject, const ObjectRecord& record)
 {
     if (auto name = ReadStringPropertyValue(record, "name"))
@@ -1855,6 +1814,10 @@ std::vector<PrefabInstanceRecord> BuildNestedInstanceRecords(
     GameObject* parentRoot = nullptr)
 {
     std::vector<PrefabInstanceRecord> nested;
+    if (std::none_of(artifact.resolvedAssets.begin(), artifact.resolvedAssets.end(), [](const auto& asset)
+                     { return asset.expectedType == "Prefab"; }))
+        return nested;
+
     for (const auto& reference : references)
     {
         if (!IsNestedPrefabReference(artifact, reference))
@@ -2359,9 +2322,12 @@ PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
     instance.prefabSubAssetKey = request.prefabSubAssetKey;
     instance.generatedReadOnly = prefab->generatedModelPrefab;
     instance.instanceRoot = instantiateResult.root;
-    instance.sourceGraph = prefab->graph;
+    if (request.sharedSourcePrefab && request.sharedSourcePrefab.get() == prefab)
+        instance.UseSharedSourcePrefab(request.sharedSourcePrefab);
+    else
+        instance.sourceGraph = prefab->graph;
     instance.sourceToInstance = std::move(instantiateResult.sourceToInstance);
-    instance.sourceByInstanceObject.clear();
+    instance.sourceByInstanceObject.reserve(instantiateResult.sourceByInstanceObject.size());
     for (const auto& mapping : instantiateResult.sourceByInstanceObject)
         instance.sourceByInstanceObject.emplace(mapping.first, mapping.second);
     instance.preservedAssetReferences = NLS::Engine::CollectPrefabAssetReferences(prefab->graph);
@@ -2371,16 +2337,9 @@ PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
         instance.preservedAssetReferences,
         request.sceneAssetId,
         instance.instanceRoot);
-    if (instance.instanceRoot)
-    {
-        if (const auto* rootRecord = FindObjectRecord(prefab->graph, prefab->graph.root))
-            MapInstanceHierarchy(*prefab, *rootRecord, *instance.instanceRoot, instance);
-    }
 
-    PublishResidentPreviewForLiveInstance(
-        request,
-        *prefab,
-        instance.sourceByInstanceObject);
+    if (!request.deferAssetReferenceResolution || !instance.SharedSourcePrefab())
+        PublishResidentPreviewForLiveInstance(request, *prefab, instance.sourceByInstanceObject);
 
     result.instance = std::move(instance);
     if (request.sceneAssetId.IsValid())

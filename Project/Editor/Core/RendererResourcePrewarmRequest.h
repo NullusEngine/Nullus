@@ -17,7 +17,7 @@ namespace NLS::Render
 
 namespace NLS::Render
 {
-    struct MeshArtifactData;
+struct MeshArtifactBundle;
 }
 
 namespace NLS::Editor
@@ -46,7 +46,7 @@ namespace NLS::Editor
         std::chrono::steady_clock::time_point firstRetryTime {};
         std::chrono::steady_clock::time_point nextRetryTime {};
         std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
-        std::shared_ptr<const NLS::Render::MeshArtifactData> data;
+        std::shared_ptr<const NLS::Render::MeshArtifactBundle> data;
         std::shared_ptr<NLS::Render::Mesh> transientMesh;
     };
 

@@ -1111,6 +1111,93 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, SceneLoadG
         << "Scene-open restoration still needs enough texture completions per frame to progress renderer readiness.";
 }
 
+TEST(EditorAssetDragDropTests, ModelDropsShareTheSourceButKeepIndependentObjectAndComponentIdentities)
+{
+    auto prefab = std::make_shared<PrefabArtifact>(MakeRenderablePrefabArtifact(
+        "SharedModel", Id("c2250707-0707-4707-8707-070707070707"), "mesh:Body", "material:Paint"));
+    NLS::Engine::Scene scene;
+    NLS::Editor::PrefabInstanceRegistry registry;
+    NLS::Editor::AssetDragDropRequest request;
+    request.payload.kind = NLS::Editor::DragPayloadKind::GeneratedModelPrefabAsset;
+    request.payload.assetId = prefab->assetId;
+    request.payload.subAssetKey = "prefab:SharedModel";
+    request.payload.sharedPrefab = prefab;
+    request.target.kind = NLS::Editor::DropTargetKind::Hierarchy;
+    request.target.scene = &scene;
+    request.prefabInstanceRegistry = &registry;
+    request.deferAssetReferenceResolution = true;
+
+    const auto first = AssetDragDropWorkflow().Execute(request);
+    const auto second = AssetDragDropWorkflow().Execute(request);
+    ASSERT_EQ(first.status, DragDropOperationStatus::Committed);
+    ASSERT_EQ(second.status, DragDropOperationStatus::Committed);
+    ASSERT_TRUE(first.instance && second.instance);
+    auto* firstRoot = first.instance->instanceRoot;
+    auto* secondRoot = second.instance->instanceRoot;
+    ASSERT_NE(firstRoot, secondRoot);
+    ASSERT_NE(firstRoot, nullptr);
+    ASSERT_NE(secondRoot, nullptr);
+    const auto* original = registry.FindRootInstance(*firstRoot);
+    const auto* sibling = registry.FindRootInstance(*secondRoot);
+    ASSERT_TRUE(original && sibling);
+    EXPECT_EQ(&original->SourceGraph(), &prefab->graph);
+    EXPECT_EQ(&sibling->SourceGraph(), &prefab->graph);
+    EXPECT_EQ(original->sourceByInstanceObject.at(firstRoot), prefab->graph.root);
+    ASSERT_EQ(original->sourceToInstance.size(), prefab->graph.objects.size());
+    for (const auto& object : prefab->graph.objects)
+    {
+        EXPECT_NE(original->sourceToInstance.at(object.id), sibling->sourceToInstance.at(object.id));
+    }
+
+    NLS::Core::ResourceLifetimeRegistry lifetime;
+    EXPECT_TRUE(NLS::Editor::CleanupPrefabInstanceMarkedDestroy(registry, lifetime, *firstRoot).removedRootInstance);
+    ASSERT_TRUE(scene.DestroyGameObject(*firstRoot));
+    scene.CollectGarbages();
+    sibling = registry.FindRootInstance(*secondRoot);
+    ASSERT_NE(sibling, nullptr);
+    EXPECT_EQ(&sibling->SourceGraph(), &prefab->graph);
+    EXPECT_EQ(sibling->sourceByInstanceObject.at(secondRoot), prefab->graph.root);
+    EXPECT_TRUE(secondRoot->IsAlive());
+}
+
+TEST(EditorAssetDragDropTests, UploadReservationIsAtomicAcrossAllMeshLevels)
+{
+    NLS::Render::MeshArtifactBundle bundle;
+    bundle.lodResources.resize(2);
+    bundle.lodResources[0].mesh.vertices.resize(3);
+    bundle.lodResources[0].mesh.indices = {0, 1, 2};
+    bundle.lodResources[1].mesh.vertices.resize(2);
+    constexpr uint64_t vertex = sizeof(NLS::Render::Vertex);
+    constexpr uint64_t indices = 3 * sizeof(uint32_t);
+    constexpr uint64_t total = 16 + 5 * vertex + indices;
+    std::vector<uint64_t> sizes{16};
+    uint64_t bytes = 16;
+    EXPECT_FALSE(NLS::Editor::AppendPrefabMeshUploadBuffers(bundle, total - 1, sizes, bytes));
+    EXPECT_EQ(sizes, (std::vector<uint64_t>{16}));
+    EXPECT_EQ(bytes, 16u);
+    EXPECT_TRUE(NLS::Editor::AppendPrefabMeshUploadBuffers(bundle, total, sizes, bytes));
+    EXPECT_EQ(sizes, (std::vector<uint64_t>{16, 3 * vertex, indices, 2 * vertex}));
+    EXPECT_EQ(bytes, total);
+}
+
+TEST(EditorAssetDragDropTests, UploadReservationLeavesSpaceForRetryWhenBufferSlotsRunOut)
+{
+    NLS::Render::MeshArtifactBundle bundle;
+    bundle.lodResources.resize(2);
+    for (auto& lod : bundle.lodResources)
+        lod.mesh.vertices.resize(1);
+
+    std::vector<uint64_t> sizes(255, 4);
+    const auto before = sizes;
+    uint64_t bytes = sizes.size() * 4;
+    EXPECT_FALSE(NLS::Editor::AppendPrefabMeshUploadBuffers(bundle, 4096, sizes, bytes));
+    EXPECT_EQ(sizes, before);
+    EXPECT_EQ(bytes, 1020u);
+    bundle.lodResources.resize(1);
+    EXPECT_TRUE(NLS::Editor::AppendPrefabMeshUploadBuffers(bundle, 4096, sizes, bytes));
+    EXPECT_EQ(sizes.size(), 256u);
+}
+
 TEST(EditorAssetDragDropTests, StartupMeshSchedulingKeepsHeadroomForRetriesAndSharedLoads)
 {
     using namespace NLS::Editor;

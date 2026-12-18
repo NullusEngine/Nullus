@@ -4573,7 +4573,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAs
                                                        prefabInstanceRegistry,
                                                        {},
                                                        deferRendererResourceResolution,
-                                                       true});
+                                                       !deferRendererResourceResolution});
     if (const auto key = TryGetImportedPrefabLoadKeyForArtifact(prefab); key.has_value())
         result.dragDrop.rendererDependencyTemplates = TryGetImportedPrefabRendererDependencyTemplates(*key);
     return result;

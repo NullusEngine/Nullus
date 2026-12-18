@@ -4462,12 +4462,6 @@ private:
 
     static constexpr size_t kMaxPreviewFramebufferPoolSize = 256u;
 
-    static Maths::Vector4 PreviewClearColor(bool hdr)
-    {
-        constexpr float gray = 0.3232421875f;
-        return hdr ? Maths::Vector4(gray, gray, gray, 1.0f) : Maths::Vector4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-
     AcquiredPreviewFramebuffer AcquirePreviewFramebuffer(
         const uint16_t width,
         const uint16_t height,
@@ -4495,8 +4489,7 @@ private:
             0u,
             hdr ? NLS::Render::TextureColorSpace::Linear : NLS::Render::TextureColorSpace::SRGB,
             hdr ? NLS::Render::TextureFormat::RGBA16F : NLS::Render::TextureFormat::RGBA8);
-        const auto clear = PreviewClearColor(hdr);
-        framebuffer->SetOptimizedColorClearValue(clear.x, clear.y, clear.z, clear.w);
+        framebuffer->SetOptimizedColorClearValue(0.0f, 0.0f, 0.0f, 0.0f);
         framebuffer->Resize(width, height);
         if (framebuffer->GetExplicitTextureHandle() == nullptr)
             return {};
@@ -6897,7 +6890,7 @@ private:
         frameDescriptor.renderWidth = renderWidth;
         frameDescriptor.renderHeight = renderHeight;
         frameDescriptor.camera = m_camera->GetCamera();
-        frameDescriptor.clearColorOverride = PreviewClearColor(resolveMesh);
+        frameDescriptor.clearColorOverride = Maths::Vector4(0.0f, 0.0f, 0.0f, 0.0f);
         NLS::Render::SetExternalSceneOutputFramebuffer(frameDescriptor, framebuffer);
 
         const bool usesThreadedRendering =

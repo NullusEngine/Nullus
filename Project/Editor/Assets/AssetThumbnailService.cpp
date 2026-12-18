@@ -553,17 +553,17 @@ AssetThumbnailKind ThumbnailKindForItem(const AssetBrowserItem& item)
 }
 
 constexpr const char* kLegacyThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v8";
-constexpr const char* kTextureThumbnailRendererVersion = "texture-static-preview:v14";
-constexpr const char* kTextureBlitRendererVersion = "texture-static-preview:v15-dx12";
-constexpr const char* kAudioBlitRendererVersion = "audio-waveform:v2-dx12";
+constexpr const char* kTextureThumbnailRendererVersion = "texture-static-preview:v16";
+constexpr const char* kTextureBlitRendererVersion = "texture-static-preview:v17-dx12";
+constexpr const char* kAudioBlitRendererVersion = "audio-waveform:v3-dx12";
 
 bool UsesPreviewBlit(const AssetThumbnailRequest& request)
 {
     return (request.kind == AssetThumbnailKind::Texture && request.previewRendererVersion == kTextureBlitRendererVersion) || (request.kind == AssetThumbnailKind::AudioWaveform && request.previewRendererVersion == kAudioBlitRendererVersion);
 }
-constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v20";
-constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v39";
-constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v19";
+constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v21";
+constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v40";
+constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v22";
 
 std::string FallbackIconForKind(const AssetThumbnailKind kind)
 {
@@ -1163,25 +1163,6 @@ struct DownsampledThumbnail
     // transparency; opaque previews are stored as RGB24.
     bool alphaIsTransparency = true;
 };
-
-// Static previews render over an opaque (82,82,82) background; composite transparent
-// pixels onto that gray so stored images match.
-void CompositeThumbnailOnPreviewGray(DownsampledThumbnail& thumbnail)
-{
-    for (size_t index = 0; index + 3u < thumbnail.pixels.size(); index += 4u)
-    {
-        const float alpha = static_cast<float>(thumbnail.pixels[index + 3u]) / 255.0f;
-        if (alpha >= 1.0f)
-            continue;
-        for (uint32_t channel = 0; channel < 3u; ++channel)
-        {
-            const float blended = static_cast<float>(thumbnail.pixels[index + channel]) * alpha +
-                82.0f * (1.0f - alpha);
-            thumbnail.pixels[index + channel] = static_cast<uint8_t>(std::lround(blended));
-        }
-        thumbnail.pixels[index + 3u] = 255u;
-    }
-}
 
 struct ThumbnailTextureSampleData
 {
@@ -2158,24 +2139,13 @@ AssetThumbnailServiceResult WriteThumbnailPngResult(
         return result;
     }
 
-    DownsampledThumbnail compositedThumbnail;
-    const DownsampledThumbnail* thumbnailToEncode = &thumbnail;
-    if (request.kind == AssetThumbnailKind::MaterialSphere ||
-        request.kind == AssetThumbnailKind::ModelPreview ||
-        request.kind == AssetThumbnailKind::PrefabPreview)
-    {
-        compositedThumbnail = thumbnail;
-        CompositeThumbnailOnPreviewGray(compositedThumbnail);
-        compositedThumbnail.alphaIsTransparency = false;
-        thumbnailToEncode = &compositedThumbnail;
-    }
     std::vector<uint8_t> encoded;
     {
         NLS::Base::PerformanceStageScope encodeScope(
             NLS::Base::PerformanceStageDomain::Thumbnail,
             "EncodePreview",
             CurrentThumbnailGenerationStageThread());
-        encoded = EncodeThumbnailPng(*thumbnailToEncode);
+        encoded = EncodeThumbnailPng(thumbnail);
         encodeScope.AddCounter("encodedByteCount", encoded.size());
     }
     if (encoded.empty())
@@ -5511,11 +5481,7 @@ std::vector<WaveformVertex> BuildWaveformLines(
 
 DownsampledThumbnail RasterizeWaveform(std::span<const WaveformVertex> lines, uint32_t extent, uint32_t size)
 {
-    constexpr uint8_t gray = 82;
-    constexpr std::array<float, 3> color{255, 140, 0};
-    std::vector<uint8_t> pixels(size_t(extent) * extent * 4u, gray);
-    for (size_t i = 3; i < pixels.size(); i += 4)
-        pixels[i] = 255;
+    std::vector<uint8_t> pixels(size_t(extent) * extent * 4u, 0u);
     for (size_t i = 0; i < lines.size(); i += 2u)
     {
         const auto& a = lines[i];
@@ -5531,12 +5497,18 @@ DownsampledThumbnail RasterizeWaveform(std::span<const WaveformVertex> lines, ui
         {
             const auto opacity = (std::clamp)(a.opacity + (b.opacity - a.opacity) * (float(y) + 0.5f - start) / (end - start), 0.0f, 1.0f);
             auto* dst = pixels.data() + 4u * (size_t(y) * extent + x);
-            for (size_t c = 0; c < 3u; ++c)
-                dst[c] = static_cast<uint8_t>(std::lround(dst[c] + opacity * (color[c] - dst[c])));
+            dst[3] = static_cast<uint8_t>(std::lround(dst[3] + opacity * (255.0f - dst[3])));
         }
     }
     auto result = ResizeRgba8Bilinear(pixels.data(), extent, extent, extent * 4u, size, size);
-    result.alphaIsTransparency = false;
+    // Resolve coverage before assigning the straight RGB used by PNG and the UI.
+    for (size_t i = 0u; i < result.pixels.size(); i += 4u)
+    {
+        if (result.pixels[i + 3u] == 0u)
+            continue;
+        result.pixels[i] = 255u;
+        result.pixels[i + 1u] = 140u;
+    }
     return result;
 }
 
@@ -5631,7 +5603,7 @@ AssetThumbnailServiceResult GenerateAudioWaveformThumbnail(
         pending->size = {generationSize, generationSize};
         pending->evaluation = evaluation;
         pending->metadata = metadataRequest;
-        pending->alphaIsTransparency = false;
+        pending->alphaIsTransparency = true;
         return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Pending);
     }
     const auto waveform = RasterizeWaveform(lines, extent, generationSize);
@@ -5962,8 +5934,6 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
                     sliceThumbnail.pixels = std::move(sliceImage.pixels);
                     sliceThumbnail.width = sliceImage.width;
                     sliceThumbnail.height = sliceImage.height;
-                    CompositeThumbnailOnPreviewGray(sliceThumbnail);
-                    sliceThumbnail.alphaIsTransparency = false;
                     return WriteThumbnailPngResult(
                         request,
                         evaluation,
@@ -5989,8 +5959,6 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
                 composite.pixels = std::move(composed.pixels);
                 composite.width = composed.width;
                 composite.height = composed.height;
-                composite.alphaIsTransparency = false;
-                CompositeThumbnailOnPreviewGray(composite);
                 return WriteThumbnailPngResult(
                     request,
                     evaluation,
@@ -6667,7 +6635,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     }
     else if (request.kind == AssetThumbnailKind::AudioWaveform)
     {
-        request.previewRendererVersion = TexturePreviewBlitter::ActiveDevice() ? kAudioBlitRendererVersion : "audio-waveform:v2-cpu";
+        request.previewRendererVersion = TexturePreviewBlitter::ActiveDevice() ? kAudioBlitRendererVersion : "audio-waveform:v3-cpu";
         request.settingsFingerprint = "audio-envelope:2048:" + std::to_string(request.previewPixelsPerPoint);
     }
     else if (request.kind == AssetThumbnailKind::ModelPreview)
@@ -14669,9 +14637,9 @@ AssetThumbnailComposedImage RenderCubemapSpherePreview(
     composed.height = targetSize;
     composed.pixels.assign(static_cast<size_t>(targetSize) * targetSize * 4u, 0u);
 
-    const float cameraDistance = 5.3f;
-    const float sphereRadius = 1.0f;
-    const float tanHalfFov = std::tan(15.0f * 0.5f * 3.141592653589793f / 180.0f);
+    constexpr float sphereRadius = 1.0f;
+    constexpr float cameraDistance = 2.0f * sphereRadius * MaterialDistanceInDiameters;
+    const float tanHalfFov = std::tan(MaterialFieldOfViewDegrees * 0.5f * DegreesToRadians);
     const auto sampleFace = [](const AssetThumbnailLayerImage& face, float u, float v, uint8_t* out) {
         const float fx = (std::clamp)(u * 0.5f + 0.5f, 0.0f, 1.0f) *
             static_cast<float>(face.width - 1u);

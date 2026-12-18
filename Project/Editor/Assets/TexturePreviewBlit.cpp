@@ -22,14 +22,14 @@ constexpr auto kPreviewSet = R::BindingPointMap::kMaterialDescriptorSet;
 
 std::shared_ptr<R::RHIShaderModule> CompileStage(
     R::RHIDevice& device, const std::filesystem::path& path, const std::filesystem::path& cache,
-    R::ShaderCompilationStage stage, std::string& diagnostic)
+    R::ShaderCompilationStage stage, std::string& diagnostic, const char* pixelEntry = "PSMain")
 {
     const bool vertex = stage == R::ShaderCompilationStage::Vertex;
     R::ShaderCompilationInput input;
     input.assetPath = path.string();
     input.stage = stage;
     input.options.targetPlatform = R::ShaderTargetPlatform::DXIL;
-    input.options.entryPoint = vertex ? "VSMain" : "PSMain";
+    input.options.entryPoint = vertex ? "VSMain" : pixelEntry;
     input.options.targetProfile = vertex ? "vs_6_0" : "ps_6_0";
     input.options.artifactDirectory = cache.string();
     auto result = R::ShaderCompiler{}.Compile(input);
@@ -53,6 +53,7 @@ struct TexturePreviewBlitter::Pipeline
     std::shared_ptr<R::RHIDevice> device;
     std::shared_ptr<R::RHIBindingLayout> layout;
     std::shared_ptr<R::RHIGraphicsPipeline> graphics;
+    std::shared_ptr<R::RHIGraphicsPipeline> resolve;
     std::shared_ptr<R::RHISampler> sampler;
     std::shared_ptr<R::RHISampler> clampedSampler;
     std::shared_ptr<R::RHISampler> resolveSampler;
@@ -133,8 +134,17 @@ struct TexturePreviewBlitter::Pipeline
         desc.depthStencilState.depthWrite = false;
         desc.blendState.enabled = false;
         desc.blendState.renderTargets = {R::RHIRenderTargetBlendStateDesc{}};
-        graphics = device->CreateGraphicsPipeline(desc);
-        return graphics != nullptr;
+        auto texturePipeline = device->CreateGraphicsPipeline(desc);
+        if (!texturePipeline)
+            return false;
+        desc.fragmentShader = CompileStage(*device, path, cache, R::ShaderCompilationStage::Pixel, diagnostic, "PSResolve");
+        if (!desc.fragmentShader)
+            return false;
+        resolve = device->CreateGraphicsPipeline(desc);
+        if (!resolve)
+            return false;
+        graphics = std::move(texturePipeline);
+        return true;
     }
 };
 
@@ -178,9 +188,7 @@ struct TexturePreviewReadback::State
         pass.renderArea = {0, 0, extent.width, extent.height};
         auto& color = pass.colorAttachments.emplace_back();
         color.view = waveformTarget;
-        // The offscreen background is composited in RGBA16F before the final UNorm resolve.
-        constexpr float gray = 0.3232421875f;
-        color.clearValue = {gray, gray, gray, 1.0f};
+        color.clearValue = {0.0f, 0.0f, 0.0f, 0.0f};
         commands->BeginRenderPass(pass);
         commands->SetViewport({0, 0, float(extent.width), float(extent.height), 0, 1});
         commands->SetScissor(pass.renderArea);
@@ -380,7 +388,7 @@ std::shared_ptr<TexturePreviewReadback::State> TexturePreviewBlitter::Record(
     diagnostic = "thumbnail-blit-resources-unavailable";
     auto state = std::make_shared<State>();
     state->device = device;
-    state->pipeline = m_pipeline->graphics;
+    state->pipeline = imageUpload ? m_pipeline->graphics : m_pipeline->resolve;
     state->pool = device->CreateCommandPool(R::QueueType::Graphics, "TexturePreview");
     if (!state->pool)
         return {};

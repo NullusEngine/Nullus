@@ -19,3 +19,10 @@ float4 PSMain(PreviewVertex input) : SV_Target0
 {
     return Source.Sample(SampleSource, input.uv);
 }
+
+// Offscreen blending and resampling store coverage-weighted RGB. The UI and PNG expect straight alpha.
+float4 PSResolve(PreviewVertex input) : SV_Target0
+{
+    float4 sampleColor = Source.Sample(SampleSource, input.uv);
+    return sampleColor.a > 0.0 ? float4(sampleColor.rgb / sampleColor.a, sampleColor.a) : 0.0;
+}

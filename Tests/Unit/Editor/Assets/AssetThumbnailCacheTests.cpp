@@ -1605,7 +1605,7 @@ public:
             result.rgbaPixels.push_back(color[0]);
             result.rgbaPixels.push_back(color[1]);
             result.rgbaPixels.push_back(color[2]);
-            result.rgbaPixels.push_back(color[3]);
+            result.rgbaPixels.push_back(static_cast<uint8_t>((std::min)(pixel * 128u, size_t{255u})));
         }
         return result;
     }
@@ -3301,7 +3301,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     EXPECT_EQ(textureRequest->kind, AssetThumbnailKind::Texture);
     EXPECT_EQ(textureRequest->requestedSize, 128u);
     EXPECT_EQ(textureRequest->priority, ThumbnailRequestPriority::Background);
-    EXPECT_EQ(textureRequest->previewRendererVersion, "texture-static-preview:v14");
+    EXPECT_EQ(textureRequest->previewRendererVersion, "texture-static-preview:v16");
     EXPECT_EQ(textureRequest->settingsFingerprint, "asset-browser-thumbnail:v17-rgb24-packed-encoding");
     EXPECT_FALSE(textureRequest->dependencyStamp.empty());
     EXPECT_EQ(textureRequest->colorSpaceMode, "linear");
@@ -3323,7 +3323,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto materialRequest = BuildAssetThumbnailRequestForItem(root, material, 96u);
     ASSERT_TRUE(materialRequest.has_value());
     EXPECT_EQ(materialRequest->kind, AssetThumbnailKind::MaterialSphere);
-    EXPECT_EQ(materialRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v19");
+    EXPECT_EQ(materialRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v22");
     EXPECT_EQ(materialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback");
     EXPECT_FALSE(materialRequest->dependencyStamp.empty());
     EXPECT_EQ(materialRequest->colorSpaceMode, "srgb");
@@ -3358,7 +3358,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto modelRequest = BuildAssetThumbnailRequestForItem(root, modelSource, 96u);
     ASSERT_TRUE(modelRequest.has_value());
     EXPECT_EQ(modelRequest->kind, AssetThumbnailKind::PrefabPreview);
-    EXPECT_EQ(modelRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v39");
+    EXPECT_EQ(modelRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v40");
     EXPECT_EQ(modelRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback");
     EXPECT_FALSE(modelRequest->dependencyStamp.empty());
     EXPECT_EQ(modelRequest->colorSpaceMode, "srgb");
@@ -3377,7 +3377,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto meshRequest = BuildAssetThumbnailRequestForItem(root, mesh, 96u);
     ASSERT_TRUE(meshRequest.has_value());
     EXPECT_EQ(meshRequest->kind, AssetThumbnailKind::ModelPreview);
-    EXPECT_EQ(meshRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v20");
+    EXPECT_EQ(meshRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v21");
     EXPECT_EQ(meshRequest->settingsFingerprint, "mesh-static-preview:1.000000");
     EXPECT_FALSE(meshRequest->dependencyStamp.empty());
     EXPECT_EQ(meshRequest->colorSpaceMode, "srgb");
@@ -3395,7 +3395,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto prefabRequest = BuildAssetThumbnailRequestForItem(root, prefab, 96u);
     ASSERT_TRUE(prefabRequest.has_value());
     EXPECT_EQ(prefabRequest->kind, AssetThumbnailKind::PrefabPreview);
-    EXPECT_EQ(prefabRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v39");
+    EXPECT_EQ(prefabRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v40");
     EXPECT_EQ(prefabRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback");
     EXPECT_FALSE(prefabRequest->dependencyStamp.empty());
     EXPECT_EQ(prefabRequest->colorSpaceMode, "srgb");
@@ -6639,6 +6639,19 @@ TEST(AssetThumbnailCacheTests, GpuPumpDoesNotWritePendingMaterialPixelsIntoPrefa
     ASSERT_FALSE(prefabBytes.empty());
     EXPECT_NE(materialBytes, prefabBytes)
         << "Prefab GPU thumbnail cache must not receive the material preview image.";
+    for (const auto* bytes : {&materialBytes, &prefabBytes})
+    {
+        const NLS::Image decoded(bytes->data(), bytes->size(), false);
+        ASSERT_EQ(decoded.GetChannels(), 4);
+        ASSERT_EQ(decoded.GetWidth(), 2);
+        ASSERT_EQ(decoded.GetHeight(), 2);
+        ASSERT_NE(decoded.GetData(), nullptr);
+        std::array<uint8_t, 4> alpha{};
+        for (size_t i = 0; i < alpha.size(); ++i)
+            alpha[i] = decoded.GetData()[i * 4u + 3u];
+        std::sort(alpha.begin(), alpha.end());
+        EXPECT_EQ(alpha, (std::array<uint8_t, 4>{0u, 128u, 255u, 255u}));
+    }
 
     std::filesystem::remove_all(root);
 }
@@ -13582,15 +13595,13 @@ TEST(AssetThumbnailCacheTests, ServiceGeneratesStereoAudioWaveformThumbnail)
     EXPECT_EQ(decoded.GetWidth(), 128);
     EXPECT_EQ(decoded.GetHeight(), 128);
 
-    ASSERT_EQ(decoded.GetChannels(), 3);
+    ASSERT_EQ(decoded.GetChannels(), 4);
     const auto orange = [&](int x, int y)
     {
-        const auto* p = decoded.GetData() + (y * 128 + x) * 3;
-        return p[0] > 130u && p[1] > 95u && p[2] < 65u;
+        const auto* p = decoded.GetData() + (y * 128 + x) * 4;
+        return p[3] > 0u && p[0] == 255u && p[1] == 140u && p[2] == 0u;
     };
-    EXPECT_EQ(decoded.GetData()[0], 82u);
-    EXPECT_EQ(decoded.GetData()[1], 82u);
-    EXPECT_EQ(decoded.GetData()[2], 82u);
+    EXPECT_EQ(decoded.GetData()[3], 0u);
     EXPECT_TRUE(orange(10, 15) || orange(10, 14) || orange(10, 16));
     EXPECT_FALSE(orange(80, 15));
     EXPECT_TRUE(orange(80, 66) || orange(80, 65) || orange(80, 67));
@@ -13680,9 +13691,10 @@ TEST(AssetThumbnailCacheTests, ServiceGeneratesCubemapSpherePreviewFromFaces)
     ASSERT_NE(decoded.GetData(), nullptr);
     EXPECT_EQ(decoded.GetWidth(), 128);
     EXPECT_EQ(decoded.GetHeight(), 128);
-    ASSERT_EQ(decoded.GetChannels(), 3);
-    const auto* center = decoded.GetData() +
-        (static_cast<size_t>(64) * 128u + 64u) * 3u;
+    ASSERT_EQ(decoded.GetChannels(), 4);
+    EXPECT_EQ(decoded.GetData()[3], 0u);
+    const auto* center = decoded.GetData() + (static_cast<size_t>(64) * 128u + 64u) * 4u;
+    EXPECT_EQ(center[3], 255u);
     // The sphere center samples the -Z face (cyan): green/blue high, red low.
     EXPECT_LT(center[0], 40u);
     EXPECT_GT(center[1], 200u);

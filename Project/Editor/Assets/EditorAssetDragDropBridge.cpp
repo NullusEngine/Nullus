@@ -2637,10 +2637,39 @@ std::filesystem::path ManifestValidationCacheDirectory(const std::filesystem::pa
     return projectRoot / "Library" / "PreparedPrefabValidation";
 }
 
-// Disk-stamp snapshot of everything the full dependency validation verifies,
-// so a repeated open can trust the last successful result without re-reading
-// and re-hashing every dependency input. Any input change (source, meta,
-// dependency file, ArtifactDB) changes the stamp and forces revalidation.
+template<typename ComputeRange>
+void ComputePrefabStampRanges(size_t count, const ComputeRange& computeRange)
+{
+    constexpr size_t kParallelStampThreshold = 32u;
+    if (count < kParallelStampThreshold)
+    {
+        computeRange(0u, count);
+    }
+    else
+    {
+        const size_t workerCount = std::min<size_t>(
+            8u,
+            std::max<size_t>(1u, std::thread::hardware_concurrency() / 2u));
+        const size_t chunkSize = (count + workerCount - 1u) / workerCount;
+        try
+        {
+            std::vector<std::future<void>> pending;
+            pending.reserve(workerCount);
+            for (size_t begin = 0u; begin < count; begin += chunkSize)
+            {
+                const size_t end = std::min(begin + chunkSize, count);
+                pending.push_back(std::async(std::launch::async, computeRange, begin, end));
+            }
+            for (auto& task : pending)
+                task.get();
+        }
+        catch (...)
+        {
+            computeRange(0u, count);
+        }
+    }
+}
+
 std::string BuildManifestValidationStamp(
     const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
@@ -2713,34 +2742,7 @@ std::string BuildManifestValidationStamp(
             pathStamps[index] = path ? memoizedFileStamp(*path) : std::string("missing");
         }
     };
-    constexpr size_t kParallelStampThreshold = 32u;
-    if (pathDependencies.size() < kParallelStampThreshold)
-    {
-        computeStampRange(0u, pathDependencies.size());
-    }
-    else
-    {
-        const size_t workerCount = std::min<size_t>(
-            8u,
-            std::max<size_t>(1u, std::thread::hardware_concurrency() / 2u));
-        const size_t chunkSize = (pathDependencies.size() + workerCount - 1u) / workerCount;
-        try
-        {
-            std::vector<std::future<void>> pending;
-            pending.reserve(workerCount);
-            for (size_t begin = 0u; begin < pathDependencies.size(); begin += chunkSize)
-            {
-                const size_t end = std::min(begin + chunkSize, pathDependencies.size());
-                pending.push_back(std::async(std::launch::async, computeStampRange, begin, end));
-            }
-            for (auto& task : pending)
-                task.get();
-        }
-        catch (...)
-        {
-            computeStampRange(0u, pathDependencies.size());
-        }
-    }
+    ComputePrefabStampRanges(pathDependencies.size(), computeStampRange);
     combined.reserve(combined.size() + pathDependencies.size() * 96u);
     for (size_t index = 0u; index < pathDependencies.size(); ++index)
     {
@@ -3095,16 +3097,23 @@ std::string BuildRendererArtifactStamp(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot)
 {
+    // Keep manifest lookups on the caller's database snapshot. Only independent
+    // file queries run in parallel, and every validation reads current file stamps.
+    struct FileInput
+    {
+        std::string prefix;
+        std::string path;
+        std::string hash;
+    };
+    std::vector<FileInput> files;
+    files.reserve(manifest.subAssets.size() + manifest.dependencies.size());
     std::vector<std::string> stamps;
     for (const auto& artifact : manifest.subAssets)
     {
-        if (artifact.artifactType != NLS::Core::ArtifactType::Mesh && artifact.artifactType != NLS::Core::ArtifactType::Material && artifact.artifactType != NLS::Core::ArtifactType::Texture)
+        if (artifact.artifactType == NLS::Core::ArtifactType::Mesh || artifact.artifactType == NLS::Core::ArtifactType::Material || artifact.artifactType == NLS::Core::ArtifactType::Texture)
         {
-            continue;
+            files.push_back({artifact.subAssetKey + "=", artifact.artifactPath, artifact.contentHash});
         }
-
-        stamps.push_back(
-            artifact.subAssetKey + "=" + std::filesystem::path(artifact.artifactPath).lexically_normal().generic_string() + "@" + artifact.contentHash + "|file@" + FileStamp(ResolveManifestArtifactPath(projectRoot, artifactRoot, artifact.artifactPath)));
     }
     for (const auto& dependency : manifest.dependencies)
     {
@@ -3119,7 +3128,6 @@ std::string BuildRendererArtifactStamp(
 
         const auto& dependencyTargetPlatform = importedRef->targetPlatform;
         const auto externalAssetId = NLS::Core::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
-        const auto externalArtifactRoot = projectRoot / "Library" / "Artifacts";
         const auto externalManifest = LoadArtifactManifestForSource(
             projectRoot,
             externalAssetId,
@@ -3137,14 +3145,22 @@ std::string BuildRendererArtifactStamp(
             continue;
         }
 
-        const auto resolvedPath = ResolveManifestArtifactPath(
-            projectRoot,
-            externalArtifactRoot,
-            artifact->artifactPath);
-        stamps.push_back(
-            "dependencyArtifact=" + dependency.value + "|" + std::filesystem::path(artifact->artifactPath).lexically_normal().generic_string() + "@" + dependency.hashOrVersion + "|file@" + FileStamp(resolvedPath));
+        files.push_back({"dependencyArtifact=" + dependency.value + "|", artifact->artifactPath, dependency.hashOrVersion});
     }
 
+    const size_t offset = stamps.size();
+    stamps.resize(offset + files.size());
+    const auto computeFileStamps = [&](size_t begin, size_t end)
+    {
+        for (size_t i = begin; i < end; ++i)
+        {
+            const auto& file = files[i];
+            const auto resolved = ResolveManifestArtifactPath(projectRoot, artifactRoot, file.path);
+            const auto normalized = std::filesystem::path(file.path).lexically_normal().generic_string();
+            stamps[offset + i] = file.prefix + normalized + "@" + file.hash + "|file@" + FileStamp(resolved);
+        }
+    };
+    ComputePrefabStampRanges(files.size(), computeFileStamps);
     std::sort(stamps.begin(), stamps.end());
     std::string combined;
     for (const auto& stamp : stamps)

@@ -621,6 +621,8 @@ private:
     void DestroyCachedThumbnailTextures(bool force);
     void ReleaseCachedThumbnailTexture(const std::string& normalizedPath);
     void PruneCachedThumbnailTextures();
+    /// @brief Samples visible cards after a rebuild or a retained update, including images already attached.
+    void ObserveVisibleThumbnailFrame() const;
     void UpdateThumbnailGenerationScope();
 public:
     static const std::string __FILENAMES_CHARS;

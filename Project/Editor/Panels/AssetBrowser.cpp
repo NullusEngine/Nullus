@@ -240,6 +240,7 @@ struct AssetBrowserThumbnailDrawOutcomeTelemetryState
     bool initialVisibleTimedOut = false;
     std::chrono::steady_clock::time_point initialVisibleSetStartedAt {};
     uint64_t initialVisibleSetFingerprint = 0u;
+    std::chrono::steady_clock::time_point candidateStartedAt{};
     uint64_t candidateVisibleSetFingerprint = 0u;
     size_t candidateVisibleSetStableFrameCount = 0u;
     std::vector<std::string> candidateVisibleItemKeys;
@@ -506,6 +507,7 @@ void NLS::Editor::BeginAssetBrowserThumbnailVisibleSetTelemetry(
         state.candidateVisibleSetFingerprint = visibleSetFingerprint;
         state.candidateVisibleItemKeys = itemKeys;
         state.candidateVisibleSetStableFrameCount = 1u;
+        state.candidateStartedAt = std::chrono::steady_clock::now();
     }
     if (state.candidateVisibleSetStableFrameCount < kAssetBrowserThumbnailVisibleSetStableFrames)
         return;
@@ -529,7 +531,7 @@ void NLS::Editor::BeginAssetBrowserThumbnailVisibleSetTelemetry(
                 NLS::Editor::ThumbnailPresentationState::Loading);
         }
     }
-    state.initialVisibleSetStartedAt = std::chrono::steady_clock::now();
+    state.initialVisibleSetStartedAt = state.candidateStartedAt;
 }
 
 void NLS::Editor::RecordAssetBrowserThumbnailCanonicalDrawTelemetry(const std::string_view itemIdentity)
@@ -2834,6 +2836,24 @@ void AssetBrowser::PumpPresentation()
 	{
 		(void)EnsureThumbnailPreviewRenderer();
 	}
+    if (!m_thumbnailTextureRetryAfterFrameByPath.empty())
+    {
+        std::vector<std::string> due;
+        std::erase_if(m_thumbnailTextureRetryAfterFrameByPath, [&](const auto& entry)
+                      {
+            if (!IsThumbnailImageRequested(entry.first))
+                return true;
+            if (entry.second > m_thumbnailTextureFrameSerial)
+                return false;
+            due.push_back(entry.first);
+            return true; });
+        for (const auto& path : due)
+        {
+            const auto color = m_thumbnailTextureColorSpacesByPath.find(path);
+            if (color != m_thumbnailTextureColorSpacesByPath.end())
+                QueueCachedThumbnailTextureLoad(path, color->second);
+        }
+    }
     const AssetBrowserCachedThumbnailTexturePumpInput texturePumpInput{
         interactive,
         m_thumbnailTextureLoadQueue.size(),
@@ -2992,7 +3012,9 @@ void AssetBrowser::PumpFileWatchers()
     const bool idleViewport = IsOpened() && m_visibleThumbnailItemsKnown && !m_visibleThumbnailItems.empty() && now - m_previousFrameAt >= 0.1;
     if (idleViewport && !m_thumbnailPipelineShutdown && !IsEditorWindowClosing())
     {
-        const bool pending = m_thumbnailGenerationScopeDirty || m_thumbnailScopeBuildInProgress || m_thumbnailService.GetQueuedRequestCount() != 0u || m_thumbnailService.HasInFlightRequest() || m_thumbnailService.HasQueuedGpuPreviewReadback() || m_thumbnailService.HasQueuedGpuPreviewResourceContinuation();
+        const bool textureWork = !m_thumbnailTextureLoadQueue.empty() || !m_thumbnailTextureDecodes.empty() || !m_pendingThumbnailTextureUploadsByPath.empty() || !m_thumbnailTextureRetryAfterFrameByPath.empty();
+        const bool generationWork = m_thumbnailGenerationScopeDirty || m_thumbnailScopeBuildInProgress || m_thumbnailService.GetQueuedRequestCount() != 0u || m_thumbnailService.HasInFlightRequest();
+        const bool pending = textureWork || generationWork || m_thumbnailService.HasQueuedGpuPreviewReadback() || m_thumbnailService.HasQueuedGpuPreviewResourceContinuation();
         if (pending)
             (void)SynchronizeContent();
     }
@@ -4153,23 +4175,6 @@ void AssetBrowser::SetVisibleThumbnailItems(
 			nextRequestSize,
 			m_selectedProjectFolder);
 	}
-	if (NLS::Core::IsArtifactLoadTelemetryEnabled())
-	{
-		std::vector<std::string> initialVisibleThumbnailItemKeys;
-		initialVisibleThumbnailItemKeys.reserve(visibleThumbnailCount);
-		for (const auto& item : visibleItems)
-		{
-			if (NLS::Editor::CanGenerateAssetBrowserThumbnail(item))
-			{
-                // The same row can acquire an artifact type and GUID after the database snapshot arrives.
-                initialVisibleThumbnailItemKeys.push_back(item.projectRelativePath);
-            }
-		}
-		BeginAssetBrowserThumbnailVisibleSetTelemetry(
-			visibleThumbnailCount,
-			initialVisibleThumbnailItemKeys,
-			nextFingerprint);
-	}
 	bool materialEditChanged = false;
 	{
 		const double pollNow = static_cast<double>(
@@ -5241,6 +5246,7 @@ struct AssetBrowser::GridThumbnailSlot
     uint16_t gridFontSize;
     bool selected;
     bool onStrip;
+    bool hasBoundPreview = false;
 
     void AddLabel(UI::UIElement& card, const AssetBrowserItem& item, const AssetBrowserGridLayout& gridLayout, bool focused, bool displayPreview) const
     {
@@ -5310,16 +5316,57 @@ struct AssetBrowser::GridThumbnailSlot
     }
 };
 
+void AssetBrowser::ObserveVisibleThumbnailFrame() const
+{
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled() || !m_visibleThumbnailItemsKnown)
+        return;
+
+    auto& state = ThumbnailDrawOutcomeTelemetryState();
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.initialVisibleSetStarted)
+            return;
+    }
+
+    std::vector<std::string> keys;
+    keys.reserve(m_visibleThumbnailItems.size());
+    for (const auto& item : m_visibleThumbnailItems)
+    {
+        if (CanGenerateAssetBrowserThumbnail(item))
+            keys.push_back(item.projectRelativePath);
+    }
+    BeginAssetBrowserThumbnailVisibleSetTelemetry(keys.size(), keys, m_visibleThumbnailFingerprint);
+    {
+        std::lock_guard lock(state.mutex);
+        if (!state.initialVisibleSetStarted)
+            return;
+    }
+
+    // A cache hit can already be attached before the viewport stabilizes.
+    for (const auto& slot : m_gridThumbnailSlots)
+    {
+        if (slot.index >= m_projectDisplayItems.size())
+            continue;
+        const auto& item = m_projectDisplayItems[slot.index].item;
+        const auto found = m_thumbnailResultsByItemKey.find(slot.key);
+        const auto* preview = found == m_thumbnailResultsByItemKey.end() ? nullptr : &found->second;
+        RecordGridThumbnailDraw(item, preview, slot.hasBoundPreview, m_thumbnailTextureFrameSerial);
+    }
+}
+
 void AssetBrowser::UpdateContent(UI::UIElement& root, float, float)
 {
     if (m_uploadedThumbnailPaths.empty())
+    {
+        ObserveVisibleThumbnailFrame();
         return;
+    }
 
     NLS_PROFILE_NAMED_SCOPE("AssetBrowser::UpdateContent.Thumbnails");
     UI::IdentityScopeGuard identity(GetContentIdentity());
     std::unordered_set<std::string> uploaded;
     uploaded.swap(m_uploadedThumbnailPaths);
-    for (const auto& slot : m_gridThumbnailSlots)
+    for (auto& slot : m_gridThumbnailSlots)
     {
         const auto found = m_thumbnailResultsByItemKey.find(slot.key);
         if (found == m_thumbnailResultsByItemKey.end())
@@ -5358,8 +5405,10 @@ void AssetBrowser::UpdateContent(UI::UIElement& root, float, float)
         remove("grid-label/");
         slot.AddLabel(*card, item, m_gridLayout, IsFocused() && !m_sidebarFocused, true);
         slot.AddImage(*card, texture, std::move(image), true);
+        slot.hasBoundPreview = true;
         RecordGridThumbnailDraw(item, &result, true, m_thumbnailTextureFrameSerial);
     }
+    ObserveVisibleThumbnailFrame();
 }
 
 std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float height)
@@ -6833,6 +6882,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             else
             {
                 slot.AddImage(card, texture, std::move(image), hasPreview);
+                if (previewVisible && !isRenameTarget)
+                    m_gridThumbnailSlots.back().hasBoundPreview = hasPreview;
             }
         }
     }
@@ -6847,6 +6898,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     for (const auto& [fileKey, _] : previousFileIcons)
         ReleaseUnusedFileIcon(fileKey);
     SetVisibleThumbnailItems(std::move(visible), std::move(prefetch));
+    ObserveVisibleThumbnailFrame();
     if (maximum > 0.0f && gridHeight > 0.0f)
     {
         auto* scrollbar = view.scrollbar;
@@ -10304,6 +10356,7 @@ void AssetBrowser::DestroyCachedThumbnailTextures(const bool force)
     m_thumbnailTextureColorSpacesByPath.clear();
     m_thumbnailTexturesFailedToLoad.clear();
     m_thumbnailTexturesRetryAfterDecode.clear();
+    m_thumbnailTextureRetryAfterFrameByPath.clear();
     if (force)
         m_thumbnailTexturesDecoding.clear();
     MarkContentDirty();

@@ -1,4 +1,5 @@
 #include "Core/ResourceManagement/TextureManager.h"
+#include "TextureArtifactUpload.h"
 #include <Debug/Logger.h>
 #include "Assets/ArtifactManifest.h"
 #include "Rendering/Context/DriverAccess.h"
@@ -20,7 +21,6 @@
 #include <chrono>
 #include <cctype>
 #include <condition_variable>
-#include <cstring>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -62,6 +62,7 @@ struct AsyncTextureArtifactRequest
     uint64_t runtimeUploadRequestId = 0u;
     bool uploadProbeInProgress = false;
     std::optional<NLS::Render::TextureArtifactData> runtimeUploadMetadata;
+    uint32_t runtimeMipCount = 0u;
 
     bool HasStarted() const
     {
@@ -474,77 +475,6 @@ TextureArtifactLoadSubmission StartTextureArtifactLoad(
 
 	(void)payload.release();
 	return {handle, std::move(future)};
-}
-
-std::optional<NLS::Render::TextureRuntimeUploadRequest>
-BuildRuntimeTextureUploadRequest(
-	const AsyncTextureArtifactRequest& request,
-	NLS::Render::TextureArtifactData& artifact)
-{
-	if (std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") != nullptr)
-		return std::nullopt;
-
-	if (artifact.width == 0u || artifact.height == 0u || artifact.mips.empty())
-		return std::nullopt;
-
-	NLS::Render::TextureRuntimeUploadRequest upload;
-	upload.desc.extent.width = artifact.width;
-	upload.desc.extent.height = artifact.height;
-	upload.desc.extent.depth = artifact.depth;
-	upload.desc.dimension = artifact.dimension;
-	upload.desc.format = artifact.format;
-	upload.desc.colorSpace = artifact.colorSpace == NLS::Render::TextureArtifactColorSpace::Srgb
-		? NLS::Render::TextureColorSpace::SRGB
-		: NLS::Render::TextureColorSpace::Linear;
-	upload.desc.mipLevels = static_cast<uint32_t>(artifact.mips.size());
-	upload.desc.usage = NLS::Render::TextureUsageFlags::Sampled;
-	upload.desc.debugName = request.path;
-	upload.debugName = request.path;
-	upload.mips.reserve(artifact.mips.size());
-	for (auto& mip : artifact.mips)
-	{
-		if (!mip.HasPixels())
-			return std::nullopt;
-		NLS::Render::TextureRuntimeUploadMip uploadMip;
-		uploadMip.level = mip.level;
-		uploadMip.width = mip.width;
-		uploadMip.height = mip.height;
-		uploadMip.rowPitch = mip.rowPitch;
-		uploadMip.slicePitch = mip.slicePitch;
-
-		constexpr uint32_t kTextureUploadRowPitchAlignment = 256u;
-		if (mip.rowPitch == 0u ||
-			mip.PixelSize() < static_cast<size_t>(mip.rowPitch) * mip.height)
-			return std::nullopt;
-
-		const uint32_t alignedRowPitch =
-			(mip.rowPitch + kTextureUploadRowPitchAlignment - 1u) &
-			~(kTextureUploadRowPitchAlignment - 1u);
-		if (alignedRowPitch != mip.rowPitch)
-		{
-			uploadMip.pixels.resize(static_cast<size_t>(alignedRowPitch) * mip.height);
-			const auto* source = mip.PixelData();
-			for (uint32_t row = 0u; row < mip.height; ++row)
-			{
-				std::memcpy(
-					uploadMip.pixels.data() + static_cast<size_t>(row) * alignedRowPitch,
-					source + static_cast<size_t>(row) * mip.rowPitch,
-					mip.rowPitch);
-			}
-			uploadMip.rowPitch = alignedRowPitch;
-			uploadMip.slicePitch = alignedRowPitch * mip.height;
-		}
-		else if (!mip.pixels.empty())
-		{
-			uploadMip.pixels = std::move(mip.pixels);
-		}
-		else
-		{
-			uploadMip.pixels.assign(mip.PixelData(), mip.PixelData() + mip.PixelSize());
-		}
-		upload.mips.push_back(std::move(uploadMip));
-	}
-	return upload;
 }
 
 // The upload handoff clears the decode future but retains the request slot.
@@ -1891,7 +1821,8 @@ void PumpAsyncTextureArtifactLoads(
 				activeRequest.writeTime = found->second.writeTime;
 				activeRequest.runtimeUploadRequestId = found->second.runtimeUploadRequestId;
 				activeRequest.runtimeUploadMetadata = found->second.runtimeUploadMetadata;
-				found->second.uploadProbeInProgress = true;
+                activeRequest.runtimeMipCount = found->second.runtimeMipCount;
+                found->second.uploadProbeInProgress = true;
 				++g_activeTextureUploadProbes[&manager];
 			}
 			TextureUploadProbeScope probeScope(manager);
@@ -1942,16 +1873,14 @@ void PumpAsyncTextureArtifactLoads(
 			}
 
 			const auto& metadata = *activeRequest.runtimeUploadMetadata;
-			Texture2D* texture = NLS::Render::TextureLoader::CreateFromRHIArtifact(
-				std::move(uploadResult.texture),
-				metadata,
-				activeRequest.runtimeUploadMetadata->mips.empty()
-					? 1u
-					: static_cast<uint32_t>(activeRequest.runtimeUploadMetadata->mips.size()),
-				activeRequest.minFilter,
-				activeRequest.magFilter,
-				activeRequest.mipmap);
-			if (texture == nullptr)
+            Texture2D* texture = NLS::Render::TextureLoader::CreateFromRHIArtifact(
+                std::move(uploadResult.texture),
+                metadata,
+                activeRequest.runtimeMipCount,
+                activeRequest.minFilter,
+                activeRequest.magFilter,
+                activeRequest.mipmap);
+            if (texture == nullptr)
 			{
 				recordUploadFailure();
 				++completedCount;
@@ -2061,63 +1990,62 @@ void PumpAsyncTextureArtifactLoads(
 		}
 		if (artifact.has_value())
 		{
-			if (auto* driver = NLS::Render::TryGetLocatedDriver();
-				driver != nullptr &&
-				NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver) &&
-				NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
-			{
-				auto uploadRequest = BuildRuntimeTextureUploadRequest(request, *artifact);
-				if (uploadRequest.has_value())
-				{
-					const uint64_t uploadId =
-						NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(
-							*driver,
-							std::move(*uploadRequest));
-					if (uploadId != 0u)
-					{
+            if (auto* driver = NLS::Render::TryGetLocatedDriver();
+                driver != nullptr && NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver) && NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver) && std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") == nullptr)
+            {
+                const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
+                auto uploadRequest = device ? NLS::Render::BuildRuntimeTextureUploadRequest(request.path, *artifact, device->GetCapabilities()) : std::nullopt;
+                if (uploadRequest.has_value())
+                {
+                    const uint64_t uploadId = NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(
+                        *driver,
+                        std::move(*uploadRequest));
+                    if (uploadId != 0u)
+                    {
 #if defined(NLS_ENABLE_TEST_HOOKS)
-							std::function<void()> afterUploadRequested;
-							{
-								std::lock_guard lock(g_asyncTextureMutex);
-								afterUploadRequested = g_afterTextureUploadRequestedForTesting;
-							}
-							if (afterUploadRequested)
-								afterUploadRequested();
+                        std::function<void()> afterUploadRequested;
+                        {
+                            std::lock_guard lock(g_asyncTextureMutex);
+                            afterUploadRequested = g_afterTextureUploadRequestedForTesting;
+                        }
+                        if (afterUploadRequested)
+                            afterUploadRequested();
 #endif
-						request.runtimeUploadMetadata = *artifact;
-						request.runtimeUploadMetadata->backingBytes.reset();
-						request.runtimeUploadMetadata->backingStorage.reset();
-						request.runtimeUploadMetadata->subresources.clear();
-						request.runtimeUploadRequestId = uploadId;
-						request.jobHandle = {};
-						request.future = {};
-							bool cancelledBeforeHandoff = false;
-							{
-								std::lock_guard lock(g_asyncTextureMutex);
-								EraseCompletingTextureRequestLocked(request);
-								const bool cancellationRecorded = ConsumeCancelledTextureArtifactByEquivalentPath(request);
-								cancelledBeforeHandoff = cancellationRecorded ||
-									(request.cancelled && request.cancelled->load(std::memory_order_acquire));
-								if (!cancelledBeforeHandoff)
-									g_asyncTextureRequests.emplace(
-										AsyncTextureArtifactStateKey { request.owner, request.path, request.realPath },
-										std::move(request));
-							}
-							if (cancelledBeforeHandoff)
-								NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*driver, uploadId);
-						++completedCount;
-						continue;
-					}
-				}
-			}
+                        auto& metadata = request.runtimeUploadMetadata.emplace();
+                        metadata.width = artifact->width;
+                        metadata.height = artifact->height;
+                        metadata.format = artifact->format;
+                        metadata.colorSpace = artifact->colorSpace;
+                        request.runtimeMipCount = static_cast<uint32_t>(artifact->mips.size());
+                        request.runtimeUploadRequestId = uploadId;
+                        request.jobHandle = {};
+                        request.future = {};
+                        bool cancelledBeforeHandoff = false;
+                        {
+                            std::lock_guard lock(g_asyncTextureMutex);
+                            EraseCompletingTextureRequestLocked(request);
+                            const bool cancellationRecorded = ConsumeCancelledTextureArtifactByEquivalentPath(request);
+                            cancelledBeforeHandoff = cancellationRecorded || (request.cancelled && request.cancelled->load(std::memory_order_acquire));
+                            if (!cancelledBeforeHandoff)
+                                g_asyncTextureRequests.emplace(
+                                    AsyncTextureArtifactStateKey{request.owner, request.path, request.realPath},
+                                    std::move(request));
+                        }
+                        if (cancelledBeforeHandoff)
+                            NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*driver, uploadId);
+                        ++completedCount;
+                        continue;
+                    }
+                }
+            }
 
-					if (auto* existing = manager.GetArtifactResource(request.path, false);
-						existing != nullptr && existing->GetTextureHandle() != nullptr)
-					{
-						std::lock_guard lock(g_asyncTextureMutex);
-						EraseCompletingTextureRequestLocked(request);
-						ConsumeCancelledTextureArtifactByEquivalentPath(request);
-						g_failedAsyncTextureArtifacts.erase({ request.owner, request.path });
+            if (auto* existing = manager.GetArtifactResource(request.path, false);
+                existing != nullptr && existing->GetTextureHandle() != nullptr)
+            {
+                std::lock_guard lock(g_asyncTextureMutex);
+                EraseCompletingTextureRequestLocked(request);
+                ConsumeCancelledTextureArtifactByEquivalentPath(request);
+                g_failedAsyncTextureArtifacts.erase({request.owner, request.path});
 				++completedCount;
 				continue;
 			}

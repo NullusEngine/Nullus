@@ -19,6 +19,7 @@
 #include "Rendering/Assets/TextureFileIcon.h"
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverAccess.h"
+#include "Rendering/ResourceManagement/TextureArtifactUpload.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/Resources/Loaders/TextureLoader.h"
@@ -1101,6 +1102,67 @@ TEST(TextureResourceLifecycleTests, DefaultTextureViewCoversUploadedMipChain)
     ASSERT_NE(view, nullptr);
     EXPECT_EQ(view->GetDesc().subresourceRange.mipLevelCount, 4u);
     EXPECT_EQ(view->GetDesc().subresourceRange.arrayLayerCount, 1u);
+}
+
+TEST(TextureResourceLifecycleTests, RuntimeUploadPreservesBlockRowsAndSmallMipsAfterTheSourceExpires)
+{
+    using namespace NLS::Render;
+    RHIDeviceCapabilities capabilities;
+    auto support = capabilities.GetTextureFormatCapability(TextureFormat::BC7);
+    support.sampled = true;
+    support.upload = true;
+    support.supportsSrgbView = true;
+    capabilities.SetTextureFormatCapability(TextureFormat::BC7, support);
+    TextureArtifactData artifact;
+    artifact.width = 7u;
+    artifact.height = 5u;
+    artifact.format = TextureFormat::BC7;
+    artifact.colorSpace = TextureArtifactColorSpace::Srgb;
+    artifact.mips.push_back({0u, 7u, 5u, 32u, 64u, std::vector<uint8_t>(64u, 7u)});
+    artifact.mips.push_back({1u, 3u, 2u, 16u, 16u, std::vector<uint8_t>(16u, 8u)});
+    auto& tail = artifact.mips.emplace_back();
+    tail.level = 2u;
+    tail.width = tail.height = 1u;
+    tail.rowPitch = tail.slicePitch = 16u;
+    std::vector<uint8_t> source(16u, 9u);
+    tail.pixelView = source;
+
+    auto request = BuildRuntimeTextureUploadRequest("odd-bc7", artifact, capabilities);
+    ASSERT_TRUE(request.has_value());
+    source.assign(source.size(), 0u);
+    artifact = {};
+    ASSERT_EQ(request->mips.size(), 3u);
+    EXPECT_EQ(request->desc.colorSpace, TextureColorSpace::SRGB);
+    EXPECT_EQ(request->desc.format, TextureFormat::BC7);
+    EXPECT_EQ(request->ByteSize(), 96u);
+    EXPECT_EQ(request->mips[0].rowPitch, 32u);
+    EXPECT_EQ(request->mips[0].slicePitch, 64u);
+    EXPECT_EQ(request->mips[0].pixels, std::vector<uint8_t>(64u, 7u));
+    EXPECT_EQ(request->mips[1].pixels, std::vector<uint8_t>(16u, 8u));
+    EXPECT_EQ(request->mips[2].pixels, std::vector<uint8_t>(16u, 9u));
+}
+
+TEST(TextureResourceLifecycleTests, RuntimeUploadRejectsUnsupportedOrTruncatedChainsBeforeMovingPixels)
+{
+    using namespace NLS::Render;
+    RHIDeviceCapabilities capabilities;
+    TextureArtifactData artifact;
+    artifact.width = artifact.height = 8u;
+    artifact.format = TextureFormat::BC1;
+    artifact.mips.push_back({0u, 8u, 8u, 16u, 32u, std::vector<uint8_t>(32u, 5u)});
+    artifact.mips.push_back({1u, 4u, 4u, 8u, 8u, std::vector<uint8_t>(8u, 6u)});
+    EXPECT_FALSE(BuildRuntimeTextureUploadRequest("unsupported", artifact, capabilities));
+    auto support = capabilities.GetTextureFormatCapability(TextureFormat::BC1);
+    support.sampled = true;
+    support.upload = true;
+    capabilities.SetTextureFormatCapability(TextureFormat::BC1, support);
+    artifact.mips.back().pixels.pop_back();
+    EXPECT_FALSE(BuildRuntimeTextureUploadRequest("truncated", artifact, capabilities));
+    EXPECT_EQ(artifact.mips.front().pixels, std::vector<uint8_t>(32u, 5u));
+    artifact.mips.back().pixels.push_back(6u);
+    auto request = BuildRuntimeTextureUploadRequest("repaired", artifact, capabilities);
+    ASSERT_TRUE(request.has_value());
+    EXPECT_EQ(request->ByteSize(), 40u);
 }
 
 TEST(TextureResourceLifecycleTests, CompressedTextureArtifactFailsClosedWhenDeviceLacksFormatCapability)

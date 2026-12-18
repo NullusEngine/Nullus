@@ -239,7 +239,7 @@ std::unique_ptr<UI::UIElement> PluginManagerPanel::BuildContent(float width, flo
         packageOperation("repair", "Repair plugins", &Packages::PackageManager::Repair);
 
         constexpr std::array sourceNames{"Directory", "ZIP", "Git HTTPS", "Nullus HTTPS Registry"};
-        button("source-kind", "Source: " + std::string(sourceNames[static_cast<size_t>(m_sourceKind)]), available, [this] {
+        button("source-kind", "Source: " + std::string(sourceNames[static_cast<size_t>(m_sourceKind)]), available, [this, &sourceNames] {
             m_sourceKind = static_cast<Packages::PackageSourceKind>((static_cast<size_t>(m_sourceKind) + 1) % sourceNames.size());
         });
         field("source", "Package location", m_source, 2047);

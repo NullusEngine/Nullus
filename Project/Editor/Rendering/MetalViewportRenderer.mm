@@ -102,7 +102,7 @@ namespace NLS::Editor::Rendering
         };
 
         const std::any* FindMaterialParameter(
-            const NLS::Render::Resources::Material& material,
+            const NLS::Render::Material& material,
             const char* const* names,
             const size_t nameCount)
         {
@@ -116,7 +116,7 @@ namespace NLS::Editor::Rendering
         }
 
         void ApplyMaterialBaseColor(
-            const NLS::Render::Resources::Material* material,
+            const NLS::Render::Material* material,
             MetalMeshUniforms& uniforms)
         {
             if (material == nullptr)
@@ -145,7 +145,7 @@ namespace NLS::Editor::Rendering
         }
 
         void ApplyMaterialFloat(
-            const NLS::Render::Resources::Material* material,
+            const NLS::Render::Material* material,
             const char* const* names,
             const size_t nameCount,
             float& value)
@@ -159,7 +159,7 @@ namespace NLS::Editor::Rendering
         }
 
         void ApplyMaterialPbrParameters(
-            const NLS::Render::Resources::Material* material,
+            const NLS::Render::Material* material,
             MetalMeshUniforms& uniforms)
         {
             static constexpr const char* kMetallicNames[] = { "_Metallic", "u_Metallic", "Metallic" };
@@ -198,7 +198,7 @@ namespace NLS::Editor::Rendering
             }
         }
 
-        id<MTLTexture> ResolveMaterialBaseTexture(const NLS::Render::Resources::Material* material)
+        id<MTLTexture> ResolveMaterialBaseTexture(const NLS::Render::Material* material)
         {
             if (material == nullptr)
                 return nil;
@@ -219,17 +219,17 @@ namespace NLS::Editor::Rendering
                 kBaseTextureNames,
                 std::size(kBaseTextureNames));
             if (parameter == nullptr ||
-                parameter->type() != typeid(NLS::Render::Resources::Texture2D*))
+                parameter->type() != typeid(NLS::Render::Texture2D*))
             {
                 return nil;
             }
 
-            const auto* texture = std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter);
+            const auto* texture = std::any_cast<NLS::Render::Texture2D*>(*parameter);
             if (texture == nullptr || texture->GetTextureHandle() == nullptr)
                 return nil;
 
             const auto nativeTexture = texture->GetTextureHandle()->GetNativeImageHandle();
-            if (nativeTexture.backend != NLS::Render::RHI::BackendType::Metal ||
+            if (nativeTexture.backend != NLS::Render::BackendType::Metal ||
                 nativeTexture.handle == nullptr)
             {
                 return nil;
@@ -620,9 +620,9 @@ namespace NLS::Editor::Rendering
         id<MTLTexture> depthTexture = nil;
         id<MTLSamplerState> baseSampler = nil;
         id<MTLTexture> whiteTexture = nil;
-        std::shared_ptr<NLS::Render::RHI::RHIDevice> rhiDevice;
-        std::shared_ptr<NLS::Render::RHI::RHITexture> outputTexture;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> outputView;
+        std::shared_ptr<NLS::Render::RHIDevice> rhiDevice;
+        std::shared_ptr<NLS::Render::RHITexture> outputTexture;
+        std::shared_ptr<NLS::Render::RHITextureView> outputView;
         std::string debugName;
         uint16_t width = 0u;
         uint16_t height = 0u;
@@ -639,12 +639,12 @@ namespace NLS::Editor::Rendering
     MetalViewportRenderer::~MetalViewportRenderer() = default;
 
     std::unique_ptr<MetalViewportRenderer> CreateMetalViewportRenderer(
-        NLS::Render::Context::Driver& driver,
+        NLS::Render::Driver& driver,
         std::string debugName)
     {
-        const auto nativeInfo = NLS::Render::Context::DriverUIAccess::GetNativeDeviceInfo(driver);
-        const auto rhiDevice = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
-        if (nativeInfo.backend != NLS::Render::RHI::NativeBackendType::Metal ||
+        const auto nativeInfo = NLS::Render::DriverUIAccess::GetNativeDeviceInfo(driver);
+        const auto rhiDevice = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
+        if (nativeInfo.backend != NLS::Render::NativeBackendType::Metal ||
             nativeInfo.device == nullptr ||
             nativeInfo.graphicsQueue == nullptr ||
             rhiDevice == nullptr)
@@ -707,7 +707,7 @@ namespace NLS::Editor::Rendering
         vertexDescriptor.attributes[2].format = MTLVertexFormatFloat3;
         vertexDescriptor.attributes[2].offset = sizeof(float) * 5u;
         vertexDescriptor.attributes[2].bufferIndex = 0u;
-        vertexDescriptor.layouts[0].stride = sizeof(NLS::Render::Geometry::Vertex);
+        vertexDescriptor.layouts[0].stride = sizeof(NLS::Render::Vertex);
         vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
         meshDescriptor.vertexDescriptor = vertexDescriptor;
         impl->meshPipeline = [impl->device newRenderPipelineStateWithDescriptor:meshDescriptor error:&error];
@@ -779,8 +779,8 @@ namespace NLS::Editor::Rendering
     bool MetalViewportRenderer::Render(
         const uint16_t width,
         const uint16_t height,
-        const NLS::Render::Entities::Camera* camera,
-        const NLS::Engine::SceneSystem::Scene* scene)
+        const NLS::Render::Camera* camera,
+        const NLS::Engine::Scene* scene)
     {
         if (m_impl == nullptr || width == 0u || height == 0u ||
             m_impl->device == nil || m_impl->queue == nil || m_impl->pipeline == nil ||
@@ -791,19 +791,19 @@ namespace NLS::Editor::Rendering
 
         if (m_impl->outputTexture == nullptr || m_impl->width != width || m_impl->height != height)
         {
-            NLS::Render::RHI::RHITextureDesc textureDesc{};
+            NLS::Render::RHITextureDesc textureDesc{};
             textureDesc.extent = { width, height, 1u };
-            textureDesc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
-            textureDesc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-            textureDesc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled |
-                NLS::Render::RHI::TextureUsageFlags::ColorAttachment;
+            textureDesc.dimension = NLS::Render::TextureDimension::Texture2D;
+            textureDesc.format = NLS::Render::TextureFormat::RGBA8;
+            textureDesc.usage = NLS::Render::TextureUsageFlags::Sampled |
+                NLS::Render::TextureUsageFlags::ColorAttachment;
             textureDesc.debugName = m_impl->debugName + ".MetalPreview";
             m_impl->outputTexture = m_impl->rhiDevice->CreateTexture(textureDesc);
             if (m_impl->outputTexture == nullptr)
                 return false;
 
-            NLS::Render::RHI::RHITextureViewDesc viewDesc{};
-            viewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+            NLS::Render::RHITextureViewDesc viewDesc{};
+            viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
             viewDesc.format = textureDesc.format;
             viewDesc.debugName = textureDesc.debugName + ".View";
             m_impl->outputView = m_impl->rhiDevice->CreateTextureView(m_impl->outputTexture, viewDesc);
@@ -830,7 +830,7 @@ namespace NLS::Editor::Rendering
         }
 
         const auto nativeTexture = m_impl->outputTexture->GetNativeImageHandle();
-        if (nativeTexture.backend != NLS::Render::RHI::BackendType::Metal || nativeTexture.handle == nullptr)
+        if (nativeTexture.backend != NLS::Render::BackendType::Metal || nativeTexture.handle == nullptr)
             return false;
 
         id<MTLTexture> texture = (__bridge id<MTLTexture>)nativeTexture.handle;
@@ -884,7 +884,7 @@ namespace NLS::Editor::Rendering
             uniforms.upZ = cameraUp.z;
             uniforms.fovDegrees = camera->GetFov();
             uniforms.orthographic = camera->GetProjectionMode() ==
-                NLS::Render::Settings::EProjectionMode::ORTHOGRAPHIC ? 1.0f : 0.0f;
+                NLS::Render::EProjectionMode::ORTHOGRAPHIC ? 1.0f : 0.0f;
             uniforms.cameraSize = camera->GetSize();
             uniforms.nearClip = camera->GetNear();
             uniforms.farClip = camera->GetFar();
@@ -925,7 +925,7 @@ namespace NLS::Editor::Rendering
             meshUniforms.upZ = cameraUp.z;
             meshUniforms.fovDegrees = camera->GetFov();
             meshUniforms.orthographic = camera->GetProjectionMode() ==
-                NLS::Render::Settings::EProjectionMode::ORTHOGRAPHIC ? 1.0f : 0.0f;
+                NLS::Render::EProjectionMode::ORTHOGRAPHIC ? 1.0f : 0.0f;
             meshUniforms.cameraSize = camera->GetSize();
             meshUniforms.nearClip = camera->GetNear();
             meshUniforms.farClip = camera->GetFar();
@@ -933,7 +933,7 @@ namespace NLS::Editor::Rendering
             for (auto* light : scene->GetFastAccessComponents().lights)
             {
                 if (light == nullptr || !light->IsSelfEnabled() ||
-                    light->GetLightType() != NLS::Render::Settings::ELightType::DIRECTIONAL)
+                    light->GetLightType() != NLS::Render::ELightType::DIRECTIONAL)
                 {
                     continue;
                 }
@@ -966,7 +966,7 @@ namespace NLS::Editor::Rendering
                 if (owner == nullptr || !owner->IsActive() || owner->GetTransform() == nullptr)
                     continue;
 
-                auto* meshFilter = owner->GetComponent<NLS::Engine::Components::MeshFilter>();
+                auto* meshFilter = owner->GetComponent<NLS::Engine::MeshFilter>();
                 auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
                 auto rhiMesh = mesh != nullptr ? mesh->GetRHIMesh() : nullptr;
                 if (rhiMesh == nullptr || rhiMesh->GetVertexBuffer() == nullptr ||
@@ -974,7 +974,7 @@ namespace NLS::Editor::Rendering
                     continue;
 
                 const auto nativeVertexBuffer = rhiMesh->GetVertexBuffer()->GetNativeBufferHandle();
-                if (nativeVertexBuffer.backend != NLS::Render::RHI::BackendType::Metal ||
+                if (nativeVertexBuffer.backend != NLS::Render::BackendType::Metal ||
                     nativeVertexBuffer.handle == nullptr)
                     continue;
                 id<MTLBuffer> vertexBuffer = (__bridge id<MTLBuffer>)nativeVertexBuffer.handle;
@@ -1014,7 +1014,7 @@ namespace NLS::Editor::Rendering
                 if (indexBuffer != nullptr && indexCount > 0u)
                 {
                     const auto nativeIndexBuffer = indexBuffer->GetNativeBufferHandle();
-                    if (nativeIndexBuffer.backend != NLS::Render::RHI::BackendType::Metal ||
+                    if (nativeIndexBuffer.backend != NLS::Render::BackendType::Metal ||
                         nativeIndexBuffer.handle == nullptr)
                         continue;
                     id<MTLBuffer> metalIndexBuffer = (__bridge id<MTLBuffer>)nativeIndexBuffer.handle;
@@ -1022,7 +1022,7 @@ namespace NLS::Editor::Rendering
                         continue;
                     [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                          indexCount:indexCount
-                                          indexType:rhiMesh->GetIndexType() == NLS::Render::RHI::IndexType::UInt16
+                                          indexType:rhiMesh->GetIndexType() == NLS::Render::IndexType::UInt16
                                               ? MTLIndexTypeUInt16
                                               : MTLIndexTypeUInt32
                                         indexBuffer:metalIndexBuffer
@@ -1039,25 +1039,25 @@ namespace NLS::Editor::Rendering
         }
         [encoder endEncoding];
         [commandBuffer retain];
-        const auto committed = NLS::Render::Context::RhiCommandListExecutor::Get().RunOnSubmitLane(
+        const auto committed = NLS::Render::RhiCommandListExecutor::Get().RunOnSubmitLane(
             "MetalViewportRenderer::Commit", [commandBuffer]
             {
                 @autoreleasepool
                 {
-                    NLS::Render::RHI::RHIQueueOperationResult result;
+                    NLS::Render::RHIQueueOperationResult result;
                     result.mayHaveQueuedGpuWork = true;
                     @try
                     {
                         [commandBuffer commit];
                         if (commandBuffer.status == MTLCommandBufferStatusError)
                         {
-                            result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+                            result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
                             result.message = "Metal preview command buffer commit failed";
                         }
                     }
                     @catch (NSException* exception)
                     {
-                        result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+                        result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
                         const char* reason = exception.reason.UTF8String;
                         result.message = reason != nullptr ? reason : "Metal preview commit threw an exception";
                     }
@@ -1069,7 +1069,7 @@ namespace NLS::Editor::Rendering
         {
             NLS_LOG_ERROR("MetalViewportRenderer: " + committed.message);
             if (committed.mayHaveQueuedGpuWork)
-                NLS::Render::Context::MarkLocatedDriverUnsafeGpuWorkQuarantined(committed.message);
+                NLS::Render::MarkLocatedDriverUnsafeGpuWorkQuarantined(committed.message);
             return false;
         }
 
@@ -1082,9 +1082,9 @@ namespace NLS::Editor::Rendering
         return true;
     }
 
-    const std::shared_ptr<NLS::Render::RHI::RHITextureView>& MetalViewportRenderer::GetOutputTextureView() const
+    const std::shared_ptr<NLS::Render::RHITextureView>& MetalViewportRenderer::GetOutputTextureView() const
     {
-        static const std::shared_ptr<NLS::Render::RHI::RHITextureView> empty;
+        static const std::shared_ptr<NLS::Render::RHITextureView> empty;
         return m_impl != nullptr ? m_impl->outputView : empty;
     }
 }

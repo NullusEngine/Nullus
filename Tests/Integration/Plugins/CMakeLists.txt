@@ -126,6 +126,11 @@ foreach(_mode Static Shared)
             NLS_REMOTE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/RemoteFixture.py")
     endif()
     target_link_libraries(NullusPluginTests${_mode} PRIVATE NullusPluginHost${_mode} NullusPackageTestSupport${_mode} gtest_main)
+# NullusPluginHost links NLS_Base PRIVATE, so the symbols do not reach this executable. Windows
+# resolves them through the DLL import library; Linux and macOS need the library here.
+if(TARGET NLS_Base)
+  target_link_libraries(NullusPluginTests${_mode} PRIVATE NLS_Base)
+endif()
     target_compile_definitions(NullusPluginTests${_mode} PRIVATE NLS_PACKAGE_PROBE="$<TARGET_FILE:NullusPackageProbe${_mode}>")
     if(TARGET NLS_Base AND NLS_USE_SHARED_LIBRARY)
         nls_copy_shared_runtime_to_target(NullusPluginTests${_mode})

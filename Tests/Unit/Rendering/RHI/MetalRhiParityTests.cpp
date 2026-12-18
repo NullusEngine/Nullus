@@ -176,7 +176,7 @@ kernel void PushConstantOffsetTest(
 )";
 
     RHIShaderModuleDesc shaderDesc;
-    shaderDesc.stage = ShaderCompilationStage::Compute;
+    shaderDesc.stage = ShaderStage::Compute;
     shaderDesc.entryPoint = "PushConstantOffsetTest";
     shaderDesc.bytecode.assign(shaderSource.begin(), shaderSource.end());
     shaderDesc.debugName = "MetalPushConstantOffsetShader";
@@ -333,7 +333,7 @@ RWTexture2D<float4> StorageImage : register(u0, space0);
     const auto compiled = compiler.Compile(input);
     ASSERT_EQ(compiled.status, shader::ShaderCompilationStatus::Succeeded) << compiled.diagnostics;
     RHIShaderModuleDesc moduleDesc;
-    moduleDesc.stage = ShaderCompilationStage::Compute;
+    moduleDesc.stage = ShaderStage::Compute;
     moduleDesc.targetBackend = NativeBackendType::Metal;
     moduleDesc.entryPoint = "Main";
     moduleDesc.bytecode = compiled.bytecode;

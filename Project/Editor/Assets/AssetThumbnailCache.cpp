@@ -1007,10 +1007,48 @@ bool AreCacheEntryPathsContainedCachedForRead(
     return contained;
 }
 
+struct PackFileStamp
+{
+    uint64_t modified = 0;
+    uintmax_t bytes = 0;
+    uint64_t created = 0;
+
+    bool operator==(const PackFileStamp&) const = default;
+};
+
+std::optional<PackFileStamp> ReadPackFileStamp(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    const auto native = ToLongWindowsPath(path);
+    if (!GetFileAttributesExW(native.c_str(), GetFileExInfoStandard, &attributes))
+        return std::nullopt;
+    if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+    {
+        const auto combine = [](DWORD high, DWORD low)
+        {
+            return (static_cast<uint64_t>(high) << 32u) | low;
+        };
+        const auto& modified = attributes.ftLastWriteTime;
+        const auto& created = attributes.ftCreationTime;
+        return PackFileStamp{combine(modified.dwHighDateTime, modified.dwLowDateTime),
+                             combine(attributes.nFileSizeHigh, attributes.nFileSizeLow),
+                             combine(created.dwHighDateTime, created.dwLowDateTime)};
+    }
+#endif
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error)
+        return std::nullopt;
+    const auto modifiedTime = std::filesystem::last_write_time(path, error);
+    if (error)
+        return std::nullopt;
+    return PackFileStamp{static_cast<uint64_t>(modifiedTime.time_since_epoch().count()), size};
+}
+
 struct PackCacheEntry
 {
-    std::filesystem::file_time_type lastWriteTime {};
-    uintmax_t byteSize = 0u;
+    PackFileStamp stamp;
     std::shared_ptr<const AssetThumbnailPackSnapshot> snapshot;
 };
 
@@ -1058,11 +1096,8 @@ std::filesystem::path PackPathForRequest(const AssetThumbnailRequest& request)
 
 std::shared_ptr<const AssetThumbnailPackSnapshot> LoadPackCached(const std::filesystem::path& path)
 {
-    std::error_code sizeError;
-    const auto byteSize = std::filesystem::file_size(path, sizeError);
-    std::error_code timeError;
-    const auto lastWriteTime = std::filesystem::last_write_time(path, timeError);
-    if (sizeError || timeError)
+    const auto stamp = ReadPackFileStamp(path);
+    if (!stamp)
         return {};
 
     const auto key = MetadataCacheKey(path);
@@ -1070,9 +1105,7 @@ std::shared_ptr<const AssetThumbnailPackSnapshot> LoadPackCached(const std::file
     {
         std::lock_guard<std::mutex> lock(MetadataCacheMutex());
         const auto found = PackCache().find(key);
-        if (found != PackCache().end() &&
-            found->second.lastWriteTime == lastWriteTime &&
-            found->second.byteSize == byteSize)
+        if (found != PackCache().end() && found->second.stamp == *stamp)
         {
             return found->second.snapshot;
         }
@@ -1092,7 +1125,7 @@ std::shared_ptr<const AssetThumbnailPackSnapshot> LoadPackCached(const std::file
         auto& cache = PackCache();
         if (cache.size() >= 1024u)
             cache.clear();
-        cache[key] = PackCacheEntry{lastWriteTime, byteSize, loaded};
+        cache[key] = PackCacheEntry{*stamp, loaded};
     }
     return loaded;
 }

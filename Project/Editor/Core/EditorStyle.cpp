@@ -36,6 +36,9 @@ struct EditorNSSPalette
     NLS::Maths::Color helpBoxBackground, helpBoxWarning, helpBoxError;
     NLS::Maths::Color statusProgress;
     NLS::Maths::Color accent, accentMuted, border, borderStrong, separator;
+    NLS::Maths::Color subAssetSlate, subAssetShadow, subAssetSelection, subAssetSelectionText;
+    NLS::Maths::Color assetPreviewSelected, assetLabelInactive;
+    NLS::Maths::Color subAssetDisclosureBackground, subAssetDisclosureArrow;
     NLS::Maths::Color textPrimary, textMuted, textDisabled;
     // Menu popup tokens are separate from the field tokens: a menu is not a field. The dark
     // values come from the built-in skin (PopupWindowOff background, MenuItem images and the
@@ -89,6 +92,14 @@ EditorNSSPalette MakeLightPalette()
     colors.border = {0.60f, 0.62f, 0.66f, 1.0f};
     colors.borderStrong = {0.40f, 0.44f, 0.52f, 1.0f};
     colors.separator = {0.67f, 0.68f, 0.71f, 1.0f};
+    colors.subAssetSlate = {0.78f, 0.79f, 0.82f, 1.0f};
+    colors.subAssetShadow = {0.0f, 0.0f, 0.0f, 0.24f};
+    colors.assetPreviewSelected = {0.68f, 0.76f, 0.86f, 1.0f};
+    colors.assetLabelInactive = {0.74f, 0.75f, 0.77f, 1.0f};
+    colors.subAssetSelection = {0.08f, 0.42f, 0.66f, 1.0f};
+    colors.subAssetSelectionText = {1.0f, 1.0f, 1.0f, 1.0f};
+    colors.subAssetDisclosureBackground = {0.74f, 0.75f, 0.77f, 1.0f};
+    colors.subAssetDisclosureArrow = {0.17f, 0.18f, 0.20f, 1.0f};
     colors.textPrimary = {0.12f, 0.13f, 0.15f, 1.0f};
     colors.textMuted = {0.32f, 0.34f, 0.38f, 1.0f};
     colors.textDisabled = {0.52f, 0.53f, 0.56f, 1.0f};
@@ -144,6 +155,14 @@ EditorNSSPalette MakeDarkPalette()
     colors.border = {0.25f, 0.27f, 0.31f, 1.0f};
     colors.borderStrong = {0.38f, 0.42f, 0.50f, 1.0f};
     colors.separator = {0.20f, 0.21f, 0.24f, 1.0f};
+    colors.subAssetSlate = {0.325f, 0.325f, 0.325f, 1.0f};
+    colors.subAssetShadow = {0.0f, 0.0f, 0.0f, 0.40f};
+    colors.assetPreviewSelected = {0.27f, 0.29f, 0.32f, 1.0f};
+    colors.assetLabelInactive = {0.24f, 0.24f, 0.24f, 1.0f};
+    colors.subAssetSelection = {0.055f, 0.325f, 0.53f, 1.0f};
+    colors.subAssetSelectionText = {1.0f, 1.0f, 1.0f, 1.0f};
+    colors.subAssetDisclosureBackground = {0.76f, 0.76f, 0.76f, 1.0f};
+    colors.subAssetDisclosureArrow = {0.20f, 0.20f, 0.20f, 1.0f};
     colors.textPrimary = {0.90f, 0.91f, 0.94f, 1.0f};
     colors.textMuted = {0.62f, 0.64f, 0.68f, 1.0f};
     colors.textDisabled = {0.42f, 0.44f, 0.48f, 1.0f};
@@ -256,6 +275,14 @@ std::shared_ptr<const NLS::UI::UIStyleSheet> GetEditorNSSTheme()
         << "--editor-border: " << ColorHex(palette.border) << ";\n"
         << "--editor-border-strong: " << ColorHex(palette.borderStrong) << ";\n"
         << "--editor-separator: " << ColorHex(palette.separator) << ";\n"
+        << "--editor-subasset-slate: " << ColorHex(palette.subAssetSlate) << ";\n"
+        << "--editor-subasset-shadow: " << ColorHex(palette.subAssetShadow) << ";\n"
+        << "--editor-asset-preview-selected: " << ColorHex(palette.assetPreviewSelected) << ";\n"
+        << "--editor-asset-label-inactive: " << ColorHex(palette.assetLabelInactive) << ";\n"
+        << "--editor-subasset-selection: " << ColorHex(palette.subAssetSelection) << ";\n"
+        << "--editor-subasset-selection-text: " << ColorHex(palette.subAssetSelectionText) << ";\n"
+        << "--editor-subasset-disclosure-background: " << ColorHex(palette.subAssetDisclosureBackground) << ";\n"
+        << "--editor-subasset-disclosure-arrow: " << ColorHex(palette.subAssetDisclosureArrow) << ";\n"
         << "--editor-text: " << ColorHex(palette.textPrimary) << ";\n"
         << "--editor-text-muted: " << ColorHex(palette.textMuted) << ";\n"
         << "--editor-text-disabled: " << ColorHex(palette.textDisabled) << ";\n"

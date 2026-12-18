@@ -507,6 +507,11 @@ AssetBrowserRect AssetBrowserGridLayoutCellRect(
     size_t index,
     float scrollOffset);
 
+/// @brief Centers a preview at its native size or scales it down to fit the available area.
+/// @param bounds Usable preview area within the card.
+/// @param imageWidth Source width in pixels.
+/// @param imageHeight Source height in pixels.
+/// @return Image bounds in card coordinates.
 AssetBrowserRect ComputeAssetBrowserThumbnailRect(
     AssetBrowserRect bounds,
     uint32_t imageWidth,
@@ -594,15 +599,15 @@ std::optional<AssetBrowserDisplayItemRange> ResolveAssetBrowserExpandedSubAssetR
     const std::vector<AssetBrowserDisplayItem>& displayItems,
     size_t sourceDisplayIndex);
 
+/// @brief Finds runs of child assets in one visible grid row.
+/// @param displayItems Ordered sources and expanded children.
+/// @param rowBegin First item in the row.
+/// @param columnCount Number of columns in the grid.
+/// @return Segments with continuity at both row edges.
 std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserGridRowGroupSegments(
     const std::vector<AssetBrowserDisplayItem>& displayItems,
     size_t rowBegin,
     size_t columnCount);
-
-std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserVisibleListGroupSegments(
-    const std::vector<AssetBrowserDisplayItem>& displayItems,
-    size_t visibleBegin,
-    size_t visibleEnd);
 
 const std::array<AssetBrowserItemType, kAssetBrowserItemTypeCount>& AssetBrowserItemTypeFilterOptions();
 

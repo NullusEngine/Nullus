@@ -60,6 +60,7 @@ class TextClickable;
 namespace NLS::Editor
 {
 class MenuBar;
+class AssetBrowserLayout;
 enum class AssetBrowserThumbnailDrawOutcome : uint8_t
 {
     Thumbnail,
@@ -582,6 +583,7 @@ private:
     std::string m_engineAssetFolder;
     std::string m_projectAssetFolder;
     std::string m_editorAssetFolder;
+    std::unique_ptr<AssetBrowserLayout> m_browserLayout;
     std::string m_selectedProjectFolder = "Assets";
     std::optional<NLS::Editor::AssetBrowserActionIdentity> m_selectedProjectItem;
     NLS::ListenerID m_editorSelectionListener = NLS::InvalidListenerID;

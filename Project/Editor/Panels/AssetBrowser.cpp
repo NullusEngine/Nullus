@@ -67,6 +67,7 @@
 #include <VFX/Authoring/VfxAuthoring.h>
 
 #include "Panels/AssetBrowser.h"
+#include "Panels/AssetBrowserLayout.h"
 #include "Panels/EditorPanelPrimitives.h"
 #include <cstdio>
 #include "Assets/AssetDocumentEditor.h"
@@ -78,6 +79,7 @@
 #include <UI/Controls/Dropdown.h>
 #include <UI/Controls/Image.h>
 #include <UI/Controls/Label.h>
+#include <UI/Controls/RectMask2D.h>
 #include <UI/Controls/Scroller.h>
 #include <UI/Controls/Shape.h>
 #include <UI/Controls/ScrollView.h>
@@ -4639,7 +4641,7 @@ void AssetBrowser::PrepareContent()
     PruneCachedThumbnailTextures();
 
     ObserveContent(m_projectAssetPresentationGeneration, m_projectFolderTreeRefreshGeneration, m_projectDisplayItems.size(), m_currentFolderItems.size(), m_unfilteredCurrentFolderItems.size());
-    ObserveContent(m_selectedProjectFolder, m_selectedProjectItem, EditorSelectionService::Get().GetSelection().revision);
+    ObserveContent(m_selectedProjectFolder, m_selectedProjectItem, EditorSelectionService::Get().GetSelection().revision, IsFocused());
     ObserveContent(m_projectSearchQuery, m_searchScope, m_labelFilter, m_importLogFilter, m_projectTypeFilter, m_effectiveNameQuery, m_effectiveTypeFilter, m_effectiveLabels, m_effectivePathGlob);
     ObserveContent(m_browserLocked, m_thumbnailSize, m_gridOffset, m_twoColumnLayout, m_sidebarWidthOverride, m_sidebarFocused, m_sidebarFocusIndex, m_showHiddenPackages, m_foldersFirst);
     ObserveContent(m_favoriteFolders);
@@ -4657,7 +4659,7 @@ void AssetBrowser::PrepareContent()
         MarkContentDirty();
 
     const bool animating = m_pingHighlightExpiresAt > now || std::any_of(m_groupFadeStart.begin(), m_groupFadeStart.end(), [now](const auto& entry)
-                                                                         { return now - entry.second < 0.18; });
+                                                                         { return now - entry.second < 0.8; });
     ObserveContent(animating);
     if (animating)
         MarkContentDirty();
@@ -5055,9 +5057,110 @@ void AssetBrowser::SyncContextMenu(MenuBar& popup, const Maths::Vector2 surface,
     }
 }
 
+namespace
+{
+Maths::Rect BrowserPanelBounds(const UI::UIElement& element)
+{
+    auto bounds = element.GetLayoutRect();
+    for (auto* parent = element.GetParent(); parent; parent = parent->GetParent())
+    {
+        const auto& rect = parent->GetLayoutRect();
+        const auto offset = parent->GetScrollOffset();
+        bounds.x += rect.x - offset.x;
+        bounds.y += rect.y - offset.y;
+    }
+    return bounds;
+}
+
+Maths::Vector2 BrowserMenuAnchor(const UI::UIEvent& event)
+{
+    const auto bounds = BrowserPanelBounds(*event.currentTarget);
+    return {bounds.x, bounds.y + bounds.height};
+}
+
+void BindBrowserField(UI::TextField& field, std::string text, std::string hint, bool tabMovesFocus,
+                      std::function<void(std::string_view)> change)
+{
+    UI::TextFieldOptions options;
+    options.placeholder = std::move(hint);
+    options.filter.maxLengthBytes = 255;
+    options.commitMode = UI::ETextFieldCommitMode::Continuous;
+    options.tabMovesFocus = tabMovesFocus;
+    field.Synchronize(std::move(text), options);
+    field.AddEventListener(UI::UIEventType::ValueChanged, [change = std::move(change)](UI::UIEvent& event)
+                           { change(static_cast<const UI::TextField&>(*event.target).GetEditBuffer()); });
+}
+} // namespace
+
 std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float height)
 {
     using namespace NLS::Editor;
+    if (!m_prefsLoaded)
+    {
+        m_prefsLoaded = true;
+        auto& settings = EDITOR_CONTEXT(projectSettings);
+        m_twoColumnLayout = settings.GetOrDefault<int>("asset_browser_two_column", 1) != 0;
+        m_showHiddenPackages = settings.GetOrDefault<int>("asset_browser_show_hidden_packages", 0) != 0;
+        m_foldersFirst = settings.GetOrDefault<int>("asset_browser_folders_first", 1) != 0;
+        for (const auto& hidden : NLS::Editor::ParseAssetBrowserLabels(
+                 settings.GetOrDefault<std::string>("asset_browser_hidden_packages", "")))
+            m_hiddenPackages.insert(hidden);
+        const float savedSidebar = settings.GetOrDefault<float>("asset_browser_sidebar_width", 0.0f);
+        if (savedSidebar > 0.0f)
+            m_sidebarWidthOverride = savedSidebar;
+        const float savedThumbnail = settings.GetOrDefault<float>("asset_browser_thumbnail_size", 0.0f);
+        if (savedThumbnail > 0.0f)
+            m_thumbnailSize = (std::clamp)(savedThumbnail, 16.0f, 96.0f);
+        m_browserLocked = settings.GetOrDefault<int>("asset_browser_locked", 0) != 0;
+        m_searchScope = static_cast<AssetBrowserSearchScope>(
+            (std::clamp)(settings.GetOrDefault<int>("asset_browser_search_scope", 0), 0, 3));
+        m_labelFilter = settings.GetOrDefault<std::string>("asset_browser_label_filter", "");
+        const int legacyImportLog = (std::clamp)(settings.GetOrDefault<int>("asset_browser_import_log", 0), 0, 2);
+        m_importLogFilter = legacyImportLog == 1 ? 3 : legacyImportLog;
+        const auto expandedStored = settings.GetOrDefault<std::string>("asset_browser_expanded_folders", "");
+        std::string current;
+        for (const char c : expandedStored + ";")
+        {
+            if (c == ';')
+            {
+                if (!current.empty())
+                    m_expandedProjectFolders.insert(NormalizeProjectBrowserPath(current));
+                current.clear();
+            }
+            else
+                current += c;
+        }
+        const auto subStored = settings.GetOrDefault<std::string>("asset_browser_expanded_subassets", "");
+        std::string subCurrent;
+        for (const char c : subStored + ";")
+        {
+            if (c == ';')
+            {
+                if (!subCurrent.empty())
+                    m_expandedProjectAssetItems.insert(NormalizeProjectBrowserPath(subCurrent));
+                subCurrent.clear();
+            }
+            else
+                subCurrent += c;
+        }
+    }
+    const bool searchingNow = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All || !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
+    const bool editingName = m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None;
+    UI::IdentityScopeGuard identity(GetContentIdentity());
+    if (!m_browserLayout)
+        m_browserLayout = std::make_unique<AssetBrowserLayout>(m_editorAssetFolder);
+    const auto styles = m_browserLayout->ResolveStyles(GetEditorNSSTheme());
+    if (GetStyleSheet() != styles)
+        SetStyleSheet(styles);
+    auto view = m_browserLayout->Instantiate(
+        {m_twoColumnLayout, searchingNow, !m_projectSearchQuery.empty(), editingName, m_sidebarWidthOverride},
+        {width, height});
+    auto& root = view.root;
+    if (!root)
+        return nullptr;
+    root->AddEventListener(UI::UIEventType::KeyDown, [this](UI::UIEvent& event)
+                           { HandleAssetBrowserKey(event); });
+
     // Content is being rebuilt, so this frame's thumbnail usage is recomputed. On a cached frame the set keeps the
     // previous build's keys, which is what stops PumpPresentation from releasing textures the cached tree still uses.
     if (m_assetThumbnailPool)
@@ -5072,35 +5175,17 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     }
     auto previousFileIcons = std::move(m_visibleFileIcons);
     m_visibleFileIcons.clear();
-    UI::IdentityScopeGuard identity(GetContentIdentity());
-    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "assets-root");
     const auto place = [](UI::UIElement& element, float x, float y, float w, float h) {
         UI::UILayoutParams layout;
-        layout.mode = UI::UILayoutMode::Absolute;
+        layout.positionType = UI::UIPositionType::Absolute;
         layout.offsetMin = {x, y};
         layout.size = {(std::max)(0.0f, w), (std::max)(0.0f, h)};
         layout.clipChildren = true;
         element.SetLayout(layout);
     };
-    place(*root, 0, 0, width, height);
-    ApplyPanelSurface(*root);
-    root->AddEventListener(UI::UIEventType::KeyDown, [this](UI::UIEvent& event) { HandleAssetBrowserKey(event); });
     constexpr float gap = 4;
     constexpr float row = 25;
     constexpr float treeRow = 16.0f;
-    const auto button = [&](UI::UIElement& parent, std::string id, std::string text, float x, float y, float w, float h,
-        std::function<void()> execute, bool selected = false) -> UI::Button& {
-        auto control = std::make_unique<UI::Button>(std::move(id));
-        control->SetText(std::move(text));
-        control->SetEnabled(static_cast<bool>(execute));
-        control->SetSelected(selected);
-        ApplyPanelControl(*control, selected);
-        place(*control, x, y, w, h);
-        if (execute) control->AddEventListener(UI::UIEventType::Click, [execute = std::move(execute)](UI::UIEvent&) { execute(); });
-        auto& result = *control;
-        parent.AddChild(std::move(control));
-        return result;
-    };
     const auto labelH = [&](UI::UIElement& parent, std::string id, std::string text, float x, float y, float w, float h) {
         auto control = std::make_unique<UI::Label>(std::move(id));
         control->SetText(std::move(text));
@@ -5150,111 +5235,166 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         EDITOR_CONTEXT(projectSettings).Set("asset_browser_expanded_folders", joined);
         EDITOR_CONTEXT(projectSettings).Rewrite();
     };
-    const auto saveExpandedSubAssets = [this] {
-        std::string joined;
-        for (const auto& path : m_expandedProjectAssetItems)
-        {
-            if (!joined.empty())
-                joined += ";";
-            joined += path;
-        }
-        EDITOR_CONTEXT(projectSettings).Set("asset_browser_expanded_subassets", joined);
-        EDITOR_CONTEXT(projectSettings).Rewrite();
-    };
-    const auto textField = [&](std::string id, std::string text, std::string hint, float x, float y, float w,
-        const std::function<void(std::string_view)>& change, bool tabMovesFocus = true,
-        float textPadding = 0.0f) -> UI::TextField& {
-        auto field = std::make_unique<UI::TextField>(std::move(id));
-        UI::TextFieldOptions options;
-        options.placeholder = std::move(hint);
-        options.filter.maxLengthBytes = 255;
-        options.commitMode = UI::ETextFieldCommitMode::Continuous;
-        options.tabMovesFocus = tabMovesFocus;
-        options.textPadding = textPadding;
-        field->Synchronize(std::move(text), options);
-        ApplyPanelSearchField(*field);
-        field->AddEventListener(UI::UIEventType::ValueChanged, [change](UI::UIEvent& event) {
-            change(static_cast<const UI::TextField&>(*event.target).GetEditBuffer());
-        });
-        place(*field, x, y, w, row);
-        auto& fieldRef = *field;
-        root->AddChild(std::move(field));
-        return fieldRef;
-    };
-    if (!m_prefsLoaded)
+
+    const auto bindIcon = [&](UI::Image& image, IconId icon)
     {
-        m_prefsLoaded = true;
-        auto& settings = EDITOR_CONTEXT(projectSettings);
-        m_twoColumnLayout = settings.GetOrDefault<int>("asset_browser_two_column", 1) != 0;
-        m_showHiddenPackages = settings.GetOrDefault<int>("asset_browser_show_hidden_packages", 0) != 0;
-        m_foldersFirst = settings.GetOrDefault<int>("asset_browser_folders_first", 1) != 0;
-        for (const auto& hidden : NLS::Editor::ParseAssetBrowserLabels(
-                 settings.GetOrDefault<std::string>("asset_browser_hidden_packages", "")))
-            m_hiddenPackages.insert(hidden);
-    const float savedSidebar = settings.GetOrDefault<float>("asset_browser_sidebar_width", 0.0f);
-        if (savedSidebar > 0.0f)
-            m_sidebarWidthOverride = savedSidebar;
-        const float savedThumbnail = settings.GetOrDefault<float>("asset_browser_thumbnail_size", 0.0f);
-        if (savedThumbnail > 0.0f)
-            m_thumbnailSize = (std::clamp)(savedThumbnail, 16.0f, 96.0f);
-        m_browserLocked = settings.GetOrDefault<int>("asset_browser_locked", 0) != 0;
-        m_searchScope = static_cast<AssetBrowserSearchScope>(
-            (std::clamp)(settings.GetOrDefault<int>("asset_browser_search_scope", 0), 0, 3));
-        m_labelFilter = settings.GetOrDefault<std::string>("asset_browser_label_filter", "");
-        const int legacyImportLog = (std::clamp)(settings.GetOrDefault<int>("asset_browser_import_log", 0), 0, 2);
-        m_importLogFilter = legacyImportLog == 1 ? 3 : legacyImportLog;
-        const auto expandedStored = settings.GetOrDefault<std::string>("asset_browser_expanded_folders", "");
-        std::string current;
-        for (const char c : expandedStored + ";")
+        image.SetInteractive(false);
+        if (EDITOR_CONTEXT(editorResources))
         {
-            if (c == ';')
+            auto source = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(image.GetName(), icon, image.GetLayout().size, IconState::Normal);
+            if (const auto* iconImage = dynamic_cast<UI::Image*>(source.get()))
             {
-                if (!current.empty())
-                    m_expandedProjectFolders.insert(NormalizeProjectBrowserPath(current));
-                current.clear();
+                (void)image.Synchronize(iconImage->GetOptions());
+                image.SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
             }
-            else
-                current += c;
         }
-        const auto subStored = settings.GetOrDefault<std::string>("asset_browser_expanded_subassets", "");
-        std::string subCurrent;
-        for (const char c : subStored + ";")
+    };
+    const auto bindToolIcon = [&](const char* name, IconId icon)
+    {
+        if (auto* image = dynamic_cast<UI::Image*>(root->FindByName(name)))
+            bindIcon(*image, icon);
+    };
+    bindToolIcon("create-menu-icon", GlyphPlus);
+    bindToolIcon("search-icon", GlyphSearch);
+    bindToolIcon("clear-search-icon", IconId{"editor.icon.glyph.close"});
+    bindToolIcon("type-filter-icon", IconId{"editor.icon.glyph.filter-type"});
+    bindToolIcon("label-filter-icon", IconId{"editor.icon.glyph.filter-label"});
+    bindToolIcon("save-search-icon", GlyphBookmark);
+
+    constexpr float kMinThumbnailSize = 16.0f;
+    constexpr float kMaxThumbnailSize = 96.0f;
+    m_thumbnailSize = (std::clamp)(m_thumbnailSize, kMinThumbnailSize, kMaxThumbnailSize);
+    const float displaySize = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize);
+    const bool listMode = (!m_twoColumnLayout && !searchingNow) || ResolveAssetBrowserContentViewMode(m_thumbnailSize) == AssetBrowserContentViewMode::List;
+    if (view.pathLabel->IsVisibleInHierarchy())
+    {
+        std::string bottomSelectedPath = m_selectedProjectFolder;
+        const AssetBrowserItem* bottomSelectedItem = nullptr;
+        if (m_selectedProjectItem.has_value())
         {
-            if (c == ';')
+            for (const auto& display : m_projectDisplayItems)
             {
-                if (!subCurrent.empty())
-                    m_expandedProjectAssetItems.insert(NormalizeProjectBrowserPath(subCurrent));
-                subCurrent.clear();
+                if (AssetBrowserItemMatchesActionIdentity(display.item, *m_selectedProjectItem))
+                {
+                    // The bottom bar shows the asset file path only; the sub-asset key is not part
+                    // of it.
+                    bottomSelectedItem = &display.item;
+                    bottomSelectedPath = display.item.kind == AssetBrowserItemKind::GeneratedSubAsset && !display.item.sourceAssetPath.empty() ? display.item.sourceAssetPath : display.item.projectRelativePath;
+                    break;
+                }
             }
-            else
-                subCurrent += c;
         }
+        std::vector<std::string> bottomPathSegments;
+        {
+            std::string segment;
+            for (const char c : bottomSelectedPath + "/")
+            {
+                if (c == '/')
+                {
+                    if (!segment.empty())
+                        bottomPathSegments.push_back(segment);
+                    segment.clear();
+                }
+                else
+                {
+                    segment += c;
+                }
+            }
+        }
+        const float bottomBodySize = (std::max)(1.0f, GetEditorMetrics().bodyFontSize);
+        const float bottomPathWidth = UI::MeasureTextWidth(bottomSelectedPath, static_cast<uint16_t>(bottomBodySize));
+        const bool bottomPathWrapped = searchingNow && bottomPathSegments.size() > 1u && bottomPathWidth > view.pathLabel->GetLayoutRect().width;
+        const auto segmentIconId = [&](const size_t segmentIndex)
+        {
+            const bool isLastSegment = segmentIndex + 1u == bottomPathSegments.size();
+            if (!isLastSegment || bottomSelectedItem == nullptr || bottomSelectedItem->kind == AssetBrowserItemKind::Folder)
+            {
+                return std::string(AssetIconResolver::Default().ResolveFolderIcon(false).value);
+            }
+            const auto& iconPath = bottomSelectedItem->kind == AssetBrowserItemKind::GeneratedSubAsset && !bottomSelectedItem->sourceAssetPath.empty() ? bottomSelectedItem->sourceAssetPath : bottomSelectedItem->projectRelativePath;
+            return std::string(AssetIconResolver::Default().ResolvePath(iconPath).value);
+        };
+        view.pathLabel->SetText(bottomPathWrapped ? bottomPathSegments.front() : bottomSelectedPath);
+        view.pathLabel->SetTooltip(bottomSelectedPath);
+        const size_t iconIndex = bottomPathWrapped || bottomPathSegments.empty() ? 0u : bottomPathSegments.size() - 1u;
+        bindIcon(*view.pathIcon, IconId{segmentIconId(iconIndex)});
+        if (bottomPathWrapped)
+        {
+            for (size_t index = bottomPathSegments.size() - 1u; index > 0; --index)
+            {
+                const auto id = "selected-path/" + std::to_string(index);
+                auto segment = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, id + "/row");
+                segment->AddClass("ab-path-row");
+                auto icon = std::make_unique<UI::Image>(id + "/icon");
+                icon->SetLayout(view.pathIcon->GetLayout());
+                bindIcon(*icon, IconId{segmentIconId(index)});
+                auto text = std::make_unique<UI::Label>(id);
+                text->AddClass("ab-path-label");
+                text->SetText(bottomPathSegments[index]);
+                text->SetTooltip(bottomSelectedPath);
+                segment->AddChild(std::move(icon));
+                segment->AddChild(std::move(text));
+                view.pathSegments->AddChild(std::move(segment));
+            }
+            styles->Apply(*root);
+            root->LayoutWith({width, height});
+        }
+        auto* iconSizeSlider = view.iconSize;
+        UI::SliderOptions sliderOptions;
+        sliderOptions.range = {kMinThumbnailSize, kMaxThumbnailSize, 1.0};
+        sliderOptions.value = m_thumbnailSize;
+        iconSizeSlider->Synchronize(sliderOptions);
+        iconSizeSlider->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event)
+                                         {
+                const float nextSize = (std::clamp)(
+                    static_cast<float>(std::round(static_cast<const UI::Slider&>(*event.target).GetValue())),
+                    16.0f, 96.0f);
+                if (nextSize != m_thumbnailSize)
+                {
+                    m_thumbnailSize = nextSize;
+                    m_gridOffset = 0.0f;
+                } });
+        iconSizeSlider->AddEventListener(UI::UIEventType::PointerUp, [saveThumbnailSize](UI::UIEvent&)
+                                         { saveThumbnailSize(); });
     }
-    const float sidebar = m_twoColumnLayout
-        ? (m_sidebarWidthOverride > 0.0f
-            ? (std::clamp)(m_sidebarWidthOverride, 50.0f, (std::max)(50.0f, width * 0.6f))
-            : (std::min)(225.0f, width * 0.27f))
-        : 0.0f;
-    const float contentWidth = width - sidebar - 2 * gap;
-    if (m_twoColumnLayout) {
-    int sidebarRowCounter = 0;
-    auto folderList = std::make_unique<UI::ScrollView>("folders");
-    folderList->AddEventListener(UI::UIEventType::PointerDown, [this](UI::UIEvent&) {
-        m_sidebarFocused = true;
-    });
-    folderList->AddEventListener(UI::UIEventType::ContextMenu, [this](UI::UIEvent& event) {
+
+    auto* grid = view.grid;
+    const float gridHeight = grid->GetLayoutRect().height;
+    const auto gridFontSize = static_cast<uint16_t>(grid->GetStyle().fontSize);
+    const float gridLabelHeight = AssetBrowserGridLabelHeight(static_cast<float>(gridFontSize));
+    const float listRowHeight = std::round(
+        (std::max)(1.0f, GetEditorMetrics().bodyFontSize) + 10.0f);
+    const auto measureGrid = [&]
+    {
+        return ComputeAssetBrowserGridLayout(grid->GetLayoutRect().width, displaySize, m_projectDisplayItems.size(), gridLabelHeight);
+    };
+    auto gridLayout = measureGrid();
+    const float fullHeight = listMode ? static_cast<float>(m_projectDisplayItems.size()) * listRowHeight : gridLayout.contentHeight;
+    if (gridHeight > 0.0f && fullHeight > gridHeight)
+    {
+        view.ShowScrollbar(true);
+        gridLayout = measureGrid();
+    }
+    const float contentWidth = grid->GetLayoutRect().width;
+
+    m_folderDropTargets.clear();
+    if (m_twoColumnLayout)
+    {
+        int sidebarRowCounter = 0;
+        auto* folderList = view.folders;
+        const float sidebar = folderList->GetLayoutRect().width;
+        folderList->AddEventListener(UI::UIEventType::PointerDown, [this](UI::UIEvent&)
+                                     { m_sidebarFocused = true; });
+        folderList->AddEventListener(UI::UIEventType::ContextMenu, [this](UI::UIEvent& event)
+                                     {
         OpenBackgroundContextMenu({event.position.x, event.position.y});
-        event.StopPropagation();
-    });
-    UI::ScrollViewOptions folderLayout;
-    folderLayout.region.size = {sidebar, height};
-    m_sidebarPageRows = (std::max)(1, static_cast<int>(height / 16.0f) - 1);
-    folderLayout.region.border = false;
-    folderList->Synchronize(folderLayout);
-    float folderY = gap;
-    const auto attachFolderContextMenu = [this](UI::UIElement& folderButton, const std::string& path,
-        const std::string& displayName) {
-        folderButton.AddEventListener(UI::UIEventType::ContextMenu, [this, path, displayName](UI::UIEvent& event) {
+        event.StopPropagation(); });
+        m_sidebarPageRows = (std::max)(1, static_cast<int>(folderList->GetLayoutRect().height / treeRow) - 1);
+        float folderY = gap;
+        const auto attachFolderContextMenu = [this](UI::UIElement& folderButton, const std::string& path, const std::string& displayName)
+        {
+            folderButton.AddEventListener(UI::UIEventType::ContextMenu, [this, path, displayName](UI::UIEvent& event)
+                                          {
             AssetBrowserItem folderItem;
             folderItem.displayName = displayName;
             folderItem.projectRelativePath = path;
@@ -5264,165 +5404,160 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             folderItem.dragResourcePath = path;
             folderItem.selectionResourcePath = path;
             OpenItemContextMenu(folderItem, {event.position.x, event.position.y}, true);
-            event.StopPropagation();
-        });
-    };
-    const auto addFolderRow = [&](const std::string& idPrefix, const std::string& path, const char* iconId,
-        const std::string& displayName, const float x, const float y, const float w) {
-        auto rowPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, idPrefix + path);
-        place(*rowPanelPtr, x, y, w, treeRow);
-        rowPanelPtr->SetInteractive(true);
-        const int sidebarRowIndex = sidebarRowCounter++;
-        ApplyPanelRow(*rowPanelPtr, path == m_selectedProjectFolder ||
-            (m_sidebarFocused && sidebarRowIndex == m_sidebarFocusIndex),
-            m_assetBrowserDragging && path == m_dropTargetFolderPath);
-        auto& rowPanel = *rowPanelPtr;
-        folderList->AddChild(std::move(rowPanelPtr));
-        float labelX = 2.0f;
-        if (EDITOR_CONTEXT(editorResources))
+            event.StopPropagation(); });
+        };
+        const auto addFolderRow = [&](const std::string& idPrefix, const std::string& path, const char* iconId, const std::string& displayName, const float x, const float y, const float w)
         {
-            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    "folder-icon/" + path, IconId{iconId}, {16.0f, 16.0f}, IconState::Normal))
+            auto rowPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, idPrefix + path);
+            place(*rowPanelPtr, x, y, w, treeRow);
+            rowPanelPtr->SetInteractive(true);
+            const int sidebarRowIndex = sidebarRowCounter++;
+            ApplyPanelRow(*rowPanelPtr, path == m_selectedProjectFolder || (m_sidebarFocused && sidebarRowIndex == m_sidebarFocusIndex), m_assetBrowserDragging && path == m_dropTargetFolderPath);
+            auto& rowPanel = *rowPanelPtr;
+            folderList->AddChild(std::move(rowPanelPtr));
+            float labelX = 2.0f;
+            if (EDITOR_CONTEXT(editorResources))
             {
-                place(*icon, 2.0f, (treeRow - 16.0f) * 0.5f, 16.0f, 16.0f);
-                rowPanel.AddChild(std::move(icon));
-                labelX = 20.0f;
+                if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("folder-icon/" + path, IconId{iconId}, {16.0f, 16.0f}, IconState::Normal))
+                {
+                    place(*icon, 2.0f, (treeRow - 16.0f) * 0.5f, 16.0f, 16.0f);
+                    rowPanel.AddChild(std::move(icon));
+                    labelX = 20.0f;
+                }
             }
-        }
-        auto folderLabel = std::make_unique<UI::Label>("folder-name/" + path);
-        folderLabel->SetText(ellipsized(displayName, (std::max)(0.0f, w - labelX - 2.0f)));
-        if (path == m_projectFolderTree.projectRelativePath)
-            folderLabel->AddClass("editor-breadcrumb-current");
-        place(*folderLabel, labelX, 0.0f, (std::max)(0.0f, w - labelX - 2.0f), treeRow);
-        rowPanel.AddChild(std::move(folderLabel));
-        rowPanel.SetTooltip(displayName);
-        rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, rowPanelPtr = &rowPanel, path](UI::UIEvent& event) {
+            auto folderLabel = std::make_unique<UI::Label>("folder-name/" + path);
+            folderLabel->SetText(ellipsized(displayName, (std::max)(0.0f, w - labelX - 2.0f)));
+            if (path == m_projectFolderTree.projectRelativePath)
+                folderLabel->AddClass("editor-breadcrumb-current");
+            place(*folderLabel, labelX, 0.0f, (std::max)(0.0f, w - labelX - 2.0f), treeRow);
+            rowPanel.AddChild(std::move(folderLabel));
+            rowPanel.SetTooltip(displayName);
+            rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, path](UI::UIEvent& event)
+                                      {
             if (BrowserSeconds() - m_lastContextMenuAt < 0.3)
                 return;
             for (auto* element = event.target; element != nullptr; element = element->GetParent())
-                if (element == rowPanelPtr)
+                if (element == event.currentTarget)
                 {
                     m_gridOffset = 0;
                     CloseContextMenu();
                     SelectProjectFolder(path);
                     return;
-                }
-        });
-        if (rowPanel.GetIdentity() != 0u)
-            m_folderDropTargets[rowPanel.GetIdentity()] = path;
-        attachFolderContextMenu(rowPanel, path, displayName);
-    };
-    const auto addFolder = [&](auto&& self, const AssetBrowserFolderNode& folder, size_t depth) -> void {
-        if (folder.projectRelativePath.empty()) return;
-        const auto path = folder.projectRelativePath;
-        const float x = static_cast<float>(depth) * 14.0f;
-        const bool expanded = m_expandedProjectFolders.contains(path) || depth == 0;
-        if (folder.hasChildren && depth > 0)
+                } });
+            if (rowPanel.GetIdentity() != 0u)
+                m_folderDropTargets[rowPanel.GetIdentity()] = path;
+            attachFolderContextMenu(rowPanel, path, displayName);
+        };
+        const auto addFolder = [&](auto&& self, const AssetBrowserFolderNode& folder, size_t depth) -> void
         {
-            auto expandPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "expand/" + path);
-            place(*expandPanelPtr, x, folderY, 22, treeRow);
-            expandPanelPtr->SetInteractive(true);
-            auto& expandPanel = *expandPanelPtr;
-            folderList->AddChild(std::move(expandPanelPtr));
-            std::unique_ptr<UI::UIElement> arrow;
-            if (EDITOR_CONTEXT(editorResources))
+            if (folder.projectRelativePath.empty())
+                return;
+            const auto path = folder.projectRelativePath;
+            const float x = static_cast<float>(depth) * 14.0f;
+            const bool expanded = m_expandedProjectFolders.contains(path) || depth == 0;
+            if (folder.hasChildren && depth > 0)
             {
-                arrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    "expand-arrow/" + path,
-                    IconId{expanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right"},
-                    {16.0f, 16.0f}, IconState::Normal);
-            }
-            if (!arrow)
-                arrow = std::make_unique<UI::DisclosureArrow>("expand-arrow/" + path,
-                    expanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
-            arrow->AddClass("editor-disclosure-arrow");
-            place(*arrow, 3.0f, (treeRow - 16.0f) * 0.5f, 16.0f, 16.0f);
-            expandPanel.AddChild(std::move(arrow));
-            expandPanel.AddEventListener(UI::UIEventType::PointerUp, [this, path, saveExpandedFolders](UI::UIEvent&) {
+                auto expandPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "expand/" + path);
+                place(*expandPanelPtr, x, folderY, 22, treeRow);
+                expandPanelPtr->SetInteractive(true);
+                auto& expandPanel = *expandPanelPtr;
+                folderList->AddChild(std::move(expandPanelPtr));
+                std::unique_ptr<UI::UIElement> arrow;
+                if (EDITOR_CONTEXT(editorResources))
+                {
+                    arrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("expand-arrow/" + path, IconId{expanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right"}, {16.0f, 16.0f}, IconState::Normal);
+                }
+                if (!arrow)
+                    arrow = std::make_unique<UI::DisclosureArrow>("expand-arrow/" + path,
+                                                                  expanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
+                arrow->AddClass("editor-disclosure-arrow");
+                place(*arrow, 3.0f, (treeRow - 16.0f) * 0.5f, 16.0f, 16.0f);
+                expandPanel.AddChild(std::move(arrow));
+                expandPanel.AddEventListener(UI::UIEventType::PointerUp, [this, path, saveExpandedFolders](UI::UIEvent&)
+                                             {
                 if (!m_expandedProjectFolders.erase(path)) m_expandedProjectFolders.insert(path);
                 MarkContentDirty();
                 saveExpandedFolders();
-                RebuildProjectFolderTreePresentation();
-            });
-            attachFolderContextMenu(expandPanel, path, folder.displayName);
-        }
-        std::error_code folderError;
-        const auto folderIcon = AssetIconResolver::Default().ResolveFolderIcon(
-            std::filesystem::is_empty(folder.absolutePath, folderError) && !folderError);
-        const std::string folderIconText(folderIcon.value);
-        addFolderRow("folder/", path, folderIconText.c_str(), folder.displayName, x + 23, folderY, sidebar - x - 26);
-        folderY += treeRow + gap;
-        if (expanded) for (const auto& child : folder.children) self(self, child, depth + 1);
-    };
-    m_folderDropTargets.clear();
-    if (!m_favoritesLoaded)
-    {
-        m_favoritesLoaded = true;
-        const auto stored = EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("asset_browser_favorites", "");
-        std::string current;
-        for (const char c : stored + ";")
-        {
-            if (c == ';')
-            {
-                if (!current.empty())
-                    m_favoriteFolders.push_back(NormalizeProjectBrowserPath(current));
-                current.clear();
+                RebuildProjectFolderTreePresentation(); });
+                attachFolderContextMenu(expandPanel, path, folder.displayName);
             }
-            else
-                current += c;
-        }
-    }
-    if (!m_savedSearchesLoaded)
-    {
-        m_savedSearchesLoaded = true;
-        LoadSavedSearchesFromSettings();
-    }
-    if (!m_favoriteFolders.empty() || !m_savedSearches.empty())
-    {
-        labelH(*folderList, "favorites-header", "Favorites", gap, folderY, sidebar - 2 * gap, treeRow);
-        folderY += treeRow + gap;
-        for (const auto& favoritePath : m_favoriteFolders)
-        {
-            const std::string displayName = [&] {
-                const auto name = std::filesystem::path(favoritePath).filename().generic_string();
-                return name.empty() ? favoritePath : name;
-            }();
-            addFolderRow("favorite/", favoritePath, "editor.icon.asset.folder-favorite", displayName, gap + 23.0f, folderY, sidebar - gap - 26.0f);
+            std::error_code folderError;
+            const auto folderIcon = AssetIconResolver::Default().ResolveFolderIcon(
+                std::filesystem::is_empty(folder.absolutePath, folderError) && !folderError);
+            const std::string folderIconText(folderIcon.value);
+            addFolderRow("folder/", path, folderIconText.c_str(), folder.displayName, x + 23, folderY, sidebar - x - 26);
             folderY += treeRow + gap;
-        }
-    }
-    if (!m_savedSearches.empty())
-    {
-        for (size_t i = 0; i < m_savedSearches.size(); ++i)
+            if (expanded)
+                for (const auto& child : folder.children)
+                    self(self, child, depth + 1);
+        };
+
+        if (!m_favoritesLoaded)
         {
-            const auto entry = m_savedSearches[i];
-            auto rowPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "saved-search/" + entry.name);
-            place(*rowPanelPtr, gap, folderY, sidebar - 2 * gap, treeRow);
-            rowPanelPtr->SetInteractive(true);
-            const int savedRowIndex = sidebarRowCounter++;
-            ApplyPanelRow(*rowPanelPtr,
-                (entry.folder == m_selectedProjectFolder && entry.query == m_projectSearchQuery &&
-                    entry.type == m_projectTypeFilter) ||
-                    (m_sidebarFocused && savedRowIndex == m_sidebarFocusIndex),
-                false);
-            auto& rowPanel = *rowPanelPtr;
-            folderList->AddChild(std::move(rowPanelPtr));
-            if (EDITOR_CONTEXT(editorResources))
+            m_favoritesLoaded = true;
+            const auto stored = EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("asset_browser_favorites", "");
+            std::string current;
+            for (const char c : stored + ";")
             {
-                if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                        "saved-search-icon/" + entry.name, IconId{"editor.icon.glyph.search"}, {16.0f, 16.0f}, IconState::Normal))
+                if (c == ';')
                 {
-                    place(*icon, 2.0f, 0.0f, 16.0f, 16.0f);
-                    rowPanel.AddChild(std::move(icon));
+                    if (!current.empty())
+                        m_favoriteFolders.push_back(NormalizeProjectBrowserPath(current));
+                    current.clear();
                 }
+                else
+                    current += c;
             }
-            labelH(rowPanel, "saved-search-name/" + entry.name,
-                ellipsized(entry.name, sidebar - 2 * gap - 24.0f), 20.0f, 0.0f, sidebar - 2 * gap - 24.0f, treeRow);
-            rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, rowPanelPtr = &rowPanel, entry](UI::UIEvent& event) {
+        }
+        if (!m_savedSearchesLoaded)
+        {
+            m_savedSearchesLoaded = true;
+            LoadSavedSearchesFromSettings();
+        }
+        if (!m_favoriteFolders.empty() || !m_savedSearches.empty())
+        {
+            labelH(*folderList, "favorites-header", "Favorites", gap, folderY, sidebar - 2 * gap, treeRow);
+            folderY += treeRow + gap;
+            for (const auto& favoritePath : m_favoriteFolders)
+            {
+                const std::string displayName = [&]
+                {
+                    const auto name = std::filesystem::path(favoritePath).filename().generic_string();
+                    return name.empty() ? favoritePath : name;
+                }();
+                addFolderRow("favorite/", favoritePath, "editor.icon.asset.folder-favorite", displayName, gap + 23.0f, folderY, sidebar - gap - 26.0f);
+                folderY += treeRow + gap;
+            }
+        }
+        if (!m_savedSearches.empty())
+        {
+            for (size_t i = 0; i < m_savedSearches.size(); ++i)
+            {
+                const auto entry = m_savedSearches[i];
+                auto rowPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "saved-search/" + entry.name);
+                place(*rowPanelPtr, gap, folderY, sidebar - 2 * gap, treeRow);
+                rowPanelPtr->SetInteractive(true);
+                const int savedRowIndex = sidebarRowCounter++;
+                ApplyPanelRow(*rowPanelPtr,
+                              (entry.folder == m_selectedProjectFolder && entry.query == m_projectSearchQuery && entry.type == m_projectTypeFilter) || (m_sidebarFocused && savedRowIndex == m_sidebarFocusIndex),
+                              false);
+                auto& rowPanel = *rowPanelPtr;
+                folderList->AddChild(std::move(rowPanelPtr));
+                if (EDITOR_CONTEXT(editorResources))
+                {
+                    if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("saved-search-icon/" + entry.name, IconId{"editor.icon.glyph.search"}, {16.0f, 16.0f}, IconState::Normal))
+                    {
+                        place(*icon, 2.0f, 0.0f, 16.0f, 16.0f);
+                        rowPanel.AddChild(std::move(icon));
+                    }
+                }
+                labelH(rowPanel, "saved-search-name/" + entry.name, ellipsized(entry.name, sidebar - 2 * gap - 24.0f), 20.0f, 0.0f, sidebar - 2 * gap - 24.0f, treeRow);
+                rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, entry](UI::UIEvent& event)
+                                          {
                 if (BrowserSeconds() - m_lastContextMenuAt < 0.3)
                     return;
                 for (auto* element = event.target; element != nullptr; element = element->GetParent())
-                    if (element == rowPanelPtr)
+                    if (element == event.currentTarget)
                     {
                         m_contextSavedSearchIndex = -1;
                         m_contextItem.reset();
@@ -5439,22 +5574,19 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                             RebuildProjectAssetPresentation(
                                 BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
                         return;
-                    }
-            });
-            rowPanel.AddEventListener(UI::UIEventType::ContextMenu, [this, i](UI::UIEvent& event) {
+                    } });
+                rowPanel.AddEventListener(UI::UIEventType::ContextMenu, [this, i](UI::UIEvent& event)
+                                          {
                 OpenSavedSearchContextMenu(static_cast<int>(i), {event.position.x, event.position.y});
-                event.StopPropagation();
-            });
-            folderY += treeRow + gap;
+                event.StopPropagation(); });
+                folderY += treeRow + gap;
+            }
         }
-    }
-    if (!m_favoriteFolders.empty() || !m_savedSearches.empty())
-        folderY += 15.0f;
-    addFolder(addFolder, m_projectFolderTree, 0);
-    folderList->SetContentExtent({sidebar, folderY});
-    root->AddChild(std::move(folderList));
-    {
-        auto& splitter = AddPanelSplitter(*root, "sidebar-splitter", sidebar - 2.0f, 0.0f, 8.0f, height);
+        if (!m_favoriteFolders.empty() || !m_savedSearches.empty())
+            folderY += 15.0f;
+        addFolder(addFolder, m_projectFolderTree, 0);
+        folderList->SetContentExtent({sidebar, folderY});
+        auto& splitter = *view.splitter;
         splitter.AddEventListener(UI::UIEventType::PointerDown, [this, sidebar](UI::UIEvent& event) {
             m_splitterDragging = true;
             m_splitterStartX = event.position.x;
@@ -5477,118 +5609,41 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         });
     }
 
-    } // two-column sidebar
-    const float left = sidebar + gap;
-    // Project browser toolbar order: the create button, then the search field, then the
-    // filter dropdowns. Creation kinds live behind the create menu.
-    constexpr float kCreateButtonWidth = 28.0f;
-    constexpr float kTypeFilterWidth = 28.0f;
-    constexpr float kSaveSearchButtonWidth = 28.0f;
-    constexpr float kLabelFilterWidth = 28.0f;
-    const float toolbarY = gap;
-    const bool searchingNow =
-        !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-        !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
-    auto& createButton = button(*root, "create-menu", "", left, toolbarY, kCreateButtonWidth, row,
-        [this, left, toolbarY, row, gap] {
-            if (m_contextMenuKind == ContextMenuKind::Create)
-                CloseContextMenu();
-            else
-                OpenCreateContextMenu({left, toolbarY + row + gap});
-        }, m_contextMenuKind == ContextMenuKind::Create);
-    createButton.AddClass("editor-inspector-foldout-button");
-    createButton.SetTooltip("Create");
-    if (EDITOR_CONTEXT(editorResources))
-    {
-        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                "create-menu-icon", IconId{GlyphPlus.value}, {16.0f, 16.0f}, IconState::Normal))
+    ApplyPanelControl(*view.create, m_contextMenuKind == ContextMenuKind::Create);
+    view.create->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent& event)
+                                  {
+        if (m_contextMenuKind == ContextMenuKind::Create)
+            CloseContextMenu();
+        else
         {
-            place(*icon, (kCreateButtonWidth - 16.0f) * 0.5f, (row - 16.0f) * 0.5f, 16.0f, 16.0f);
-            createButton.AddChild(std::move(icon));
-        }
-    }
-    const float pasteX = left + contentWidth;
-    const float saveSearchWidth = m_twoColumnLayout ? kSaveSearchButtonWidth : 0.0f;
-    const float saveSearchX = pasteX - saveSearchWidth;
-    const float labelFilterX = (m_twoColumnLayout ? saveSearchX - gap : pasteX) - kLabelFilterWidth;
-    const float typeFilterX = labelFilterX - gap - kTypeFilterWidth;
-    const float searchAvailable = (std::max)(65.0f, typeFilterX - gap - (left + kCreateButtonWidth + gap));
-    // The search box is the toolbar's flexible slot: it grows with the window up to a
-    // readable width instead of staying a fixed narrow field beside a large gap.
-    constexpr float kSearchMaxWidth = 420.0f;
-    const float searchWidth = (std::min)(kSearchMaxWidth, searchAvailable);
-    const float searchX = typeFilterX - gap - searchWidth;
-    auto& searchField = textField("search", m_projectSearchQuery, "Search assets", searchX, toolbarY,
-        searchWidth, [this](std::string_view text) {
-            m_searchWasSearching = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-        !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
+            const auto anchor = BrowserMenuAnchor(event);
+            OpenCreateContextMenu({anchor.x, anchor.y});
+        } });
+    auto& searchField = *view.search;
+    BindBrowserField(searchField, m_projectSearchQuery, "Search assets", false, [this, searchingNow](std::string_view text)
+                     {
+        m_searchWasSearching = searchingNow;
             m_sidebarFocused = false;
             m_projectSearchQuery = text;
             m_gridOffset = 0;
-            m_searchApplyDeadline = BrowserSeconds() + 0.25;
-        }, false, 18.0f);
+            m_searchApplyDeadline = BrowserSeconds() + 0.25; });
     searchField.SetIdentity(0x51c5ea7c4001f002ull);
-    if (EDITOR_CONTEXT(editorResources) && searchWidth > 24.0f)
-    {
-        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                "search-icon", IconId{GlyphSearch.value}, {14.0f, 14.0f}, IconState::Normal))
-        {
-            icon->SetInteractive(false);
-            place(*icon, searchX + 4.0f, toolbarY + (row - 14.0f) * 0.5f, 14.0f, 14.0f);
-            root->AddChild(std::move(icon));
-        }
-    }
     if (m_focusSearchRequested)
     {
         (void)searchField.BeginEdit(true);
         searchField.SetFocused(true);
         m_focusSearchRequested = false;
     }
-    if (!m_projectSearchQuery.empty() && searchWidth > 24.0f)
-    {
-        auto& clearSearchButton = button(*root, "clear-search", "",
-            searchX + searchWidth - 20.0f, toolbarY, 18.0f, row,
-            [this] {
+    view.clearSearch->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&)
+                                       {
                 m_projectSearchQuery.clear();
                 RefreshParsedSearch();
                 RestoreBrowseLocationAfterSearchClear();
                 m_gridOffset = 0;
-                RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
-            });
-        clearSearchButton.AddClass("editor-inspector-foldout-button");
-        clearSearchButton.SetTooltip("Clear Search");
-        if (EDITOR_CONTEXT(editorResources))
-        {
-            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    "clear-search-icon", IconId{"editor.icon.glyph.close"}, {14.0f, 14.0f}, IconState::Normal))
-            {
-                place(*icon, 2.0f, (row - 14.0f) * 0.5f, 14.0f, 14.0f);
-                clearSearchButton.AddChild(std::move(icon));
-            }
-        }
-    }
-    if (m_twoColumnLayout)
-    {
-    auto& saveSearchButton = button(*root, "save-search", "", saveSearchX, toolbarY, kSaveSearchButtonWidth, row,
-        (!searchingNow)
-            ? nullptr
-            : std::function<void()>{[this] {
-                  RequestProjectBrowserTextDialog(ProjectBrowserTextDialogKind::CreateSavedSearch, "Save Search",
-                      ProjectBrowserAbsolutePathForResourcePath(m_projectAssetFolder, m_selectedProjectFolder),
-                      m_selectedProjectFolder, {}, "Saved Search");
-              }});
-    saveSearchButton.AddClass("editor-inspector-foldout-button");
-    saveSearchButton.SetTooltip("Save Search");
-    if (EDITOR_CONTEXT(editorResources))
-    {
-        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                "save-search-icon", IconId{GlyphBookmark.value}, {16.0f, 16.0f}, IconState::Normal))
-        {
-            place(*icon, (kSaveSearchButtonWidth - 16.0f) * 0.5f, (row - 16.0f) * 0.5f, 16.0f, 16.0f);
-            saveSearchButton.AddChild(std::move(icon));
-        }
-    }
-    }
+                RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange)); });
+    view.saveSearch->SetEnabled(searchingNow);
+    view.saveSearch->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&)
+                                      { RequestProjectBrowserTextDialog(ProjectBrowserTextDialogKind::CreateSavedSearch, "Save Search", ProjectBrowserAbsolutePathForResourcePath(m_projectAssetFolder, m_selectedProjectFolder), m_selectedProjectFolder, {}, "Saved Search"); });
     const auto rewriteSearchText = [this](const std::optional<AssetBrowserItemType>& newType,
         const std::optional<std::string>& newLabel) {
         auto parsed = ParseAssetSearchQuery(m_projectSearchQuery);
@@ -5611,9 +5666,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         m_gridOffset = 0;
         RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
     };
-    {
-        auto& typeButton = button(*root, "type-filter", "", typeFilterX, toolbarY, kTypeFilterWidth, row,
-            [this, rewriteSearchText, width, height, typeFilterX] {
+    view.typeFilter->AddEventListener(UI::UIEventType::Click, [this, rewriteSearchText, width, height](UI::UIEvent& event)
+                                      {
                 m_breadcrumbMenu.Clear();
                 for (const auto type : AssetBrowserItemTypeFilterOptions())
                 {
@@ -5624,22 +5678,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         },
                         type == m_projectTypeFilter);
                 }
-                m_breadcrumbMenu.ShowAt({typeFilterX, toolbarY + row},
-                    NLS::Maths::Rect{0.0f, 0.0f, width, height});
-            });
-        typeButton.AddClass("editor-flat-tool");
-        typeButton.SetTooltip("Search by Type");
-        if (EDITOR_CONTEXT(editorResources))
-        {
-            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    "type-filter-icon", IconId{"editor.icon.glyph.filter-type"}, {16.0f, 16.0f}, IconState::Normal))
-            {
-                place(*icon, (kTypeFilterWidth - 16.0f) * 0.5f, (row - 16.0f) * 0.5f, 16.0f, 16.0f);
-                typeButton.AddChild(std::move(icon));
-            }
-        }
-    }
-    {
+        m_breadcrumbMenu.ShowAt(BrowserMenuAnchor(event), {0.0f, 0.0f, width, height}); });
+    view.labelFilter->AddEventListener(UI::UIEventType::Click, [this, rewriteSearchText, width, height](UI::UIEvent& event)
+                                       {
         std::vector<std::string> labelNames;
         const auto& labelSourceItems = m_unfilteredCurrentFolderItems.empty()
             ? m_currentFolderItems
@@ -5649,8 +5690,6 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 if (std::find(labelNames.begin(), labelNames.end(), label) == labelNames.end())
                     labelNames.push_back(label);
         std::sort(labelNames.begin(), labelNames.end());
-        auto& labelButton = button(*root, "label-filter", "", labelFilterX, toolbarY, kLabelFilterWidth, row,
-            [this, rewriteSearchText, labelNames, width, height, labelFilterX] {
                 m_breadcrumbMenu.Clear();
                 m_breadcrumbMenu.AddItem("All Labels",
                     [this, rewriteSearchText] {
@@ -5671,40 +5710,31 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         },
                         name == m_labelFilter);
                 }
-                m_breadcrumbMenu.ShowAt({labelFilterX, toolbarY + row},
-                    NLS::Maths::Rect{0.0f, 0.0f, width, height});
-            });
-        labelButton.AddClass("editor-flat-tool");
-        labelButton.SetTooltip("Search by Label");
-        if (EDITOR_CONTEXT(editorResources))
+        m_breadcrumbMenu.ShowAt(BrowserMenuAnchor(event), {0.0f, 0.0f, width, height}); });
+
+    if (view.breadcrumbs->IsVisibleInHierarchy() && m_currentBreadcrumb.empty())
+    {
+        auto path = std::make_unique<UI::Label>("folder-path");
+        path->SetText(m_selectedProjectFolder);
+        path->AddClass("ab-fill");
+        view.breadcrumbs->AddChild(std::move(path));
+    }
+    else if (view.breadcrumbs->IsVisibleInHierarchy())
+    {
+        const float breadcrumbWidth = view.breadcrumbs->GetLayoutRect().width;
+        const auto crumb = [&](std::string id, std::string text, float textWidth, bool selected = false) -> UI::Button&
         {
-            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    "label-filter-icon", IconId{"editor.icon.glyph.filter-label"}, {16.0f, 16.0f}, IconState::Normal))
-            {
-                place(*icon, (kLabelFilterWidth - 16.0f) * 0.5f, (row - 16.0f) * 0.5f, 16.0f, 16.0f);
-                labelButton.AddChild(std::move(icon));
-            }
-        }
-    }
-    // Breadcrumb bar: one button per path segment of the selected folder.
-    // m_currentBreadcrumb is rebuilt on every folder selection; clicking a
-    // segment navigates to that ancestor folder.
-    const float breadcrumbY = row + 2 * gap;
-    if (searchingNow)
-    {
-        // Range bar replaces the breadcrumb while searching.
-    }
-    else if (!m_twoColumnLayout)
-    {
-        // Single-column tree replaces the breadcrumb.
-    }
-    else if (m_currentBreadcrumb.empty())
-    {
-        label(*root, "folder-path", m_selectedProjectFolder, left, breadcrumbY, contentWidth);
-    }
-    else
-    {
-        float crumbX = left;
+            auto control = std::make_unique<UI::Button>(std::move(id));
+            control->SetText(std::move(text));
+            control->AddClass("editor-inspector-foldout-button");
+            ApplyPanelControl(*control, selected);
+            UI::UILayoutParams layout;
+            layout.size.x = textWidth;
+            layout.flexShrink = 1;
+            layout.clipChildren = true;
+            control->SetLayout(layout);
+            return static_cast<UI::Button&>(view.breadcrumbs->AddChild(std::move(control)));
+        };
         const float bodyPixelSize = (std::max)(1.0f, GetEditorMetrics().bodyFontSize);
         const float separatorWidth = 16.0f;
         const float ellipsisWidth = 28.0f;
@@ -5749,7 +5779,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
 
         size_t firstVisible = 0;
         bool collapsed = false;
-        if (totalWidth > contentWidth && m_currentBreadcrumb.size() > 2u)
+        if (totalWidth > breadcrumbWidth && m_currentBreadcrumb.size() > 2u)
         {
             collapsed = true;
             float tailWidth = crumbWidths[0] + separatorWidth + ellipsisWidth + separatorWidth;
@@ -5757,7 +5787,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             while (firstVisible > 1u)
             {
                 const float nextWidth = crumbWidths[firstVisible - 1u] + separatorWidth;
-                if (tailWidth + nextWidth > contentWidth)
+                if (tailWidth + nextWidth > breadcrumbWidth)
                     break;
                 tailWidth += nextWidth;
                 --firstVisible;
@@ -5769,7 +5799,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         const auto drawSeparator = [&](size_t segmentIndex) {
             auto separatorPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel,
                 "breadcrumb-sep-area/" + std::to_string(segmentIndex));
-            place(*separatorPanelPtr, crumbX, breadcrumbY, 16.0f, row);
+            separatorPanelPtr->AddClass("ab-separator");
             separatorPanelPtr->SetInteractive(true);
             auto& separatorPanel = *separatorPanelPtr;
             std::unique_ptr<UI::UIElement> arrow;
@@ -5783,30 +5813,25 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 arrow = std::make_unique<UI::DisclosureArrow>(
                     "breadcrumb-sep/" + std::to_string(segmentIndex), UI::DisclosureArrowDirection::Right);
             arrow->AddClass("editor-disclosure-arrow");
-            place(*arrow, 0.0f, (row - 16.0f) * 0.5f, 16.0f, 16.0f);
+            arrow->AddClass("ab-icon");
             separatorPanel.AddChild(std::move(arrow));
             const auto segmentPath = m_currentBreadcrumb[segmentIndex].projectRelativePath;
             separatorPanel.AddEventListener(UI::UIEventType::PointerUp, [this, segmentPath, showChildrenMenu](UI::UIEvent& event) {
                 showChildrenMenu(segmentPath, event.position);
                 event.StopPropagation();
             });
-            root->AddChild(std::move(separatorPanelPtr));
-            crumbX += separatorWidth;
+            view.breadcrumbs->AddChild(std::move(separatorPanelPtr));
         };
         const auto drawSegment = [&](size_t segmentIndex) {
             const auto& segment = m_currentBreadcrumb[segmentIndex];
-            auto& crumbButton = button(*root, "breadcrumb/" + segment.projectRelativePath, segment.displayName,
-                crumbX, breadcrumbY, crumbWidths[segmentIndex], row,
-                [this, path = segment.projectRelativePath] {
+            auto& crumbButton = crumb("breadcrumb/" + segment.projectRelativePath, segment.displayName, crumbWidths[segmentIndex], segment.projectRelativePath == m_selectedProjectFolder);
+            crumbButton.AddEventListener(UI::UIEventType::Click, [this, path = segment.projectRelativePath](UI::UIEvent&)
+                                         {
                     m_gridOffset = 0;
                     m_contextItem.reset();
-                    SelectProjectFolder(path);
-                },
-                segment.projectRelativePath == m_selectedProjectFolder);
-            crumbButton.AddClass("editor-inspector-foldout-button");
+                    SelectProjectFolder(path); });
             if (segmentIndex + 1u == m_currentBreadcrumb.size())
                 crumbButton.AddClass("editor-breadcrumb-current");
-            crumbX += crumbWidths[segmentIndex];
         };
 
         const size_t visibleEnd = m_currentBreadcrumb.size();
@@ -5842,9 +5867,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         {
             drawSegment(0);
             drawSeparator(0);
-            auto& ellipsisButton = button(*root, "breadcrumb-overflow", "...",
-                crumbX, breadcrumbY, ellipsisWidth, row,
-                [this, width, height, firstVisible, left] {
+            auto& overflow = crumb("breadcrumb-overflow", "...", ellipsisWidth);
+            overflow.AddEventListener(UI::UIEventType::Click, [this, width, height, firstVisible](UI::UIEvent& event)
+                                      {
                     m_breadcrumbMenu.Clear();
                     for (size_t i = 1; i < firstVisible; ++i)
                     {
@@ -5855,10 +5880,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                             SelectProjectFolder(path);
                         });
                     }
-                    m_breadcrumbMenu.ShowAt({left, breadcrumbY + row}, NLS::Maths::Rect{0.0f, 0.0f, width, height});
-                });
-            ellipsisButton.AddClass("editor-inspector-foldout-button");
-            crumbX += ellipsisWidth;
+                m_breadcrumbMenu.ShowAt(BrowserMenuAnchor(event), {0.0f, 0.0f, width, height}); });
             drawSeparator(firstVisible - 1u);
             for (size_t i = firstVisible; i < visibleEnd; ++i)
             {
@@ -5871,7 +5893,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     }
     if (searchingNow)
     {
-        const auto applyScope = [this](AssetBrowserSearchScope scope) {
+        const auto applyScope = [this](AssetBrowserSearchScope scope)
+        {
             if (m_searchScope == scope)
                 return;
             m_searchScope = scope;
@@ -5880,174 +5903,60 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             m_gridOffset = 0;
             RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
         };
-        const std::array<std::pair<const char*, AssetBrowserSearchScope>, 4> scopeChoices{{
-            {"All", AssetBrowserSearchScope::All},
-            {"In Packages", AssetBrowserSearchScope::Packages},
-            {"In Assets", AssetBrowserSearchScope::AllAssets},
-            {"Selected Folder", AssetBrowserSearchScope::CurrentFolder},
-        }};
-        const float scopeBodySize = (std::max)(1.0f, GetEditorMetrics().bodyFontSize);
-        float searchLabelW = UI::MeasureTextWidth("Search:", static_cast<uint16_t>(scopeBodySize));
-        if (searchLabelW <= 0.0f)
-            searchLabelW = 7.0f * scopeBodySize * 0.62f;
-        auto scopeLabel = std::make_unique<UI::Label>("search-scope-label");
-        scopeLabel->SetText("Search:");
-        scopeLabel->AddClass("editor-breadcrumb-current");
-        place(*scopeLabel, left, breadcrumbY, searchLabelW + 7.0f, row);
-        root->AddChild(std::move(scopeLabel));
-        const float scopeX = left + searchLabelW + 7.0f;
-        if (contentWidth > 450.0f)
+        constexpr std::array scopes{AssetBrowserSearchScope::All, AssetBrowserSearchScope::Packages, AssetBrowserSearchScope::AllAssets, AssetBrowserSearchScope::CurrentFolder};
+        UI::DropdownOptions scopeOptions;
+        for (size_t i = 0; i < scopes.size(); ++i)
         {
-            float buttonX = scopeX;
-            for (const auto& [text, scope] : scopeChoices)
-            {
-                float measured = UI::MeasureTextWidth(text, static_cast<uint16_t>(scopeBodySize));
-                if (measured <= 0.0f)
-                    measured = static_cast<float>(std::string_view(text).size()) * scopeBodySize * 0.62f;
-                const float buttonW = measured + 14.0f;
-                auto& scopeButton = button(*root, std::string("search-scope/") + text, text,
-                    buttonX, breadcrumbY, buttonW, row,
-                    [this, applyScope, scope] { applyScope(scope); },
-                    m_searchScope == scope);
-                scopeButton.AddClass("editor-flat-tool");
-                buttonX += buttonW + 10.0f;
-            }
+            auto& choice = *view.scopeButtons[i];
+            const auto scope = scopes[i];
+            const bool selected = m_searchScope == scope;
+            ApplyPanelControl(choice, selected);
+            choice.AddEventListener(UI::UIEventType::Click, [applyScope, scope](UI::UIEvent&)
+                                    { applyScope(scope); });
+            scopeOptions.items.push_back(choice.GetText());
+            if (selected)
+                scopeOptions.selected = static_cast<int32_t>(i);
         }
-        else
-        {
-            auto scopeBox = std::make_unique<UI::Dropdown>("search-scope");
-            UI::DropdownOptions scopeOptions;
-            scopeOptions.items = {"All", "In Packages", "In Assets", "Current Folder"};
-            int32_t selectedScope = 3;
-            for (size_t i = 0; i < scopeChoices.size(); ++i)
-                if (scopeChoices[i].second == m_searchScope)
-                    selectedScope = static_cast<int32_t>(i);
-            scopeOptions.selected = selectedScope;
-            scopeOptions.visibleRowCount = 4;
-            (void)scopeBox->Synchronize(scopeOptions);
-            place(*scopeBox, scopeX, breadcrumbY, (std::min)(180.0f, contentWidth), row);
-            scopeBox->AddClass("editor-flat-tool");
-            scopeBox->AddEventListener(UI::UIEventType::ValueChanged, [this, applyScope, scopeChoices](UI::UIEvent& event) {
-                const auto selected = static_cast<const UI::Dropdown&>(*event.target).GetSelected();
-                if (selected >= 0 && static_cast<size_t>(selected) < scopeChoices.size())
-                    applyScope(scopeChoices[static_cast<size_t>(selected)].second);
-            });
-            root->AddChild(std::move(scopeBox));
-        }
+        scopeOptions.visibleRowCount = static_cast<int32_t>(scopes.size());
+        (void)view.scopeDropdown->Synchronize(scopeOptions);
+        view.scopeDropdown->AddEventListener(UI::UIEventType::ValueChanged, [applyScope, scopes](UI::UIEvent& event)
+                                             {
+            const auto selected = static_cast<const UI::Dropdown&>(*event.target).GetSelected();
+            if (selected >= 0 && static_cast<size_t>(selected) < scopes.size())
+                applyScope(scopes[static_cast<size_t>(selected)]); });
     }
-    if (m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None)
+    if (editingName)
     {
-        const bool rename = false;
-        auto& buffer = rename ? m_projectBrowserInlineRename.buffer : m_projectBrowserTextDialog.buffer;
-        const float editorY = 2 * row + 3 * gap;
-        textField("asset-name", buffer.data(), rename ? "Rename" : m_projectBrowserTextDialog.title,
-            left, editorY, contentWidth * 0.56f, [this, rename](std::string_view text) {
-                auto& destination = rename ? m_projectBrowserInlineRename.buffer : m_projectBrowserTextDialog.buffer;
+        BindBrowserField(*view.name, m_projectBrowserTextDialog.buffer.data(), m_projectBrowserTextDialog.title, true, [this](std::string_view text)
+                         {
+                auto& destination = m_projectBrowserTextDialog.buffer;
                 destination.fill(0);
-                std::copy_n(text.begin(), (std::min)(text.size(), destination.size() - 1u), destination.begin());
-            });
-        button(*root, "accept-name", "Apply", left + contentWidth * 0.58f, editorY, contentWidth * 0.19f, row, [this, rename] {
-            if (rename) (void)CommitInlineRenameProjectItem();
-            else if (CommitProjectBrowserTextDialog()) m_projectBrowserTextDialog = {};
-        });
-        button(*root, "cancel-name", "Cancel", left + contentWidth * 0.80f, editorY, contentWidth * 0.20f, row, [this] {
+                std::copy_n(text.begin(), (std::min)(text.size(), destination.size() - 1u), destination.begin()); });
+        view.acceptName->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&)
+                                          {
+            if (CommitProjectBrowserTextDialog())
+                m_projectBrowserTextDialog = {}; });
+        view.cancelName->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&)
+                                          {
             CancelInlineRenameProjectItem();
-            m_projectBrowserTextDialog = {};
-        });
+            m_projectBrowserTextDialog = {}; });
     }
-
-    float gridTop = 2 * row + 3 * gap;
-    if (m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None)
-        gridTop += row + gap;
-    // Bottom bar: selected path on the left, the icon-size slider on the right. The grid stops
-    // above it.
-    constexpr float kMinThumbnailSize = 16.0f;
-    constexpr float kMaxThumbnailSize = 96.0f;
-    constexpr float kBottomBarSliderWidth = 55.0f;
-    std::string bottomSelectedPath = m_selectedProjectFolder;
-    const AssetBrowserItem* bottomSelectedItem = nullptr;
-    if (m_selectedProjectItem.has_value())
-    {
-        for (const auto& display : m_projectDisplayItems)
-        {
-            if (AssetBrowserItemMatchesActionIdentity(display.item, *m_selectedProjectItem))
-            {
-                // The bottom bar shows the asset file path only; the sub-asset key is not part
-                // of it.
-                bottomSelectedItem = &display.item;
-                bottomSelectedPath = display.item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
-                        !display.item.sourceAssetPath.empty()
-                    ? display.item.sourceAssetPath
-                    : display.item.projectRelativePath;
-                break;
-            }
-        }
-    }
-    std::vector<std::string> bottomPathSegments;
-    {
-        std::string segment;
-        for (const char c : bottomSelectedPath + "/")
-        {
-            if (c == '/')
-            {
-                if (!segment.empty())
-                    bottomPathSegments.push_back(segment);
-                segment.clear();
-            }
-            else
-            {
-                segment += c;
-            }
-        }
-    }
-    const float bottomBodySize = (std::max)(1.0f, GetEditorMetrics().bodyFontSize);
-    const float bottomPathWidth = UI::MeasureTextWidth(bottomSelectedPath, static_cast<uint16_t>(bottomBodySize));
-    const bool bottomPathWrapped = searchingNow && bottomPathSegments.size() > 1u &&
-        bottomPathWidth > 0.0f && bottomPathWidth + 25.0f > contentWidth - kBottomBarSliderWidth - 16.0f;
-    const float bottomBarHeight = (!m_twoColumnLayout && !searchingNow)
-        ? 0.0f
-        : 17.0f * static_cast<float>(bottomPathWrapped ? bottomPathSegments.size() : 1u);
-    const float bottomBarY = (std::max)(gridTop, height - bottomBarHeight);
-    m_thumbnailSize = (std::clamp)(m_thumbnailSize, kMinThumbnailSize, kMaxThumbnailSize);
-    const float displaySize = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize);
-    const bool listMode = (!m_twoColumnLayout && !searchingNow) ||
-        ResolveAssetBrowserContentViewMode(m_thumbnailSize) == AssetBrowserContentViewMode::List;
-    const float gridHeight = (std::max)(0.0f, bottomBarY - gridTop);
-    auto grid = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "asset-grid");
-    place(*grid, left, gridTop, contentWidth, gridHeight);
-    grid->SetInteractive(true);
-    {
-        auto* gridPtr = grid.get();
-        grid->AddEventListener(UI::UIEventType::PointerUp, [this, gridPtr](UI::UIEvent& event) {
-            if (event.target != gridPtr)
-                return;
+    grid->AddEventListener(UI::UIEventType::PointerUp, [this](UI::UIEvent& event)
+                           {
+        if (event.target != event.currentTarget)
+            return;
             if (m_projectBrowserInlineRename.active)
                 (void)CommitInlineRenameProjectItem();
             EditorSelectionService::Get().Clear();
             m_selectedProjectItem.reset();
             m_selectionAnchor.reset();
-            CloseContextMenu();
-        });
-        grid->AddEventListener(UI::UIEventType::ContextMenu, [this](UI::UIEvent& event) {
+            CloseContextMenu(); });
+    grid->AddEventListener(UI::UIEventType::ContextMenu, [this](UI::UIEvent& event)
+                           {
             OpenBackgroundContextMenu({event.position.x, event.position.y});
-            event.StopPropagation();
-        });
-    }
-    const float gridLabelHeight = AssetBrowserGridLabelHeight(GetEditorMetrics().bodyFontSize);
-    AssetBrowserGridLayout gridLayout = ComputeAssetBrowserGridLayout(
-        contentWidth, displaySize, m_projectDisplayItems.size(), gridLabelHeight);
-    if (gridLayout.contentHeight > gridHeight)
-    {
-        gridLayout = ComputeAssetBrowserGridLayout(
-            (std::max)(0.0f, contentWidth - 16.0f), displaySize, m_projectDisplayItems.size(), gridLabelHeight);
-    }
+            event.StopPropagation(); });
     const float tileWidth = listMode ? contentWidth : gridLayout.cellWidth;
-    // List rows are one toolbar-height line of body text; the previous 20px row clipped
-    // descenders once the label font grew.
-    const float listRowHeight = std::round(
-        (std::max)(1.0f, GetEditorMetrics().bodyFontSize) + 10.0f);
     const float tileHeight = listMode ? listRowHeight : gridLayout.cellHeight;
-    const float gridPitchX = listMode ? tileWidth : tileWidth + gridLayout.horizontalSpacing;
     const float gridPitchY = listMode ? tileHeight : tileHeight + gridLayout.verticalSpacing;
     const size_t columns = listMode ? size_t{1} : gridLayout.columns;
     m_gridColumns = columns;
@@ -6089,107 +5998,13 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         ? static_cast<size_t>(m_gridOffset / tileHeight)
         : static_cast<size_t>((std::max)(0.0f, m_gridOffset - gridLayout.margin) / gridPitchY);
     const size_t limit = (std::min)(rows, first + static_cast<size_t>(std::ceil(gridHeight / gridPitchY)) + 1u);
-    if (listMode)
-    {
-        for (const auto& segment : ResolveAssetBrowserVisibleListGroupSegments(
-                 m_projectDisplayItems, first, limit))
-        {
-            if (segment.range.count == 0u)
-                continue;
-            auto background = std::make_unique<UI::UIElement>(UI::UIElementType::Panel,
-                "subasset-list-bg/" + std::to_string(segment.range.begin));
-            background->SetInteractive(false);
-            UI::UIStyle style = background->GetStyle();
-            style.backgroundColor = { 0.30f, 0.32f, 0.37f, 0.45f };
-            style.borderWidth = 0.0f;
-            style.cornerRadius = segment.trueSegmentStart && segment.trueSegmentEnd ? 4.0f : 0.0f;
-            background->SetStyle(style);
-            place(*background, 0.0f,
-                static_cast<float>(segment.range.begin) * tileHeight - m_gridOffset,
-                contentWidth,
-                static_cast<float>(segment.range.count) * tileHeight - gap);
-            grid->AddChild(std::move(background));
-        }
-    }
     if (!listMode && !searchingNow)
     {
-        // Each row draws one slate strip over its sub-asset cells. The left end is a pointed
-        // notch, the right end stays square while the group continues on the next row and is
-        // rounded where the group ends. One convex polygon per run keeps the
-        // strip seamless; the pieces of a tiled texture would show joins.
-        constexpr float kStripSourceHeight = 128.0f;
-        constexpr float kStripNotchDepth = 22.0f;
-        constexpr float kStripShrinkY = 4.0f;
-        const NLS::Maths::Color stripColor {0.333f, 0.333f, 0.333f, 1.0f};
         for (size_t rowIndex = first; rowIndex < limit; ++rowIndex)
         {
-            size_t column = 0;
-            while (column < columns)
-            {
-                const size_t runStart = rowIndex * columns + column;
-                if (runStart >= m_projectDisplayItems.size() || !m_projectDisplayItems[runStart].subAsset)
-                {
-                    ++column;
-                    continue;
-                }
-                size_t runEnd = runStart + 1;
-                while (runEnd < m_projectDisplayItems.size() && runEnd / columns == rowIndex &&
-                    m_projectDisplayItems[runEnd].subAsset &&
-                    m_projectDisplayItems[runEnd].groupId == m_projectDisplayItems[runStart].groupId)
-                {
-                    ++runEnd;
-                }
-                const auto startRect = AssetBrowserGridLayoutCellRect(gridLayout, runStart, m_gridOffset);
-                const auto endRect = AssetBrowserGridLayoutCellRect(gridLayout, runEnd - 1u, m_gridOffset);
-                const float cellWidth = startRect.max.x - startRect.min.x;
-                const float fraction = cellWidth / kStripSourceHeight;
-                const float pieceH = cellWidth - 8.0f + 9.0f * fraction - 1.0f;
-                const float stripY = startRect.min.y + kStripShrinkY;
-                const bool startIsOnFirstColumn = runStart % columns == 0;
-                const float adjustStart = startIsOnFirstColumn
-                    ? 18.0f * fraction
-                    : gridLayout.horizontalSpacing + 10.0f * fraction;
-                const bool endIsOnLastColumn = (runEnd - 1u) % columns == columns - 1u;
-                const bool continued = endIsOnLastColumn &&
-                    runEnd < m_projectDisplayItems.size() &&
-                    m_projectDisplayItems[runEnd].subAsset &&
-                    m_projectDisplayItems[runEnd].groupId == m_projectDisplayItems[runStart].groupId;
-                const float extendEnd = (continued || endIsOnLastColumn)
-                    ? 16.0f * fraction
-                    : 8.0f * fraction;
-                const float left = startRect.min.x - adjustStart;
-                const float right = endRect.max.x + extendEnd;
-                const float top = stripY;
-                const float bottom = stripY + pieceH;
-                const float middleY = (top + bottom) * 0.5f;
-                const float notchX = left + kStripNotchDepth * fraction;
-                const float capRadius = pieceH * 0.5f;
-
-                std::vector<NLS::Maths::Vector2> outline;
-                outline.reserve(24u);
-                outline.push_back({notchX, top});
-                outline.push_back({right - capRadius, top});
-                for (uint32_t step = 1u; step < 8u; ++step)
-                {
-                    const float angle = -1.5707963f + 3.1415926f * static_cast<float>(step) / 8.0f;
-                    outline.push_back({
-                        right - capRadius + std::cos(angle) * capRadius,
-                        middleY + std::sin(angle) * capRadius});
-                }
-                outline.push_back({right - capRadius, bottom});
-                outline.push_back({notchX, bottom});
-                outline.push_back({left, middleY});
-
-                auto strip = std::make_unique<UI::Shape>("subasset-group-bg/" + std::to_string(runStart));
-                strip->SetInteractive(false);
-                strip->AddShapePolygon(outline, stripColor);
-                place(*strip, 0.0f, 0.0f, contentWidth, gridHeight);
-                grid->AddChild(std::move(strip));
-
-                column = runEnd % columns;
-                if (column == 0)
-                    break;
-            }
+            const auto segments = ResolveAssetBrowserGridRowGroupSegments(m_projectDisplayItems, rowIndex * columns, columns);
+            for (const auto& segment : segments)
+                view.AddSubAssetStrip(gridLayout, segment, m_gridOffset, *styles);
         }
     }
 
@@ -6199,7 +6014,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         {
             const auto& display = m_projectDisplayItems[y * columns + x];
             const auto& item = display.item;
+            const size_t itemIndex = y * columns + x;
             const std::string id = item.projectRelativePath + "#" + item.subAssetKey;
+            const bool selected = IsProjectGridItemSelected(item);
             const float subIndent = display.subAsset ? 8.0f : 0.0f;
             const float listIconX = display.subAsset ? 28.0f
                 : (ShouldShowAssetBrowserSubAssetDisclosure(display) ? 24.0f : 13.0f);
@@ -6231,16 +6048,54 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             place(*cardPanelPtr, xPos, yPos,
                 listMode ? tileWidth - gap : tileWidth,
                 listMode ? tileHeight - gap : tileHeight);
+            if (!listMode)
+            {
+                auto cardLayout = cardPanelPtr->GetLayout();
+                cardLayout.clipChildren = false;
+                cardPanelPtr->SetLayout(cardLayout);
+            }
             cardPanelPtr->SetInteractive(true);
-            ApplyPanelRow(*cardPanelPtr, IsProjectGridItemSelected(item),
-                m_assetBrowserDragging && item.kind == AssetBrowserItemKind::Folder &&
-                    item.projectRelativePath == m_dropTargetFolderPath);
+            ApplyPanelRow(*cardPanelPtr, selected && listMode, m_assetBrowserDragging && item.kind == AssetBrowserItemKind::Folder && item.projectRelativePath == m_dropTargetFolderPath);
             auto& card = *cardPanelPtr;
+            const bool onStrip = display.subAsset && !searchingNow && !listMode;
+            const float previewInset = onStrip ? 8.0f : 0.0f;
+            const float previewSize = displaySize - 2.0f * previewInset;
+            const float previewRadius = onStrip ? std::round(5.0f * previewSize / kMaxThumbnailSize) : 0.0f;
+            if (selected && !listMode)
+            {
+                auto highlight = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "preview-selection/" + id);
+                highlight->AddClass("ab-preview-selected");
+                highlight->SetInteractive(false);
+                highlight->SetCornerRadius(previewRadius);
+                place(*highlight, previewInset, previewInset, previewSize, previewSize);
+                card.AddChild(std::move(highlight));
+            }
+            float subAssetPreviewAlpha = 1.0f;
             {
                 std::string fadeKey;
-                if (display.subAsset)
+                if (display.subAsset && !listMode)
                 {
                     fadeKey = item.sourceAssetPath.empty() ? item.projectRelativePath : item.sourceAssetPath;
+                    const auto fadeFound = m_groupFadeStart.find(fadeKey);
+                    if (fadeFound != m_groupFadeStart.end())
+                    {
+                        size_t siblingBegin = itemIndex;
+                        while (siblingBegin > 0u && m_projectDisplayItems[siblingBegin - 1u].subAsset && m_projectDisplayItems[siblingBegin - 1u].groupId == display.groupId)
+                        {
+                            --siblingBegin;
+                        }
+                        size_t siblingEnd = itemIndex + 1u;
+                        while (siblingEnd < m_projectDisplayItems.size() && m_projectDisplayItems[siblingEnd].subAsset && m_projectDisplayItems[siblingEnd].groupId == display.groupId)
+                        {
+                            ++siblingEnd;
+                        }
+                        const size_t siblingCount = siblingEnd - siblingBegin;
+                        const double firstToLastDuration = (std::min)(0.5, siblingCount * 0.03);
+                        const double stagger = siblingCount > 1u ? firstToLastDuration / static_cast<double>(siblingCount - 1u) : 0.0;
+                        const double age = BrowserSeconds() - fadeFound->second;
+                        const double itemAge = age - stagger * static_cast<double>(itemIndex - siblingBegin);
+                        subAssetPreviewAlpha = static_cast<float>((std::clamp)(itemAge / 0.3, 0.0, 1.0));
+                    }
                 }
                 else if (singleTreeList)
                 {
@@ -6249,14 +6104,15 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     if (slash != std::string::npos)
                         fadeKey = normalizedPath.substr(0, slash);
                 }
-                const auto fadeFound = fadeKey.empty()
-                    ? m_groupFadeStart.end()
-                    : m_groupFadeStart.find(fadeKey);
-                if (fadeFound != m_groupFadeStart.end())
+                if (!display.subAsset && !fadeKey.empty())
                 {
-                    const double age = BrowserSeconds() - fadeFound->second;
-                    if (age < 0.18)
-                        card.SetOpacity(static_cast<float>((std::max)(0.0, age) / 0.18));
+                    const auto fadeFound = m_groupFadeStart.find(fadeKey);
+                    if (fadeFound != m_groupFadeStart.end())
+                    {
+                        const double age = BrowserSeconds() - fadeFound->second;
+                        if (age < 0.18)
+                            card.SetOpacity(static_cast<float>((std::max)(0.0, age) / 0.18));
+                    }
                 }
             }
             if (!m_pingedProjectPath.empty() &&
@@ -6373,7 +6229,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_dropTargetFolderPath = ResolveAssetBrowserDropFolderPath(event.position.x, event.position.y);
                 event.StopPropagation();
             });
-            card.AddEventListener(UI::UIEventType::PointerUp, [this, item, id, display, left, gridTop, xPos, yPos, tileWidth, tileHeight, listMode, subIndent, treeIndent, singleTreeList, listLabelX, gridLabelHeight](UI::UIEvent& event) {
+            card.AddEventListener(UI::UIEventType::PointerUp, [this, item, id, tileHeight, listMode, treeIndent, singleTreeList, listLabelX, gridLabelHeight](UI::UIEvent& event)
+                                  {
                 const bool wasDragging = m_assetBrowserDragging && !m_dragSourceItems.empty() &&
                     BuildAssetBrowserActionIdentity(item) == BuildAssetBrowserActionIdentity(m_dragSourceItems.front());
                 if (wasDragging)
@@ -6407,10 +6264,11 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 {
                     // Click activation (the card is a plain panel, so selection,
                     // double-click open and slow-second-click rename live here).
-                    const float localX = event.position.x - (left + xPos);
-                    const float localY = event.position.y - (gridTop + yPos);
-                    const bool inside = localX >= 0.0f && localX < tileWidth - gap &&
-                        localY >= 0.0f && localY < tileHeight - gap;
+                    const auto bounds = BrowserPanelBounds(*event.currentTarget);
+                    const float localX = event.position.x - bounds.x;
+                    const float localY = event.position.y - bounds.y;
+                    const bool inside = localX >= 0.0f && localX < bounds.width &&
+                        localY >= 0.0f && localY < bounds.height;
                     if (inside)
                     {
                         if (m_projectBrowserInlineRename.active &&
@@ -6458,8 +6316,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
                 m_assetBrowserDragging = false;
-                m_dragCopyMode = false;
-            });
+                m_dragCopyMode = false; });
             card.AddEventListener(UI::UIEventType::PointerCancel, [this](UI::UIEvent&) {
                 m_pressedDragItem.reset();
                 m_dragSourceItems.clear();
@@ -6467,197 +6324,6 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_assetBrowserDragging = false;
                 m_dragCopyMode = false;
             });
-            float gridLabelX = 0.0f;
-            const bool isRenameTarget = m_projectBrowserInlineRename.active &&
-                item.projectRelativePath == m_projectBrowserInlineRename.sourceProjectRelativePath &&
-                item.kind == m_projectBrowserInlineRename.kind;
-            const auto placeRenameField = [&](float fieldX, float fieldY, float fieldW, float fieldH) {
-                auto field = std::make_unique<UI::TextField>("rename-field");
-                UI::TextFieldOptions fieldOptions;
-                fieldOptions.filter.maxLengthBytes = 255;
-                fieldOptions.filter.allowedCharacters = FILENAMES_CHARS;
-                fieldOptions.commitMode = UI::ETextFieldCommitMode::Continuous;
-                const std::string currentText(m_projectBrowserInlineRename.buffer.data());
-                field->Synchronize(currentText, fieldOptions);
-                ApplyPanelSearchField(*field);
-                field->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
-                    const auto text = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
-                    auto& buffer = m_projectBrowserInlineRename.buffer;
-                    buffer.fill(0);
-                    std::copy_n(text.begin(), (std::min)(text.size(), buffer.size() - 1u), buffer.begin());
-                });
-                place(*field, fieldX, fieldY, fieldW, fieldH);
-                auto* fieldPtr = field.get();
-                card.AddChild(std::move(field));
-                if (m_projectBrowserInlineRename.focusRequested)
-                {
-                    (void)fieldPtr->BeginEdit(true);
-                    fieldPtr->SetFocused(true);
-                    m_projectBrowserInlineRename.focusRequested = false;
-                }
-            };
-            if (listMode)
-            {
-                // The list row spans the whole card, so the label gets every pixel up to
-                // the VCS badge instead of a fixed fraction of the content width.
-                const float listLabelW = (std::max)(0.0f,
-                    (tileWidth - gap) - listLabelX - treeIndent - 26.0f);
-                if (isRenameTarget)
-                {
-                    placeRenameField(listLabelX + treeIndent, 0.0f,
-                        (std::max)(0.0f, listLabelW - subIndent), tileHeight - gap);
-                }
-                else
-                {
-                    const float listCardHeight = tileHeight - gap;
-                    const float listTextHeight = (std::min)(listCardHeight, listRowHeight);
-                    label(card, "name/" + id, ellipsized(item.displayName, listLabelW - subIndent),
-                        listLabelX + treeIndent, std::round((listCardHeight - listTextHeight) * 0.5f),
-                        (std::max)(0.0f, listLabelW - subIndent));
-                }
-            }
-            else
-            {
-                float measured = UI::MeasureTextWidth(m_projectBrowserInlineRename.active && isRenameTarget
-                        ? std::string(m_projectBrowserInlineRename.buffer.data())
-                        : item.displayName,
-                    static_cast<uint16_t>((std::max)(1.0f, GetEditorMetrics().bodyFontSize)));
-                if (measured <= 0.0f)
-                    measured = static_cast<float>(item.displayName.size()) * 8.0f;
-                const float labelW = (std::min)(tileWidth - 2 * gap, measured + 4.0f);
-                gridLabelX = (std::max)(gap, (tileWidth - gap - labelW) * 0.5f);
-                const float labelY = tileHeight - gridLabelHeight;
-                if (isRenameTarget)
-                {
-                    placeRenameField(gridLabelX - 4.0f, labelY, labelW + 8.0f, gridLabelHeight);
-                }
-                else
-                {
-                    labelH(card, "name/" + id, ellipsized(item.displayName, labelW),
-                        gridLabelX, labelY, labelW, gridLabelHeight);
-                }
-            }
-            if (singleTreeList && item.kind == AssetBrowserItemKind::Folder)
-            {
-                auto folderDisclosePtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "folder-disclose/" + id);
-                place(*folderDisclosePtr, treeIndent, std::round((tileHeight - gap - 16.0f) * 0.5f), 20, 16);
-                folderDisclosePtr->SetInteractive(true);
-                auto& folderDisclose = *folderDisclosePtr;
-                card.AddChild(std::move(folderDisclosePtr));
-                const bool folderExpanded = m_expandedProjectFolders.contains(item.projectRelativePath);
-                std::unique_ptr<UI::UIElement> folderArrow;
-                if (EDITOR_CONTEXT(editorResources))
-                {
-                    folderArrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                        "folder-disclose-arrow/" + id,
-                        IconId{folderExpanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right"},
-                        {16.0f, 16.0f}, IconState::Normal);
-                }
-                if (!folderArrow)
-                    folderArrow = std::make_unique<UI::DisclosureArrow>("folder-disclose-arrow/" + id,
-                        folderExpanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
-                folderArrow->AddClass("editor-disclosure-arrow");
-                place(*folderArrow, 2.0f, 0.0f, 16.0f, 16.0f);
-                folderDisclose.AddChild(std::move(folderArrow));
-                folderDisclose.AddEventListener(UI::UIEventType::PointerUp, [this, item](UI::UIEvent&) {
-                    SetProjectFolderExpanded(item.projectRelativePath,
-                        !m_expandedProjectFolders.contains(item.projectRelativePath));
-                });
-            }
-            if (ShouldShowAssetBrowserSubAssetDisclosure(display))
-            {
-                auto disclosePanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "disclose/" + id);
-                // Grid foldout sits at the cell's right-center; list foldout stays at the left.
-                const float discloseFraction = tileHeight / 128.0f;
-                const float discloseButtonW = 28.0f * discloseFraction;
-                const float discloseButtonH = 32.0f * discloseFraction;
-                if (listMode)
-                    place(*disclosePanelPtr, 0, std::round((tileHeight - gap - 16.0f) * 0.5f), 20, 16);
-                else
-                    place(*disclosePanelPtr,
-                        xPos + tileWidth - discloseButtonW * 0.5f,
-                        yPos + (tileHeight - gridLabelHeight) * 0.5f - discloseButtonW * 0.5f,
-                        discloseButtonW, discloseButtonH);
-                disclosePanelPtr->SetInteractive(true);
-                auto& disclosePanel = *disclosePanelPtr;
-                // Grid foldouts protrude past the card's right edge; parent them to the grid so
-                // card clipping cannot cut them.
-                if (listMode)
-                    card.AddChild(std::move(disclosePanelPtr));
-                else
-                    grid->AddChild(std::move(disclosePanelPtr));
-                // The grid badge is a circle, so it must stay square; sizing it from both button
-                // axes squashed the circle into an ellipse and left it too small.
-                const float foldoutIconSize = listMode
-                    ? 16.0f
-                    : (std::max)(8.0f, (std::min)(discloseButtonW, discloseButtonH));
-                const float foldoutIconW = foldoutIconSize;
-                const float foldoutIconH = foldoutIconSize;
-                std::unique_ptr<UI::UIElement> arrow;
-                if (EDITOR_CONTEXT(editorResources))
-                {
-                    // The circular badge is drawn only in the icon grid; the list uses the same
-                    // bare caret as folder rows.
-                    const char* arrowIcon = listMode
-                        ? (display.expanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right")
-                        : (display.expanded ? "editor.icon.glyph.foldout-expanded" : "editor.icon.glyph.foldout-collapsed");
-                    arrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                        "disclose-arrow/" + id, IconId{arrowIcon},
-                        {foldoutIconW, foldoutIconH}, IconState::Normal);
-                }
-                if (!arrow)
-                    arrow = std::make_unique<UI::DisclosureArrow>("disclose-arrow/" + id,
-                        display.expanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
-                arrow->AddClass("editor-disclosure-arrow");
-                if (listMode)
-                    place(*arrow, 2.0f, 0.0f, 16.0f, 16.0f);
-                else
-                    place(*arrow,
-                        (discloseButtonW - foldoutIconW) * 0.5f, (discloseButtonH - foldoutIconH) * 0.5f,
-                        foldoutIconW, foldoutIconH);
-                disclosePanel.AddChild(std::move(arrow));
-                disclosePanel.AddEventListener(UI::UIEventType::PointerUp, [this, item](UI::UIEvent&) {
-                    const auto key = item.sourceAssetPath.empty() ? item.projectRelativePath : item.sourceAssetPath;
-                    SetSubAssetParentExpanded(item, !m_expandedProjectAssetItems.contains(key));
-                });
-                disclosePanel.AddEventListener(UI::UIEventType::ContextMenu, [this, item](UI::UIEvent& event) {
-                    SelectProjectGridItem(item);
-                    OpenItemContextMenu(item, {event.position.x, event.position.y}, false);
-                    event.StopPropagation();
-                });
-            }
-            if (!m_vcsStatus.empty())
-            {
-                const auto vcsPath = item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
-                        !item.sourceAssetPath.empty()
-                    ? item.sourceAssetPath
-                    : item.projectRelativePath;
-                const auto vcsFound = m_vcsStatus.find(NormalizeProjectBrowserPath(vcsPath));
-                if (vcsFound != m_vcsStatus.end())
-                {
-                    const auto badge = NLS::Editor::AssetBrowserVcsBadge(vcsFound->second);
-                    if (!badge.empty())
-                    {
-                        auto badgeLabel = std::make_unique<UI::Label>("vcs-badge/" + id);
-                        badgeLabel->SetText(badge);
-                        if (badge == "M")
-                            badgeLabel->SetBackgroundColor({0.85f, 0.55f, 0.15f, 0.9f});
-                        else if (badge == "A" || badge == "?")
-                            badgeLabel->SetBackgroundColor({0.3f, 0.7f, 0.3f, 0.9f});
-                        else if (badge == "D")
-                            badgeLabel->SetBackgroundColor({0.8f, 0.25f, 0.2f, 0.9f});
-                        else if (badge == "R")
-                            badgeLabel->SetBackgroundColor({0.35f, 0.55f, 0.9f, 0.9f});
-                        else
-                            badgeLabel->SetBackgroundColor({0.9f, 0.85f, 0.2f, 0.9f});
-                        badgeLabel->SetCornerRadius(3.0f);
-                        place(*badgeLabel,
-                            listMode ? tileWidth - 24.0f : tileWidth - 22.0f,
-                            2.0f, 18.0f, 14.0f);
-                        card.AddChild(std::move(badgeLabel));
-                    }
-                }
-            }
             const bool preferIcon = listMode && EDITOR_CONTEXT(editorResources) && !ResolveAssetBrowserDisplayFallbackIconId(item.type, {}, item.sourceAssetPath).empty();
             if (!preferIcon)
                 visible.push_back(item);
@@ -6718,7 +6384,231 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     textureId = unpackTexture(texture);
                 }
             }
-            if (!textureId || !textureId->IsValid())
+            const bool displayPreview = textureId && textureId->IsValid();
+            const bool isRenameTarget = m_projectBrowserInlineRename.active &&
+                item.projectRelativePath == m_projectBrowserInlineRename.sourceProjectRelativePath &&
+                item.kind == m_projectBrowserInlineRename.kind;
+            const auto placeRenameField = [&](float fieldX, float fieldY, float fieldW, float fieldH) {
+                auto field = std::make_unique<UI::TextField>("rename-field");
+                UI::TextFieldOptions fieldOptions;
+                fieldOptions.filter.maxLengthBytes = 255;
+                fieldOptions.filter.allowedCharacters = FILENAMES_CHARS;
+                fieldOptions.commitMode = UI::ETextFieldCommitMode::Continuous;
+                const std::string currentText(m_projectBrowserInlineRename.buffer.data());
+                field->Synchronize(currentText, fieldOptions);
+                ApplyPanelSearchField(*field);
+                field->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+                    const auto text = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+                    auto& buffer = m_projectBrowserInlineRename.buffer;
+                    buffer.fill(0);
+                    std::copy_n(text.begin(), (std::min)(text.size(), buffer.size() - 1u), buffer.begin());
+                });
+                place(*field, fieldX, fieldY, fieldW, fieldH);
+                auto* fieldPtr = field.get();
+                card.AddChild(std::move(field));
+                if (m_projectBrowserInlineRename.focusRequested)
+                {
+                    (void)fieldPtr->BeginEdit(true);
+                    fieldPtr->SetFocused(true);
+                    m_projectBrowserInlineRename.focusRequested = false;
+                }
+            };
+            if (listMode)
+            {
+                // The list row spans the whole card, so the label gets every pixel up to
+                // the VCS badge instead of a fixed fraction of the content width.
+                const float listLabelW = (std::max)(0.0f,
+                    (tileWidth - gap) - listLabelX - treeIndent - 26.0f);
+                if (isRenameTarget)
+                {
+                    placeRenameField(listLabelX + treeIndent, 0.0f,
+                        (std::max)(0.0f, listLabelW - subIndent), tileHeight - gap);
+                }
+                else
+                {
+                    const float listCardHeight = tileHeight - gap;
+                    const float listTextHeight = (std::min)(listCardHeight, listRowHeight);
+                    label(card, "name/" + id, ellipsized(item.displayName, listLabelW - subIndent),
+                        listLabelX + treeIndent, std::round((listCardHeight - listTextHeight) * 0.5f),
+                        (std::max)(0.0f, listLabelW - subIndent));
+                }
+            }
+            else
+            {
+                const float labelY = displaySize;
+                if (isRenameTarget)
+                {
+                    placeRenameField(0.0f, labelY, tileWidth, gridLabelHeight);
+                }
+                else
+                {
+                    auto labelGroup = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "grid-label/" + id);
+                    labelGroup->SetInteractive(false);
+                    const bool showType = displayPreview && item.type != AssetBrowserItemType::Texture;
+                    const float iconSize = (std::min)(14.0f, gridLabelHeight);
+                    const float iconSpace = showType ? iconSize + 2.0f : 0.0f;
+                    const float selectionPad = (std::min)(4.0f, gridLayout.horizontalSpacing * 0.5f);
+                    const float maxText = tileWidth - iconSpace;
+                    const float textWidth = (std::min)(maxText, std::ceil(UI::MeasureTextWidth(item.displayName, gridFontSize)) + 1.0f);
+                    const float groupWidth = iconSpace + textWidth;
+                    const float groupX = std::round((tileWidth - groupWidth) * 0.5f);
+                    if (selected)
+                    {
+                        auto labelSelection = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "label-selection/" + id);
+                        labelSelection->SetInteractive(false);
+                        labelSelection->AddClass(IsFocused() && !m_sidebarFocused ? "ab-grid-label-selected" : "ab-grid-label-inactive");
+                        place(*labelSelection, -selectionPad, labelY, tileWidth + 2.0f * selectionPad, gridLabelHeight);
+                        card.AddChild(std::move(labelSelection));
+                    }
+                    place(*labelGroup, groupX, labelY, groupWidth, gridLabelHeight);
+                    auto& group = card.AddChild(std::move(labelGroup));
+                    if (showType && EDITOR_CONTEXT(editorResources))
+                    {
+                        const auto iconId = item.type == AssetBrowserItemType::Mesh ? ToolbarGrid : AssetIconResolver::Default().ResolveBrowserType(item.type);
+                        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("grid-label-icon/" + id, iconId, {iconSize, iconSize}, selected ? IconState::Selected : IconState::Normal))
+                        {
+                            place(*icon, 0.0f, (gridLabelHeight - iconSize) * 0.5f, iconSize, iconSize);
+                            group.AddChild(std::move(icon));
+                        }
+                    }
+                    auto text = std::make_unique<UI::Label>("name/" + id);
+                    text->SetText(item.displayName);
+                    text->AddClass("ab-grid-label-text");
+                    if (selected && IsFocused() && !m_sidebarFocused)
+                        text->AddClass("ab-grid-label-active");
+                    place(*text, iconSpace, 0.0f, textWidth, gridLabelHeight);
+                    group.AddChild(std::move(text));
+                }
+            }
+            if (singleTreeList && item.kind == AssetBrowserItemKind::Folder)
+            {
+                auto folderDisclosePtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "folder-disclose/" + id);
+                place(*folderDisclosePtr, treeIndent, std::round((tileHeight - gap - 16.0f) * 0.5f), 20, 16);
+                folderDisclosePtr->SetInteractive(true);
+                auto& folderDisclose = *folderDisclosePtr;
+                card.AddChild(std::move(folderDisclosePtr));
+                const bool folderExpanded = m_expandedProjectFolders.contains(item.projectRelativePath);
+                std::unique_ptr<UI::UIElement> folderArrow;
+                if (EDITOR_CONTEXT(editorResources))
+                {
+                    folderArrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
+                        "folder-disclose-arrow/" + id,
+                        IconId{folderExpanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right"},
+                        {16.0f, 16.0f}, IconState::Normal);
+                }
+                if (!folderArrow)
+                    folderArrow = std::make_unique<UI::DisclosureArrow>("folder-disclose-arrow/" + id,
+                        folderExpanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
+                folderArrow->AddClass("editor-disclosure-arrow");
+                place(*folderArrow, 2.0f, 0.0f, 16.0f, 16.0f);
+                folderDisclose.AddChild(std::move(folderArrow));
+                folderDisclose.AddEventListener(UI::UIEventType::PointerUp, [this, item](UI::UIEvent&) {
+                    SetProjectFolderExpanded(item.projectRelativePath,
+                        !m_expandedProjectFolders.contains(item.projectRelativePath));
+                });
+            }
+            if (ShouldShowAssetBrowserSubAssetDisclosure(display))
+            {
+                auto disclosePanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "disclose/" + id);
+                // Grid foldout sits at the cell's right-center; list foldout stays at the left.
+                const float discloseFraction = tileHeight / kMaxThumbnailSize;
+                const float discloseButtonW = discloseFraction < 0.5f ? 14.0f : discloseFraction < 0.75f ? 21.0f :
+                                                                                                           28.0f;
+                const float discloseButtonH = discloseFraction < 0.5f ? 16.0f : discloseFraction < 0.75f ? 24.0f :
+                                                                                                           32.0f;
+                if (listMode)
+                    place(*disclosePanelPtr, 0, std::round((tileHeight - gap - 16.0f) * 0.5f), 20, 16);
+                else
+                    place(*disclosePanelPtr,
+                        xPos + tileWidth - discloseButtonW * 0.5f,
+                        yPos + (tileHeight - gridLabelHeight) * 0.5f - discloseButtonW * 0.5f,
+                        discloseButtonW, discloseButtonH);
+                disclosePanelPtr->SetInteractive(true);
+                auto& disclosePanel = *disclosePanelPtr;
+                // Grid foldouts protrude past the card's right edge; parent them to the grid so
+                // card clipping cannot cut them.
+                if (listMode)
+                    card.AddChild(std::move(disclosePanelPtr));
+                else
+                    grid->AddChild(std::move(disclosePanelPtr));
+                if (listMode)
+                {
+                    std::unique_ptr<UI::UIElement> arrow;
+                    if (EDITOR_CONTEXT(editorResources))
+                    {
+                        const char* arrowIcon = display.expanded ? "editor.icon.glyph.caret-down" : "editor.icon.glyph.caret-right";
+                        arrow = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("disclose-arrow/" + id, IconId{arrowIcon}, {16.0f, 16.0f}, IconState::Normal);
+                    }
+                    if (!arrow)
+                        arrow = std::make_unique<UI::DisclosureArrow>("disclose-arrow/" + id,
+                                                                      display.expanded ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
+                    arrow->AddClass("editor-disclosure-arrow");
+                    place(*arrow, 2.0f, 0.0f, 16.0f, 16.0f);
+                    disclosePanel.AddChild(std::move(arrow));
+                }
+                else
+                {
+                    const float buttonDiameter = discloseButtonW * 0.75f;
+                    auto badge = std::make_unique<UI::UIElement>(UI::UIElementType::Panel,
+                                                                 "disclose-background/" + id);
+                    badge->AddClass("ab-subasset-disclosure-background");
+                    place(*badge,
+                          (discloseButtonW - buttonDiameter) * 0.5f,
+                          (discloseButtonW - buttonDiameter) * 0.5f,
+                          buttonDiameter,
+                          buttonDiameter);
+                    auto& button = disclosePanel.AddChild(std::move(badge));
+                    auto arrow = std::make_unique<UI::DisclosureArrow>("disclose-arrow/" + id,
+                                                                       display.expanded ? UI::DisclosureArrowDirection::Left : UI::DisclosureArrowDirection::Right);
+                    arrow->AddClass("ab-subasset-disclosure-arrow");
+                    const float arrowSize = buttonDiameter * 0.65f;
+                    place(*arrow, (buttonDiameter - arrowSize) * 0.5f, (buttonDiameter - arrowSize) * 0.5f, arrowSize, arrowSize);
+                    button.AddChild(std::move(arrow));
+                    styles->Apply(button);
+                }
+                disclosePanel.AddEventListener(UI::UIEventType::PointerUp, [this, item](UI::UIEvent&) {
+                    const auto key = item.sourceAssetPath.empty() ? item.projectRelativePath : item.sourceAssetPath;
+                    SetSubAssetParentExpanded(item, !m_expandedProjectAssetItems.contains(key));
+                });
+                disclosePanel.AddEventListener(UI::UIEventType::ContextMenu, [this, item](UI::UIEvent& event) {
+                    SelectProjectGridItem(item);
+                    OpenItemContextMenu(item, {event.position.x, event.position.y}, false);
+                    event.StopPropagation();
+                });
+            }
+            if (!m_vcsStatus.empty())
+            {
+                const auto vcsPath = item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
+                        !item.sourceAssetPath.empty()
+                    ? item.sourceAssetPath
+                    : item.projectRelativePath;
+                const auto vcsFound = m_vcsStatus.find(NormalizeProjectBrowserPath(vcsPath));
+                if (vcsFound != m_vcsStatus.end())
+                {
+                    const auto badge = NLS::Editor::AssetBrowserVcsBadge(vcsFound->second);
+                    if (!badge.empty())
+                    {
+                        auto badgeLabel = std::make_unique<UI::Label>("vcs-badge/" + id);
+                        badgeLabel->SetText(badge);
+                        if (badge == "M")
+                            badgeLabel->SetBackgroundColor({0.85f, 0.55f, 0.15f, 0.9f});
+                        else if (badge == "A" || badge == "?")
+                            badgeLabel->SetBackgroundColor({0.3f, 0.7f, 0.3f, 0.9f});
+                        else if (badge == "D")
+                            badgeLabel->SetBackgroundColor({0.8f, 0.25f, 0.2f, 0.9f});
+                        else if (badge == "R")
+                            badgeLabel->SetBackgroundColor({0.35f, 0.55f, 0.9f, 0.9f});
+                        else
+                            badgeLabel->SetBackgroundColor({0.9f, 0.85f, 0.2f, 0.9f});
+                        badgeLabel->SetCornerRadius(3.0f);
+                        place(*badgeLabel,
+                            listMode ? tileWidth - 24.0f : tileWidth - 22.0f,
+                            2.0f, 18.0f, 14.0f);
+                        card.AddChild(std::move(badgeLabel));
+                    }
+                }
+            }
+            if (!displayPreview)
             {
                 if (EDITOR_CONTEXT(editorResources))
                 {
@@ -6735,19 +6625,17 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     }
                     if (!iconId.empty())
                     {
-                        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                                "type-icon/" + id, IconId{std::string(iconId)}, {48.0f, 48.0f}, IconState::Normal))
+                        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("type-icon/" + id, IconId{std::string(iconId)}, {previewSize, previewSize}, selected && !listMode ? IconState::Selected : IconState::Normal))
                         {
                             if (listMode)
                                 place(*icon, listIconX + treeIndent + (display.subAsset ? 0.0f : 2.0f),
                                     std::round((tileHeight - gap - 16.0f) * 0.5f), 16.0f, 16.0f);
                             else
                             {
-                                const float iconSize = (std::min)(48.0f, displaySize);
-                                const float subInset = display.subAsset && !searchingNow ? 4.0f : 0.0f;
-                                place(*icon, gap + subInset + ((tileWidth - 3 * gap - 2.0f * subInset) - iconSize) * 0.5f,
-                                    gap + ((displaySize - gap) - iconSize) * 0.5f, iconSize, iconSize);
+                                place(*icon, previewInset, previewInset, previewSize, previewSize);
                             }
+                            if (display.subAsset && !listMode)
+                                icon->SetOpacity(subAssetPreviewAlpha);
                             card.AddChild(std::move(icon));
                         }
                     }
@@ -6761,64 +6649,41 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             options.textureWidth = texture.width;
             options.textureHeight = texture.height;
             options.fit = UI::EImageFit::Contain;
+            if (selected && !listMode)
+                options.tint = {0.85f, 0.9f, 1.0f, 1.0f};
             options.hasTextureUv = true;
             options.uvTopLeft = {texture.uv.u0, texture.uv.v0};
             options.uvBottomRight = {texture.uv.u1, texture.uv.v1};
             (void)image->Synchronize(options);
+            if (display.subAsset && !listMode)
+                image->SetOpacity(subAssetPreviewAlpha);
             if (listMode)
+            {
                 place(*image, listIconX + treeIndent, std::round((tileHeight - gap - 16.0f) * 0.5f), 16.0f, 16.0f);
+                card.AddChild(std::move(image));
+            }
             else
             {
-                // Sub-asset previews drop the shadow, since they sit on the group slate instead.
-                const bool subAssetOnSlate = display.subAsset && !searchingNow;
-                const float subInset = subAssetOnSlate ? 4.0f : 0.0f;
-                const float boxX = gap + subInset;
-                const float boxY = gap + subInset;
-                const float boxW = tileWidth - 3 * gap - 2.0f * subInset;
-                const float boxH = displaySize - gap - 2.0f * subInset;
-                // Previews are drawn at their own size when they fit, and scale to fit otherwise.
-                // The drop shadow hugs the drawn image instead of filling the cell.
-                float imageX = boxX;
-                float imageY = boxY;
-                float imageW = boxW;
-                float imageH = boxH;
-                const float textureW = static_cast<float>(texture.width);
-                const float textureH = static_cast<float>(texture.height);
-                if (textureW > 0.0f && textureH > 0.0f)
+                const AssetBrowserRect bounds{{previewInset, previewInset}, {displaySize - previewInset, displaySize - previewInset}};
+                const auto preview = ComputeAssetBrowserThumbnailRect(bounds, texture.width, texture.height);
+                const float imageWidth = preview.max.x - preview.min.x;
+                const float imageHeight = preview.max.y - preview.min.y;
+                if (onStrip && hasPreview)
                 {
-                    if (textureW <= boxW && textureH <= boxH)
-                    {
-                        imageX = boxX + std::round((boxW - textureW) * 0.5f);
-                        imageY = boxY + std::round((boxH - textureH) * 0.5f);
-                        imageW = textureW;
-                        imageH = textureH;
-                    }
-                    else
-                    {
-                        const float scale = (std::min)(boxW / textureW, boxH / textureH);
-                        imageW = textureW * scale;
-                        imageH = textureH * scale;
-                        imageX = boxX + std::round((boxW - imageW) * 0.5f);
-                        imageY = boxY + std::round((boxH - imageH) * 0.5f);
-                    }
+                    auto mask = std::make_unique<UI::RectMask2D>("subasset-preview-mask/" + id);
+                    mask->SetInteractive(false);
+                    mask->SetCornerRadii({previewRadius, previewRadius, previewRadius, previewRadius});
+                    place(*mask, preview.min.x, preview.min.y, imageWidth, imageHeight);
+                    place(*image, 0.0f, 0.0f, imageWidth, imageHeight);
+                    mask->AddChild(std::move(image));
+                    card.AddChild(std::move(mask));
                 }
-                if (hasPreview && !subAssetOnSlate)
+                else
                 {
-                    auto border = std::make_unique<UI::UIElement>(UI::UIElementType::Panel,
-                        "preview-border/" + id);
-                    border->SetInteractive(false);
-                    UI::UIStyle style = border->GetStyle();
-                    style.backgroundColor = {0.0f, 0.0f, 0.0f, 0.0f};
-                    style.borderWidth = 1.0f;
-                    style.borderColor = {0.0f, 0.0f, 0.0f, 0.22f};
-                    style.cornerRadius = 0.0f;
-                    border->SetStyle(style);
-                    place(*border, imageX - 1.0f, imageY - 1.0f, imageW + 2.0f, imageH + 2.0f);
-                    card.AddChild(std::move(border));
+                    place(*image, preview.min.x, preview.min.y, imageWidth, imageHeight);
+                    card.AddChild(std::move(image));
                 }
-                place(*image, imageX, imageY, imageW, imageH);
             }
-            card.AddChild(std::move(image));
         }
     }
     if (m_projectDisplayItems.empty())
@@ -6832,112 +6697,16 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     for (const auto& [fileKey, _] : previousFileIcons)
         ReleaseUnusedFileIcon(fileKey);
     SetVisibleThumbnailItems(std::move(visible));
-    root->AddChild(std::move(grid));
     if (maximum > 0.0f && gridHeight > 0.0f)
     {
-        auto scrollbar = std::make_unique<UI::Scroller>("grid-scrollbar");
+        auto* scrollbar = view.scrollbar;
         scrollbar->SetDirection(UI::UISliderDirection::Vertical);
-        scrollbar->SetVisible(true);
         scrollbar->SetPageSize(gridHeight / (gridHeight + maximum));
         scrollbar->SetFieldValue(m_gridOffset / maximum);
         scrollbar->OnValueChanged = [this, maximum](float value) {
             m_gridOffset = value * maximum;
             m_assetBrowserInteractiveUntil = BrowserSeconds() + kAssetBrowserScrollIdleDelaySeconds;
         };
-        place(*scrollbar, left + contentWidth - 13.0f, gridTop, 13.0f, gridHeight);
-        root->AddChild(std::move(scrollbar));
-    }
-    {
-        auto bottomBar = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "bottom-bar");
-        place(*bottomBar, left, bottomBarY, contentWidth, bottomBarHeight);
-        bottomBar->SetInteractive(true);
-        const float bottomPathAvail = (std::max)(0.0f, contentWidth - kBottomBarSliderWidth - 16.0f - 4.0f);
-        // Every path segment is iconned by asset path: ancestors are folders, the last segment
-        // uses the selected asset's own icon.
-        const auto segmentIconId = [&](const size_t segmentIndex) {
-            const bool isLastSegment = segmentIndex + 1u == bottomPathSegments.size();
-            if (!isLastSegment || bottomSelectedItem == nullptr ||
-                bottomSelectedItem->kind == AssetBrowserItemKind::Folder)
-            {
-                return std::string(AssetIconResolver::Default().ResolveFolderIcon(false).value);
-            }
-            const auto& iconPath =
-                bottomSelectedItem->kind == AssetBrowserItemKind::GeneratedSubAsset &&
-                    !bottomSelectedItem->sourceAssetPath.empty()
-                ? bottomSelectedItem->sourceAssetPath
-                : bottomSelectedItem->projectRelativePath;
-            return std::string(AssetIconResolver::Default().ResolvePath(iconPath).value);
-        };
-        const auto addSegmentRow = [&](const std::string& text, const float rowY,
-            const std::string& rowId, const std::string& iconId, const bool narrowForSlider) {
-            float labelX = 2.0f;
-            if (!iconId.empty() && EDITOR_CONTEXT(editorResources))
-            {
-                if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement(
-                    rowId + "/icon", IconId{iconId}, {16.0f, 16.0f}, IconState::Normal))
-                {
-                    icon->SetInteractive(false);
-                    place(*icon, 2.0f, rowY, 16.0f, 16.0f);
-                    bottomBar->AddChild(std::move(icon));
-                    labelX = 20.0f;
-                }
-            }
-            const float rowWidth = narrowForSlider
-                ? bottomPathAvail
-                : (std::max)(0.0f, contentWidth - 4.0f);
-            auto pathLabel = std::make_unique<UI::Label>(rowId);
-            pathLabel->SetText(text);
-            place(*pathLabel, labelX, rowY,
-                (std::max)(0.0f, rowWidth - (labelX - 2.0f)), 17.0f);
-            bottomBar->AddChild(std::move(pathLabel));
-        };
-        if (bottomBarHeight > 0.0f)
-        {
-            if (!bottomPathWrapped)
-            {
-                addSegmentRow(bottomSelectedPath, 0.0f, "selected-path",
-                    segmentIconId(bottomPathSegments.empty() ? 0u : bottomPathSegments.size() - 1u),
-                    true);
-            }
-            else
-            {
-                for (size_t rowIndex = 0; rowIndex < bottomPathSegments.size(); ++rowIndex)
-                {
-                    const size_t segmentIndex = bottomPathSegments.size() - 1u - rowIndex;
-                    addSegmentRow(bottomPathSegments[segmentIndex],
-                        static_cast<float>(rowIndex) * 17.0f,
-                        "selected-path/" + std::to_string(rowIndex),
-                        segmentIconId(segmentIndex),
-                        segmentIndex == 0u);
-                }
-            }
-        }
-        if (bottomBarHeight > 0.0f)
-        {
-            auto iconSizeSlider = std::make_unique<UI::Slider>("icon-size");
-            UI::SliderOptions sliderOptions;
-            sliderOptions.range = {kMinThumbnailSize, kMaxThumbnailSize, 1.0};
-            sliderOptions.value = m_thumbnailSize;
-            iconSizeSlider->Synchronize(sliderOptions);
-            place(*iconSizeSlider, contentWidth - kBottomBarSliderWidth - gap,
-                (std::max)(0.0f, bottomBarHeight - 17.0f),
-                kBottomBarSliderWidth, 17.0f);
-            iconSizeSlider->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
-                const float nextSize = (std::clamp)(
-                    static_cast<float>(std::round(static_cast<const UI::Slider&>(*event.target).GetValue())),
-                    16.0f, 96.0f);
-                if (nextSize != m_thumbnailSize)
-                {
-                    m_thumbnailSize = nextSize;
-                    m_gridOffset = 0.0f;
-                }
-            });
-            iconSizeSlider->AddEventListener(UI::UIEventType::PointerUp, [saveThumbnailSize](UI::UIEvent&) {
-                saveThumbnailSize();
-            });
-            bottomBar->AddChild(std::move(iconSizeSlider));
-        }
-        root->AddChild(std::move(bottomBar));
     }
     if (m_assetBrowserDragging && !m_dragSourceItems.empty())
     {
@@ -6954,7 +6723,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     if (m_contextMenuKind != ContextMenuKind::None && !m_contextMenuHosted && m_contextMenuControl->IsOpen())
     {
         auto element = std::make_unique<UI::GenericMenuElement>(*m_contextMenuControl, "asset-browser-context-menu");
-        place(*element, 0.0f, 0.0f, width, height);
+        UI::UILayoutParams layout;
+        layout.mode = UI::UILayoutMode::Overlay;
+        element->SetLayout(layout);
         element->Tick();
         element->SetClosedHandler([this] { CloseContextMenu(); });
         root->AddChild(std::move(element));
@@ -6962,12 +6733,14 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     if (m_breadcrumbMenu.IsOpen())
     {
         auto element = std::make_unique<UI::GenericMenuElement>(m_breadcrumbMenu, "asset-browser-breadcrumb-menu");
-        place(*element, 0.0f, 0.0f, width, height);
+        UI::UILayoutParams layout;
+        layout.mode = UI::UILayoutMode::Overlay;
+        element->SetLayout(layout);
         element->Tick();
         element->SetClosedHandler([this] { m_breadcrumbMenu.Clear(); });
         root->AddChild(std::move(element));
     }
-    return root;
+    return std::move(view.root);
 }
 
 void AssetBrowser::LoadSavedSearchesFromSettings()

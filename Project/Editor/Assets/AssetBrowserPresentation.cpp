@@ -8,6 +8,7 @@
 #include "Assets/SerializedFile.h"
 #include "Assets/ScriptAssetUtility.h"
 #include "Profiling/Profiler.h"
+#include "Rendering/Assets/HlodProxySchema.h"
 #include "Serialize/ObjectRefResourceTypes.h"
 
 #include <algorithm>
@@ -1299,9 +1300,7 @@ AssetBrowserGridLayout ComputeAssetBrowserGridLayout(
     const float labelHeight)
 {
     AssetBrowserGridLayout layout;
-    // Cells are wider than the icon so the label below it has room to breathe
-    // instead of truncating every long name at the icon's width.
-    layout.cellWidth = iconSize + 32.0f;
+    layout.cellWidth = iconSize;
     layout.cellHeight = iconSize + labelHeight;
     const float usable = (std::max)(0.0f, contentWidth - 2.0f * layout.margin);
     const auto columns = static_cast<size_t>(usable / (layout.cellWidth + 12.0f));
@@ -1350,26 +1349,12 @@ AssetBrowserRect ComputeAssetBrowserThumbnailRect(
     if (boundsWidth <= 0.0f || boundsHeight <= 0.0f)
         return bounds;
 
-    const float imageAspect = static_cast<float>(imageWidth) / static_cast<float>(imageHeight);
-    const float boundsAspect = boundsWidth / boundsHeight;
-
-    AssetBrowserRect result = bounds;
-    if (imageAspect > boundsAspect)
-    {
-        const float scaledHeight = boundsWidth / imageAspect;
-        const float offsetY = (boundsHeight - scaledHeight) * 0.5f;
-        result.min.y = bounds.min.y + offsetY;
-        result.max.y = result.min.y + scaledHeight;
-    }
-    else
-    {
-        const float scaledWidth = boundsHeight * imageAspect;
-        const float offsetX = (boundsWidth - scaledWidth) * 0.5f;
-        result.min.x = bounds.min.x + offsetX;
-        result.max.x = result.min.x + scaledWidth;
-    }
-
-    return result;
+    const float scale = (std::min)({1.0f, boundsWidth / imageWidth, boundsHeight / imageHeight});
+    const float width = imageWidth * scale;
+    const float height = imageHeight * scale;
+    const float x = bounds.min.x + std::round((boundsWidth - width) * 0.5f);
+    const float y = bounds.min.y + std::round((boundsHeight - height) * 0.5f);
+    return {{x, y}, {x + width, y + height}};
 }
 
 std::vector<AssetBrowserDisplayItem> BuildAssetBrowserDisplayItems(
@@ -1404,6 +1389,13 @@ std::vector<AssetBrowserDisplayItem> BuildAssetBrowserDisplayItems(
 				group->second.groupId = nextGroupId++;
 			group->second.itemIndices.push_back(index);
 		}
+    }
+
+    for (auto& [sourceKey, group] : subAssetsBySource)
+    {
+        // Generated proxy meshes can outnumber the authored parts by several screens.
+        std::stable_partition(group.itemIndices.begin(), group.itemIndices.end(), [&](size_t index)
+                              { return !items[index].subAssetKey.starts_with(NLS::Render::kHlodProxySubAssetKeyPrefix); });
     }
 
     std::vector<AssetBrowserDisplayItem> displayItems;
@@ -1662,51 +1654,11 @@ std::optional<AssetBrowserDisplayItemRange> ResolveAssetBrowserExpandedSubAssetR
 
 namespace
 {
-bool AssetBrowserDisplayItemsShareGroup(
-    const AssetBrowserDisplayItem& left,
-    const AssetBrowserDisplayItem& right)
+bool AssetBrowserDisplayItemsShareGroup(const AssetBrowserDisplayItem& left, const AssetBrowserDisplayItem& right)
 {
-    return left.groupId != 0u && left.groupId == right.groupId;
+    return left.subAsset && right.subAsset && left.groupId == right.groupId;
 }
-
-std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserGroupSegments(
-    const std::vector<AssetBrowserDisplayItem>& displayItems,
-    const size_t begin,
-    const size_t end,
-    const bool rowBoundariesAreSegmentEdges)
-{
-    std::vector<AssetBrowserGroupSegment> segments;
-    size_t index = begin;
-    while (index < end)
-    {
-		if (displayItems[index].groupId == 0u)
-        {
-            ++index;
-            continue;
-        }
-
-        const size_t segmentBegin = index++;
-        while (index < end && AssetBrowserDisplayItemsShareGroup(
-            displayItems[index - 1u], displayItems[index]))
-        {
-            ++index;
-        }
-
-        AssetBrowserGroupSegment segment;
-        segment.range = {segmentBegin, index - segmentBegin};
-        segment.trueSegmentStart = rowBoundariesAreSegmentEdges ||
-            segmentBegin == 0u ||
-            !AssetBrowserDisplayItemsShareGroup(
-                displayItems[segmentBegin - 1u], displayItems[segmentBegin]);
-        segment.trueSegmentEnd = rowBoundariesAreSegmentEdges ||
-            index == displayItems.size() ||
-            !AssetBrowserDisplayItemsShareGroup(
-                displayItems[index - 1u], displayItems[index]);
-        segments.push_back(segment);
-    }
-    return segments;
-}
-}
+} // namespace
 
 std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserGridRowGroupSegments(
     const std::vector<AssetBrowserDisplayItem>& displayItems,
@@ -1715,23 +1667,29 @@ std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserGridRowGroupSegments(
 {
     if (rowBegin >= displayItems.size() || columnCount == 0u)
         return {};
-    const auto remaining = displayItems.size() - rowBegin;
-    const auto rowEnd = rowBegin + (std::min)(columnCount, remaining);
-    return ResolveAssetBrowserGroupSegments(displayItems, rowBegin, rowEnd, true);
-}
 
-std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserVisibleListGroupSegments(
-    const std::vector<AssetBrowserDisplayItem>& displayItems,
-    const size_t visibleBegin,
-    const size_t visibleEnd)
-{
-    if (visibleBegin >= displayItems.size() || visibleBegin >= visibleEnd)
-        return {};
-    return ResolveAssetBrowserGroupSegments(
-        displayItems,
-        visibleBegin,
-        (std::min)(displayItems.size(), visibleEnd),
-        false);
+    std::vector<AssetBrowserGroupSegment> segments;
+    const size_t end = rowBegin + (std::min)(columnCount, displayItems.size() - rowBegin);
+    size_t index = rowBegin;
+    while (index < end)
+    {
+        if (!displayItems[index].subAsset)
+        {
+            ++index;
+            continue;
+        }
+
+        const size_t begin = index++;
+        while (index < end && AssetBrowserDisplayItemsShareGroup(displayItems[index - 1u], displayItems[index]))
+            ++index;
+
+        AssetBrowserGroupSegment segment;
+        segment.range = {begin, index - begin};
+        segment.trueSegmentStart = begin == 0u || !AssetBrowserDisplayItemsShareGroup(displayItems[begin - 1u], displayItems[begin]);
+        segment.trueSegmentEnd = index == displayItems.size() || !AssetBrowserDisplayItemsShareGroup(displayItems[index - 1u], displayItems[index]);
+        segments.push_back(segment);
+    }
+    return segments;
 }
 
 AssetBrowserRefreshPlan BuildAssetBrowserRefreshPlan(const AssetBrowserRefreshReason reason)

@@ -552,21 +552,47 @@ TEST(AssetBrowserPresentationTests, ThumbnailDisplaySizeNormalizesSliderBands)
 TEST(AssetBrowserPresentationTests, GridLayoutMatchesVerticalGridExample)
 {
     const auto wide = ComputeAssetBrowserGridLayout(400.0f, 64.0f, 11, 14.0f);
-    EXPECT_EQ(wide.columns, 3u);
-    EXPECT_EQ(wide.rows, 4u);
-    EXPECT_FLOAT_EQ(wide.contentHeight, 377.0f);
+    EXPECT_EQ(wide.columns, 5u);
+    EXPECT_EQ(wide.rows, 3u);
+    EXPECT_FLOAT_EQ(wide.contentHeight, 284.0f);
     EXPECT_FLOAT_EQ(wide.cellHeight, 78.0f);
-    EXPECT_FLOAT_EQ(wide.cellWidth, 96.0f);
+    EXPECT_FLOAT_EQ(wide.cellWidth, 64.0f);
 
     const auto narrow = ComputeAssetBrowserGridLayout(387.0f, 64.0f, 11, 14.0f);
-    EXPECT_EQ(narrow.columns, 3u);
-    EXPECT_EQ(narrow.rows, 4u);
+    EXPECT_EQ(narrow.columns, 4u);
+    EXPECT_EQ(narrow.rows, 3u);
 
     const auto fifthWide = AssetBrowserGridLayoutCellRect(wide, 4, 0.0f);
-    EXPECT_FLOAT_EQ(fifthWide.min.y, 103.0f);
+    EXPECT_FLOAT_EQ(fifthWide.min.y, 10.0f);
     const auto fifthNarrow = AssetBrowserGridLayoutCellRect(narrow, 4, 0.0f);
     EXPECT_FLOAT_EQ(fifthNarrow.min.y, 103.0f);
     EXPECT_LT(fifthNarrow.min.x, fifthWide.min.x);
+}
+
+TEST(AssetBrowserPresentationTests, ExpandedStripSkipsParentsAndKeepsContinuityAcrossRows)
+{
+    std::vector<AssetBrowserDisplayItem> items(6);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        items[i].groupId = i < 4 ? 1u : 2u;
+        items[i].subAsset = i != 0 && i != 4;
+    }
+
+    const auto first = ResolveAssetBrowserGridRowGroupSegments(items, 0, 3);
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_EQ(first[0].range.begin, 1u);
+    EXPECT_EQ(first[0].range.count, 2u);
+    EXPECT_TRUE(first[0].trueSegmentStart);
+    EXPECT_FALSE(first[0].trueSegmentEnd);
+
+    const auto second = ResolveAssetBrowserGridRowGroupSegments(items, 3, 3);
+    ASSERT_EQ(second.size(), 2u);
+    EXPECT_FALSE(second[0].trueSegmentStart);
+    EXPECT_TRUE(second[0].trueSegmentEnd);
+    EXPECT_EQ(second[0].range.count, 1u);
+    EXPECT_EQ(second[1].range.begin, 5u);
+    EXPECT_TRUE(second[1].trueSegmentStart);
+    EXPECT_TRUE(second[1].trueSegmentEnd);
 }
 
 TEST(AssetBrowserPresentationTests, GridLabelHeightFitsBodyFontLine)

@@ -4719,19 +4719,23 @@ TEST(AssetThumbnailBehaviorTests, LiveScenePrefabResourcesAttachWithoutArtifactL
         NLS::Engine::ObjectId> sourceByInstanceObject {
             {&liveObject, sourceObject}
         };
-    auto sceneLease = registry->EnsureLivePrefabSnapshotForScene(
-        root,
-        assetId,
-        sourceAssetPath,
-        importerSubAssetKey,
-        {},
-        {},
-        prefab,
-        sourceByInstanceObject,
-        meshManager,
-        materialManager,
-        nullptr,
-        resourceLifetimeRegistry);
+    const auto ensureScenePackage = [&]
+    {
+        return registry->EnsureLivePrefabSnapshotForScene(
+            root,
+            assetId,
+            sourceAssetPath,
+            importerSubAssetKey,
+            "Library/Artifacts/scene-model.nprefab",
+            runtimeIdentity,
+            prefab,
+            sourceByInstanceObject,
+            meshManager,
+            materialManager,
+            nullptr,
+            resourceLifetimeRegistry);
+    };
+    auto sceneLease = ensureScenePackage();
     ASSERT_TRUE(sceneLease.has_value())
         << "An already-loaded instance must create the Resident snapshot when the registry is empty.";
     EXPECT_TRUE(registry->HasSnapshotForRuntimeCacheIdentity(runtimeIdentity));
@@ -4762,6 +4766,24 @@ TEST(AssetThumbnailBehaviorTests, LiveScenePrefabResourcesAttachWithoutArtifactL
     EXPECT_EQ(stats.thumbnailHitCount, 1u);
     EXPECT_EQ(stats.thumbnailZeroArtifactReadHitCount, 1u);
     EXPECT_EQ(stats.thumbnailMissCount, 0u);
+
+    const auto wakeRevision = registry->GetThumbnailWakeRevision();
+    EXPECT_FALSE(ensureScenePackage().has_value());
+    auto repeated = registry->Acquire(runtimeIdentity, requestFreshness, true);
+    ASSERT_TRUE(repeated.has_value());
+    EXPECT_EQ(repeated->Resources(), lease->Resources());
+    EXPECT_EQ(registry->GetThumbnailWakeRevision(), wakeRevision);
+
+    auto* replacement = materialManager.RegisterResource(materialPath, new NLS::Render::Material());
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_NE(replacement, material);
+    meshRenderer->SetMaterialAtIndex(0u, *replacement);
+    EXPECT_FALSE(ensureScenePackage().has_value());
+    auto refreshed = registry->Acquire(runtimeIdentity, requestFreshness, true);
+    ASSERT_TRUE(refreshed.has_value());
+    ASSERT_NE(refreshed->Resources(), nullptr);
+    ASSERT_EQ(refreshed->Resources()->materials.size(), 1u);
+    EXPECT_EQ(refreshed->Resources()->materials.front().Get(), replacement);
 
     std::filesystem::remove_all(root);
     lease.reset();

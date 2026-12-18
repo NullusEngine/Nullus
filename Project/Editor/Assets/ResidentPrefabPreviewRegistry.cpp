@@ -64,18 +64,39 @@ bool PreviewResourcesComplete(
     return resources != nullptr && resources->IsCompleteForSource();
 }
 
-template<typename T, typename Manager>
-std::string FindRegisteredResourcePath(const Manager& manager, const T* resource)
+// Only retain the reverse index while assembling this package. Resource managers
+// can replace registrations between successive scene or thumbnail requests.
+template<typename Resource>
+class RegisteredResourcePaths
 {
-    if (resource == nullptr)
-        return {};
-    for (const auto& [path, candidate] : manager.GetResources())
+public:
+    template<typename Manager>
+    std::string Find(const Manager& manager, const Resource* resource)
     {
-        if (candidate == resource)
-            return path;
+        if (!resource)
+            return {};
+        if (!m_paths)
+        {
+            const auto registrations = manager.GetResources();
+            auto& paths = m_paths.emplace();
+            paths.reserve(registrations.size());
+            for (const auto& [path, candidate] : registrations)
+                paths.try_emplace(candidate, path);
+        }
+        const auto found = m_paths->find(resource);
+        return found == m_paths->end() ? std::string{} : found->second;
     }
-    return {};
-}
+
+private:
+    std::optional<std::unordered_map<const Resource*, std::string>> m_paths;
+};
+
+struct ResidentResourcePaths
+{
+    RegisteredResourcePaths<NLS::Render::Mesh> meshes;
+    RegisteredResourcePaths<NLS::Render::Material> materials;
+    RegisteredResourcePaths<NLS::Render::Texture2D> textures;
+};
 
 NLS::Render::Mesh* FindResidentMesh(
     NLS::Core::MeshManager& manager,
@@ -332,6 +353,7 @@ std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources> BuildResident
         return {};
 
     auto resources = std::make_shared<NLS::Editor::ResidentPrefabPreviewResources>();
+    ResidentResourcePaths registeredPaths;
     resources->meshManagerInstanceId = meshManager.GetInstanceId();
     resources->materialManagerInstanceId = materialManager.GetInstanceId();
     resources->textureManagerInstanceId = textureManager != nullptr
@@ -349,7 +371,7 @@ std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources> BuildResident
         const auto* mesh = FindResidentMesh(meshManager, drawItem.meshPath);
         if (mesh == nullptr)
             return {};
-        auto meshPath = FindRegisteredResourcePath(meshManager, mesh);
+        auto meshPath = registeredPaths.meshes.Find(meshManager, mesh);
         if (meshPath.empty())
             return {};
         auto meshIndex = resources->meshIndicesByPath.find(meshPath);
@@ -388,7 +410,7 @@ std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources> BuildResident
             const auto* material = FindResidentMaterial(materialManager, materialPath);
             if (material == nullptr)
                 return {};
-            auto registeredMaterialPath = FindRegisteredResourcePath(materialManager, material);
+            auto registeredMaterialPath = registeredPaths.materials.Find(materialManager, material);
             if (registeredMaterialPath.empty())
                 return {};
             auto materialIndex = resources->materialIndicesByPath.find(registeredMaterialPath);
@@ -417,7 +439,7 @@ std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources> BuildResident
                         const auto* texture = FindResidentTexture(*textureManager, texturePath);
                         if (texture == nullptr)
                             return {};
-                        const auto registeredTexturePath = FindRegisteredResourcePath(*textureManager, texture);
+                        const auto registeredTexturePath = registeredPaths.textures.Find(*textureManager, texture);
                         if (registeredTexturePath.empty())
                             return {};
                         if (const auto existingTexture = resources->textureIndicesByPath.find(
@@ -474,6 +496,7 @@ BuildResidentResourcesFromLiveObjects(
 
     auto resources = std::make_shared<
         NLS::Editor::ResidentPrefabPreviewResources>();
+    ResidentResourcePaths registeredPaths;
     resources->meshManagerInstanceId = meshManager.GetInstanceId();
     resources->materialManagerInstanceId = materialManager.GetInstanceId();
     resources->textureManagerInstanceId = textureManager != nullptr
@@ -519,7 +542,7 @@ BuildResidentResourcesFromLiveObjects(
             mesh = FindResidentMesh(meshManager, drawItem.meshPath);
         if (mesh == nullptr)
             continue;
-        auto meshPath = FindRegisteredResourcePath(meshManager, mesh);
+        auto meshPath = registeredPaths.meshes.Find(meshManager, mesh);
         if (meshPath.empty() && transientMesh != nullptr && mesh == transientMesh.get())
         {
             // Scene restore may deliberately keep the ready mesh transient so
@@ -567,9 +590,7 @@ BuildResidentResourcesFromLiveObjects(
                 material = meshRenderer->ResolveMaterialAtIndex(static_cast<uint32_t>(slot));
             if (material == nullptr)
                 material = FindResidentMaterial(materialManager, materialPath);
-            const auto registeredMaterialPath = FindRegisteredResourcePath(
-                materialManager,
-                material);
+            const auto registeredMaterialPath = registeredPaths.materials.Find(materialManager, material);
             if (material == nullptr || registeredMaterialPath.empty())
             {
                 resources->hasUnresolvedMaterialBindings = true;
@@ -596,9 +617,7 @@ BuildResidentResourcesFromLiveObjects(
                 auto* boundTexture = FindBoundMaterialTexture(*material, uniformName);
                 auto* managerTexture = FindResidentTexture(*textureManager, texturePath);
                 auto* texture = boundTexture != nullptr ? boundTexture : managerTexture;
-                const auto registeredTexturePath = FindRegisteredResourcePath(
-                    *textureManager,
-                    texture);
+                const auto registeredTexturePath = registeredPaths.textures.Find(*textureManager, texture);
                 if (texture == nullptr ||
                     (registeredTexturePath.empty() && texture->path.empty() && texturePath.empty()))
                 {
@@ -1468,9 +1487,15 @@ ResidentPrefabPreviewRegistry::EnsureLivePrefabSnapshotForScene(
             prefab);
     }
 
-    // Always probe again, including when another scene instance registered the
-    // snapshot first. Different instances can reach resource readiness at
-    // different times, and the registry only promotes richer valid packages.
+    else if (!runtimeCacheIdentity.empty() && !artifactPath.empty())
+    {
+        const auto freshness = BuildPrefabThumbnailDependencyStamp(
+            projectRoot, assetId, sourceAssetPath, canonicalSubAssetKey, artifactPath);
+        if (!freshness.empty() && CanSkipPrefabResourceFallback(assetId, lookupIdentity, meshManager, materialManager, textureManager, MakeKey(runtimeCacheIdentity, freshness)))
+            return std::nullopt;
+    }
+
+    // Partial packages can still be upgraded by a later instance.
     bool completeLiveCandidate = false;
     const bool attachedLive = AttachRegisteredResourcesForLivePrefab(
         assetId,
@@ -1499,7 +1524,8 @@ bool ResidentPrefabPreviewRegistry::CanSkipPrefabResourceFallback(
     const std::string& lookupIdentity,
     const NLS::Core::MeshManager& meshManager,
     const NLS::Core::MaterialManager& materialManager,
-    const NLS::Core::TextureManager* textureManager) const
+    const NLS::Core::TextureManager* textureManager,
+    const std::string& requiredSceneKey) const
 {
     const auto identityPrefix = "prefab:" + assetId.ToString() + ":";
     const auto lookupPrefix = lookupIdentity + "\x1f";
@@ -1520,6 +1546,8 @@ bool ResidentPrefabPreviewRegistry::CanSkipPrefabResourceFallback(
 
     const auto& key = *targetKeys.begin();
     const auto& entry = m_entries.at(key);
+    if (!requiredSceneKey.empty() && (key != requiredSceneKey || entry.sceneLeaseCount == 0u))
+        return false;
     const bool matchesLookup = entry.runtimeCacheIdentity == lookupIdentity ||
         std::any_of(m_aliases.begin(), m_aliases.end(), [&](const auto& alias)
         {

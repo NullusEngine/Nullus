@@ -407,12 +407,23 @@ private:
         const std::filesystem::path& projectRoot,
         const NLS::Core::AssetId& assetId);
     std::string ResolveKeyLocked(const std::string& identity, const std::string& freshnessFingerprint) const;
+    /**
+     * @brief Check whether a single complete package covers the requested prefab.
+     * @param assetId Source asset to check.
+     * @param lookupIdentity Canonical preview identity.
+     * @param meshManager Current mesh registry.
+     * @param materialManager Current material registry.
+     * @param textureManager Current texture registry when available.
+     * @param requiredSceneKey Exact identity and freshness required for scene reuse, or empty after a live probe.
+     * @return Whether all draw items and their resource bindings are valid.
+     */
     [[nodiscard]] bool CanSkipPrefabResourceFallback(
         const NLS::Core::AssetId& assetId,
         const std::string& lookupIdentity,
         const NLS::Core::MeshManager& meshManager,
         const NLS::Core::MaterialManager& materialManager,
-        const NLS::Core::TextureManager* textureManager) const;
+        const NLS::Core::TextureManager* textureManager,
+        const std::string& requiredSceneKey = {}) const;
     void RemoveAliasesForKeyLocked(const std::string& key);
     void ReleaseLease(const std::string& key, bool sceneLease);
     std::shared_ptr<const std::vector<uint8_t>> TakePreparedMeshPayload(

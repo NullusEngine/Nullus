@@ -1054,6 +1054,7 @@ void SceneView::UpdateActivePrefabDragInstance(
         if (result.dragDrop.deferredAssetReferenceResolutionRequested)
         {
             NLS::Editor::PrefabInstanceAssetResolutionOptions resolutionOptions;
+            resolutionOptions.streamingBudget = GetInteractivePrefabRendererResourceStreamingBudget();
             resolutionOptions.hideRootUntilRendererResourcesReady = false;
             resolutionOptions.keepRootRenderingSuppressedOnFailure = true;
             resolutionOptions.rendererDependencyTemplates = result.dragDrop.rendererDependencyTemplates;

@@ -1798,150 +1798,6 @@ std::string NormalizePreviewResourcePathKey(std::string path)
     return std::filesystem::path(path).lexically_normal().generic_string();
 }
 
-std::string ToProjectRelativeResourcePath(
-    const std::string& path,
-    const std::string& projectAssetsRoot)
-{
-    if (path.empty() || projectAssetsRoot.empty())
-        return {};
-
-    const auto absolutePath = std::filesystem::path(path).lexically_normal();
-    if (!absolutePath.is_absolute())
-        return {};
-
-    auto assetsRoot = std::filesystem::path(projectAssetsRoot).lexically_normal();
-    while (!assetsRoot.empty() && !assetsRoot.has_filename())
-        assetsRoot = assetsRoot.parent_path();
-
-    const auto projectRoot = assetsRoot.parent_path();
-    if (projectRoot.empty())
-        return {};
-
-    const auto relative = absolutePath.lexically_relative(projectRoot.lexically_normal());
-    if (relative.empty() || relative.is_absolute())
-        return {};
-
-    for (const auto& part : relative)
-    {
-        if (part == "..")
-            return {};
-    }
-
-    return relative.generic_string();
-}
-
-std::vector<std::string> BuildEquivalentResourcePathCandidates(
-    const std::string& path,
-    const std::string& resolvedPath,
-    const std::string& projectAssetsRoot)
-{
-    std::vector<std::string> candidates;
-    auto addCandidate = [&candidates](const std::string& candidate)
-    {
-        if (candidate.empty() ||
-            std::find(candidates.begin(), candidates.end(), candidate) != candidates.end())
-        {
-            return;
-        }
-        candidates.push_back(candidate);
-    };
-
-    auto addPathVariants = [&addCandidate](const std::string& candidate)
-    {
-        if (candidate.empty())
-            return;
-
-        addCandidate(candidate);
-        const auto normalized = std::filesystem::path(candidate).lexically_normal();
-        addCandidate(normalized.string());
-        addCandidate(normalized.generic_string());
-    };
-
-    addPathVariants(path);
-    addPathVariants(resolvedPath);
-    addPathVariants(ToProjectRelativeResourcePath(
-        resolvedPath.empty() ? path : resolvedPath,
-        projectAssetsRoot));
-    return candidates;
-}
-
-template <typename ResourceManagerType>
-auto FindCachedResourceByEquivalentPath(
-    ResourceManagerType& resourceManager,
-    const std::vector<std::string>& candidates)
-    -> decltype(resourceManager.GetResource(std::declval<std::string>(), false))
-{
-    for (const auto& candidate : candidates)
-    {
-        if (auto* cached = resourceManager.GetResource(candidate, false))
-            return cached;
-    }
-
-    const auto resources = resourceManager.GetResources();
-    std::vector<std::string> normalizedCandidates;
-    normalizedCandidates.reserve(candidates.size());
-    for (const auto& candidate : candidates)
-    {
-        auto normalized = NormalizePreviewResourcePathKey(candidate);
-        if (!normalized.empty() &&
-            std::find(normalizedCandidates.begin(), normalizedCandidates.end(), normalized) ==
-                normalizedCandidates.end())
-        {
-            normalizedCandidates.push_back(std::move(normalized));
-        }
-    }
-
-    for (const auto& [resourcePath, resource] : resources)
-    {
-        if (resource == nullptr)
-            continue;
-
-        const auto normalizedResourcePath = NormalizePreviewResourcePathKey(resourcePath);
-        if (std::find(normalizedCandidates.begin(), normalizedCandidates.end(), normalizedResourcePath) !=
-            normalizedCandidates.end())
-        {
-            return resource;
-        }
-    }
-
-    return nullptr;
-}
-
-NLS::Core::MaterialManager::Material* FindCachedMaterialByEquivalentPath(
-    NLS::Core::MaterialManager& materialManager,
-    const std::string& path)
-{
-    if (auto* material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(path))
-        return material;
-
-    static std::mutex negativeMemoMutex;
-    static std::unordered_map<std::string, size_t> negativeMemo;
-    const size_t resourceCount = materialManager.GetResourceCount();
-    {
-        std::lock_guard lock(negativeMemoMutex);
-        if (const auto found = negativeMemo.find(path);
-            found != negativeMemo.end() && found->second == resourceCount)
-        {
-            return nullptr;
-        }
-    }
-
-    auto* cached = FindCachedResourceByEquivalentPath(
-        materialManager,
-        BuildEquivalentResourcePathCandidates(
-            path,
-            NLS::Core::MaterialManager::ResolveResourcePath(path),
-            {}));
-    {
-        std::lock_guard lock(negativeMemoMutex);
-        if (cached != nullptr)
-            negativeMemo.erase(path);
-        else
-            negativeMemo[path] = resourceCount;
-    }
-    return cached;
-}
-
 NLS::Core::TextureManager::Texture2D* FindCachedTextureByEquivalentPath(
     NLS::Core::TextureManager& textureManager,
     const std::string& path)
@@ -2029,36 +1885,10 @@ NLS::Core::MeshManager::Mesh* FindCachedMeshByEquivalentPath(
     NLS::Core::MeshManager& meshManager,
     const std::string& path)
 {
-    // Resolution polls this on every step for each pending mesh task. A miss
-    // used to copy and normalize-scan the whole mesh cache every time; memoize
-    // misses keyed by registry size so repeated polls stay O(1) until a new
-    // mesh registers.
-    static std::mutex negativeMemoMutex;
-    static std::unordered_map<std::string, size_t> negativeMemo;
-    const size_t resourceCount = meshManager.GetResourceCount();
-    {
-        std::lock_guard lock(negativeMemoMutex);
-        if (const auto found = negativeMemo.find(path);
-            found != negativeMemo.end() && found->second == resourceCount)
-        {
-            return nullptr;
-        }
-    }
-
-    auto* cached = FindCachedResourceByEquivalentPath(
-        meshManager,
-        BuildEquivalentResourcePathCandidates(
-            path,
-            NLS::Core::MeshManager::ResolveResourcePath(path),
-            NLS::Core::MeshManager::ProjectAssetsRoot()));
-    {
-        std::lock_guard lock(negativeMemoMutex);
-        if (cached != nullptr)
-            negativeMemo.erase(path);
-        else
-            negativeMemo[path] = resourceCount;
-    }
-    return cached;
+    if (auto* cached = meshManager.GetResource(path, false))
+        return cached;
+    return meshManager.FindRegisteredMeshByResolvedArtifactPath(
+        NLS::Core::MeshManager::ResolveArtifactResourcePath(path));
 }
 
 void ApplyRendererResourceMaterialPathHints(
@@ -2719,8 +2549,7 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
     {
         const auto pathIndex = state.nextMaterialPrewarmPath++;
         const auto& materialPath = state.materialPrewarmPaths[pathIndex];
-        if (FindCachedMaterialByEquivalentPath(materialManager, materialPath) != nullptr ||
-            materialManager.IsAsyncArtifactLoadFailed(materialPath))
+        if (materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath) != nullptr || materialManager.IsAsyncArtifactLoadFailed(materialPath))
         {
             continue;
         }
@@ -2772,6 +2601,18 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
     }
 }
 
+bool IsMeshTaskAlreadyCached(const RendererResourceResolutionTask& task)
+{
+    if (task.kind != RendererResourceResolutionTaskKind::Mesh || task.modelPath.empty())
+        return false;
+
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
+        return false;
+
+    auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
+    return FindCachedMeshByEquivalentPath(meshManager, task.modelPath) != nullptr;
+}
+
 void PrewarmRendererResourceMeshArtifacts(
     NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
@@ -2781,30 +2622,20 @@ void PrewarmRendererResourceMeshArtifacts(
         return;
     }
 
-    // Bound the prewarm by the per-frame mesh budget instead of the in-flight
-    // cap. Scheduling every mesh at once put hundreds of artifact reads on the
-    // startup path (Sponza measured ~6s inside the resource queue); the frame
-    // loop keeps draining the same set and the pop pass also starts loads, so a
-    // small head start preserves pipelining without blocking scene restore.
-    // NLS_STARTUP_MESH_PREWARM=all restores the previous unbounded behavior for
-    // A/B diagnosis of startup-only rendering regressions.
+    // Decoded meshes waiting in the queue still occupy the read-ahead window.
+    const auto active = CountInFlightMeshRendererResourceTasks(state) + static_cast<size_t>(std::count_if(state.remainingTasks.begin(), state.remainingTasks.end(), [](const RendererResourceResolutionTask& task)
+                                                                                                          { return task.meshLoad != nullptr; }));
+    if (active >= state.streamingBudget.maxInflightMeshLoads)
+        return;
+
     size_t maxScheduledLoads = state.streamingBudget.meshPrewarmsPerFrame;
     if (const char* override = std::getenv("NLS_STARTUP_MESH_PREWARM");
         state.shareSceneLoadFrameBudget && override != nullptr && std::string_view(override) == "all")
     {
         maxScheduledLoads = state.streamingBudget.maxInflightMeshLoads;
     }
+    maxScheduledLoads = std::min(maxScheduledLoads, state.streamingBudget.maxInflightMeshLoads - active);
     if (maxScheduledLoads == 0u)
-        return;
-
-    const bool anyUnstartedMeshLoad = std::any_of(
-        state.remainingTasks.begin(),
-        state.remainingTasks.end(),
-        [](const RendererResourceResolutionTask& task)
-        {
-            return task.kind == RendererResourceResolutionTaskKind::Mesh && !task.meshLoad;
-        });
-    if (!anyUnstartedMeshLoad)
         return;
 
     std::unordered_set<std::string> requestedPaths;
@@ -2816,14 +2647,14 @@ void PrewarmRendererResourceMeshArtifacts(
             continue;
 
         const std::string pathKey = NormalizePreviewResourcePathKey(task.modelPath);
-        if (!pathKey.empty() && !requestedPaths.insert(pathKey).second)
+        if ((!pathKey.empty() && !requestedPaths.insert(pathKey).second) || IsMeshTaskAlreadyCached(task))
             continue;
 
         if (StartMeshArtifactLoad(actions, task, state))
             ++scheduledLoads;
         else if (task.meshLoad)
             ++sharedLoads;
-        if (scheduledLoads >= maxScheduledLoads)
+        if (scheduledLoads + sharedLoads >= maxScheduledLoads)
             break;
     }
 
@@ -2857,7 +2688,7 @@ void PrewarmRendererResourceMaterialTextures(RendererResourceResolutionState& st
         if (remainingSlots == 0u)
             return;
 
-        auto* material = FindCachedMaterialByEquivalentPath(materialManager, materialPath);
+        auto* material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath);
         if (material == nullptr || !material->IsValid())
             continue;
 
@@ -3125,7 +2956,7 @@ bool BindDeferredMaterialPaths(
             }
         }
         if (material == nullptr)
-            material = FindCachedMaterialByEquivalentPath(materialManager, task.materialPaths[index]);
+            material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(task.materialPaths[index]);
         if (!material || !material->IsValid())
         {
             TrackRendererResourceAsyncInterest(
@@ -3270,27 +3101,19 @@ bool BindDeferredMeshPath(
     }
 
     auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
+    {
+        NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::FindCachedMesh");
+        if (auto* cached = FindCachedMeshByEquivalentPath(meshManager, task.modelPath))
+        {
+            meshFilter.SetResolvedMeshFromReference(cached);
+            meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+            return true;
+        }
+    }
     if (!task.meshLoad)
     {
-        NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::FindCachedMesh");
-        if (auto* cached = FindCachedMeshByEquivalentPath(meshManager, task.modelPath))
-        {
-            meshFilter.SetResolvedMeshFromReference(cached);
-            meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
-            return true;
-        }
         markPending("mesh-load-null-and-cache-miss");
         return false;
-    }
-
-    {
-        NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::FindCachedMesh");
-        if (auto* cached = FindCachedMeshByEquivalentPath(meshManager, task.modelPath))
-        {
-            meshFilter.SetResolvedMeshFromReference(cached);
-            meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
-            return true;
-        }
     }
 
     std::shared_ptr<NLS::Render::Mesh> transientMesh;
@@ -3457,7 +3280,7 @@ bool TryCollectCachedRuntimeMaterialBinding(
             }
             else
             {
-                material = FindCachedMaterialByEquivalentPath(materialManager, materialPath);
+                material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath);
                 cachedRuntimeMaterialsByPath.emplace(materialCacheKey, material);
             }
         }
@@ -3767,18 +3590,6 @@ bool TryBindPrefabInstanceCachedRendererResources(
         return false;
     }
     return true;
-}
-
-bool IsMeshTaskAlreadyCached(const RendererResourceResolutionTask& task)
-{
-    if (task.kind != RendererResourceResolutionTaskKind::Mesh || task.modelPath.empty())
-        return false;
-
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
-        return false;
-
-    auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
-    return FindCachedMeshByEquivalentPath(meshManager, task.modelPath) != nullptr;
 }
 
 template<typename FrameBudgetExpired>
@@ -7859,7 +7670,7 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
                 if (resolvedMaterialPaths.contains(NormalizePreviewResourcePathKey(path)))
                     ++matchedResolvedMaterialPaths;
 
-                auto* material = FindCachedMaterialByEquivalentPath(m_context.materialManager, path);
+                auto* material = m_context.materialManager.FindRegisteredMaterialByEquivalentArtifactPath(path);
                 if (material && !material->IsValid() &&
                     !material->GetShaderLabSourcePath().empty() &&
                     NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
@@ -8051,7 +7862,8 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
     RegisterRendererResourceResolutionState(state);
     RefreshPrefabPendingResourcePresentation(*this, state->prefabAssetId);
     PrewarmRendererResourceMeshArtifacts(*this, *state);
-    PrewarmRendererResourceMaterialArtifacts(*state);
+    if (state->shareSceneLoadFrameBudget)
+        PrewarmRendererResourceMaterialArtifacts(*state);
     previewHandoffGuard.Disarm();
     DelayAction(
         [this, state]

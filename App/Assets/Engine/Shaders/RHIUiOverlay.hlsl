@@ -176,10 +176,8 @@ float4 PSMain(VSOutput input) : SV_Target0
         const float2 q = abs(local) - halfSize + corner;
         const float distance = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - corner;
         const float softness = max(maskSoftness, 0.5f);
-        float coverage = smoothstep(-softness, softness, distance);
-        if (maskMode > 1.5f)
-            coverage = 1.0f - coverage;
-        result.a *= coverage;
+        const float inside = 1.0f - smoothstep(-softness, softness, distance);
+        result.a *= maskMode > 1.5f ? 1.0f - inside : inside;
     }
     return result;
 }

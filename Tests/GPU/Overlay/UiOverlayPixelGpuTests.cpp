@@ -283,6 +283,55 @@ TEST_F(UiOverlayPixelGpu, PageTexturesReachTheScreenThroughTheOverlayShader)
 #endif
 }
 
+TEST_F(UiOverlayPixelGpu, RoundedPreviewMaskKeepsInteriorAndClipsCornersUnlessInverted)
+{
+#if !defined(_WIN32) || !defined(NLS_ENABLE_TEST_HOOKS)
+    GTEST_SKIP() << "DX12 acceptance with test hooks";
+#else
+    OverlayHarness harness;
+    std::string error;
+    ASSERT_TRUE(harness.Initialize(error)) << error;
+    auto& atlas = NLS::UI::GetSharedUIFontAtlas();
+    atlas.Clear();
+    atlas.Configure(kPageSize, kPageSize, 4u);
+    ASSERT_TRUE(atlas.EnsurePage(0u));
+    ASSERT_TRUE(atlas.PaintPageForTesting(0u, {255u, 255u, 255u, 255u}));
+
+    NLS::UI::UIDrawSnapshot source;
+    source.frameId = 1u;
+    source.viewportWidth = kWidth;
+    source.viewportHeight = kHeight;
+    const auto page = NLS::UI::MakeUiFontAtlasTextureId(0u);
+    for (const bool inverted : {false, true})
+    {
+        const float x = inverted ? 32.0f : 0.0f;
+        NLS::UI::UIDrawMaskLayer mask;
+        mask.kind = NLS::UI::UIMaskKind::Rect;
+        mask.rect = {x, 16.0f, x + 32.0f, 48.0f};
+        mask.cornerRadii = {8.0f, 8.0f, 8.0f, 8.0f};
+        mask.inverted = inverted;
+        const auto layer = source.AddMaskLayer(mask);
+        source.currentMaskStackIndex = source.InternMaskStack(&layer, 1u);
+        source.AddTexturedQuad(x, 16.0f, x + 32.0f, 48.0f, {0.25f, 0.25f}, {0.75f, 0.75f}, {1.0f, 0.0f, 0.0f, 1.0f}, NLS::UI::UIClipIndexNone, page, 0u, 1u);
+    }
+
+    std::vector<uint8_t> pixels;
+    ASSERT_TRUE(harness.Draw(source, pixels, error)) << error;
+    const std::array<uint8_t, 4> red{255u, 0u, 0u, 255u};
+    const std::array<uint8_t, 4> black{0u, 0u, 0u, 255u};
+    EXPECT_EQ(PixelAt(pixels, 16, 32), red);
+    EXPECT_EQ(PixelAt(pixels, 48, 32), black);
+    for (const int x : {0, 31})
+    {
+        for (const int y : {16, 47})
+        {
+            EXPECT_EQ(PixelAt(pixels, x, y), black);
+            EXPECT_EQ(PixelAt(pixels, x + 32, y), red);
+        }
+    }
+#endif
+}
+
 TEST_F(UiOverlayPixelGpu, ResizingChildClipsCommandsAtIndependentFramebufferScales)
 {
 #if !defined(_WIN32) || !defined(NLS_ENABLE_TEST_HOOKS)

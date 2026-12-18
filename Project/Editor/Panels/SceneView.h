@@ -132,6 +132,12 @@ namespace NLS::Editor
 		virtual void Update(float p_deltaTime) override;
 		void UpdateCameraAfterUi(float deltaTime, bool uiConsumedPointer);
 		void EnsureRenderer() override;
+        /**
+         * @brief Warm the imported model cache while the pointer travels to the Scene View.
+         * @param payload Primary asset of a confirmed drag gesture.
+         */
+        static void PreloadDraggedModel(const EditorAssetDragPayload& payload);
+
         // DragAndDrop delivery into a Scene View. The editor's global drag service calls this
         // while a payload hovers the view and once with `delivered` on release. `localPointer` is
         // panel-content space; without it the legacy window mouse position is used.

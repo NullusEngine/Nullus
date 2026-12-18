@@ -46,7 +46,15 @@ public:
     using SceneObjectDragOverHandler = std::function<DragVisualMode(const std::vector<InspectorTargetHandle>* targets, NLS::Maths::Vector2 position)>;
     using SceneObjectDropHandler = std::function<DragVisualMode(const std::vector<InspectorTargetHandle>& targets, NLS::Maths::Vector2 position)>;
 
-    void SetHandlers(DragOverHandler dragOver, DropHandler drop);
+    using AssetDragStartHandler = std::function<void(const EditorAssetDragPayload&)>;
+
+    /**
+     * @brief Set the handlers for asset drag gestures.
+     * @param dragOver Updates target feedback and clears it when the gesture ends.
+     * @param drop Delivers each dragged asset on release.
+     * @param onStart Receives the primary asset once when movement begins with the button held.
+     */
+    void SetHandlers(DragOverHandler dragOver, DropHandler drop, AssetDragStartHandler onStart = {});
     void SetSceneObjectHandlers(SceneObjectDragOverHandler dragOver, SceneObjectDropHandler drop);
 
     // A panel calls this on press. The position is in main-window surface coordinates.
@@ -101,6 +109,7 @@ private:
     NLS::Maths::Vector2 m_position{};
     uint32_t m_modifiers = 0u;
     DragVisualMode m_visualMode = DragVisualMode::None;
+    AssetDragStartHandler m_onAssetDragStart;
     DragOverHandler m_dragOver;
     DropHandler m_drop;
     SceneObjectDragOverHandler m_sceneDragOver;

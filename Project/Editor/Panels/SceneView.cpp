@@ -867,6 +867,23 @@ DragVisualMode SceneView::HandleExternalAssetDrag(const EditorAssetDragPayload* 
     return payload != nullptr ? DragVisualMode::Copy : DragVisualMode::None;
 }
 
+void SceneView::PreloadDraggedModel(const EditorAssetDragPayload& payload)
+{
+    if (payload.generatedBrowserSubAsset && !payload.generatedModelPrefab)
+        return;
+
+    std::string path;
+    std::string subAssetKey;
+    NLS::Core::AssetId assetId;
+    auto type = NLS::Core::AssetType::Unknown;
+    if (!TryCacheSceneViewImportedPrefabPayload(payload, path, subAssetKey, assetId, type) || type != NLS::Core::AssetType::ModelScene)
+        return;
+
+    EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
+    if (!bridge.TryFindImportedPrefabHotCacheKey(path, subAssetKey, assetId, type, UnifiedPrefabReadiness::MeshMaterialTextureReady))
+        ScheduleSceneViewImportedPrefabPreloadOnce(payload);
+}
+
 void SceneView::OnDisplayWindowMenu(UI::GenericMenu& menu)
 {
     menu.AddItem("2D", [this]

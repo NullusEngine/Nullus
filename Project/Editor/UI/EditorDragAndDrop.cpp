@@ -15,8 +15,9 @@ constexpr uint32_t kModifierControl = 1u << 1u;
 constexpr uint32_t kModifierSuper = 1u << 3u;
 } // namespace
 
-void EditorDragAndDrop::SetHandlers(DragOverHandler dragOver, DropHandler drop)
+void EditorDragAndDrop::SetHandlers(DragOverHandler dragOver, DropHandler drop, AssetDragStartHandler onStart)
 {
+    m_onAssetDragStart = std::move(onStart);
     m_dragOver = std::move(dragOver);
     m_drop = std::move(drop);
 }
@@ -92,7 +93,11 @@ void EditorDragAndDrop::Update(const NLS::Maths::Vector2 position, const bool pr
         const float dx = position.x - m_start.x;
         const float dy = position.y - m_start.y;
         if (dx * dx + dy * dy > kDragThreshold * kDragThreshold)
+        {
             m_dragging = true;
+            if (primaryButtonDown && m_kind == PayloadKind::Asset && m_onAssetDragStart)
+                m_onAssetDragStart(m_payload);
+        }
         else if (!primaryButtonDown)
         {
             // A press that never moved is a click; the panel's own click handling owns it.

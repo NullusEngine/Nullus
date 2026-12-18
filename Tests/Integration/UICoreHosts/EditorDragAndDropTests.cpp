@@ -181,6 +181,32 @@ TEST(EditorDragAndDropTests, CancellingASceneObjectDragClearsTheHover)
     EXPECT_TRUE(cleared);
 }
 
+TEST(EditorDragAndDropTests, AssetPreparationRunsOncePerConfirmedDragForThePrimaryAsset)
+{
+    EditorDragAndDrop drag;
+    std::vector<std::string> started;
+    drag.SetHandlers({}, {}, [&](const EditorAssetDragPayload& payload)
+                     { started.emplace_back(payload.assetPath); });
+
+    const auto first = MakePayload("Hero.gltf");
+    const auto second = MakePayload("Prop.fbx");
+    drag.Begin(first, {10, 20});
+    drag.Update({16, 20}, true);
+    drag.Update({16, 20}, false);
+    EXPECT_TRUE(started.empty());
+
+    drag.BeginMany({first, second}, {10, 20});
+    drag.Update({17, 20}, true);
+    drag.Update({34, 24}, true);
+    drag.Cancel();
+    EXPECT_EQ(started, (std::vector<std::string>{"Hero.gltf"}));
+
+    drag.Begin(second, {10, 20});
+    drag.Update({10, 28}, true);
+    drag.Update({10, 30}, false);
+    EXPECT_EQ(started, (std::vector<std::string>{"Hero.gltf", "Prop.fbx"}));
+}
+
 TEST(EditorDragAndDropTests, ThresholdIsSixPixels)
 {
     EditorDragAndDrop drag;

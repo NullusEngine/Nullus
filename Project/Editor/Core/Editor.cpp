@@ -1687,7 +1687,8 @@ void Editor::Editor::SetupUI()
         [routeAssetDrag](const EditorAssetDragPayload& payload, Maths::Vector2 position)
         {
             return routeAssetDrag(&payload, position, true);
-        });
+        },
+        SceneView::PreloadDraggedModel);
 
     const auto routeSceneObjectDrag = [this](const std::vector<InspectorTargetHandle>* targets, Maths::Vector2 position, bool delivered)
     {

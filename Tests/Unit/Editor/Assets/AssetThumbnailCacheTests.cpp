@@ -2128,6 +2128,20 @@ size_t CountArtifactTelemetryStageForPathSuffix(
                 record.path.compare(record.path.size() - pathSuffix.size(), pathSuffix.size(), pathSuffix) == 0;
         }));
 }
+} // namespace
+
+TEST(AssetThumbnailCacheTests, CacheKeyUnifiesResolvedAndPublishedContentPaths)
+{
+    using namespace NLS::Editor;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    auto request = MakeThumbnailRequest(root, "prefab:Hero");
+    request.artifactPath = "Library/Artifacts/ab/ab" + std::string(62, '1');
+    const auto published = BuildAssetThumbnailCacheKey(request);
+    request.artifactPath = (root / request.artifactPath).generic_string();
+    EXPECT_EQ(published, BuildAssetThumbnailCacheKey(request));
+    request.artifactPath.back() = '2';
+    EXPECT_NE(published, BuildAssetThumbnailCacheKey(request));
+    std::filesystem::remove_all(root);
 }
 
 TEST(AssetThumbnailCacheTests, CacheKeyIncludesAssetIdentitySubAssetFreshnessAndSettings)

@@ -586,6 +586,12 @@ std::vector<AssetThumbnailFreshnessInput> SortedFreshnessInputs(
     return inputs;
 }
 
+std::string ArtifactRecordStamp(const std::string& artifactPath)
+{
+    const auto portable = NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
+    return portable.empty() ? NormalizeEditorAssetPath(artifactPath) : NormalizeEditorAssetPath(portable);
+}
+
 std::vector<std::string> BuildAssetThumbnailCommonKeyParts(const AssetThumbnailRequest& request)
 {
     std::vector<std::string> parts;
@@ -594,15 +600,14 @@ std::vector<std::string> BuildAssetThumbnailCommonKeyParts(const AssetThumbnailR
         request.assetId.ToString(),
         NormalizeEditorAssetPath(request.sourceAssetPath),
         request.subAssetKey,
-        NormalizeEditorAssetPath(request.artifactPath),
+        ArtifactRecordStamp(request.artifactPath),
         KindToString(request.kind),
         std::to_string(request.requestedSize),
         request.previewRendererVersion,
         request.settingsFingerprint,
         request.dependencyStamp,
         request.colorSpaceMode,
-        request.hdrMode
-    };
+        request.hdrMode};
     return parts;
 }
 
@@ -1368,15 +1373,6 @@ std::string FileStampForFreshness(const std::filesystem::path& path)
 
     return std::to_string(size) + ":" +
         std::to_string(static_cast<std::intmax_t>(writeTime.time_since_epoch().count()));
-}
-
-std::string ArtifactRecordStamp(const std::string& artifactPath)
-{
-    const auto portable =
-        NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
-    return portable.empty()
-        ? NormalizeEditorAssetPath(artifactPath)
-        : NormalizeEditorAssetPath(portable);
 }
 
 std::optional<std::filesystem::path> ResolveMetadataArtifactPath(

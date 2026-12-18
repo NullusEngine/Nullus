@@ -10,6 +10,27 @@
 
 namespace NLS::Render
 {
+/**
+ * @brief Convert a validated texel region to the physical extent of its DX12 staging footprint.
+ * @param format Target texture format.
+ * @param extent Logical dimensions of the region, which may end at a partial block on a mip edge.
+ * @return Extent covering all source blocks with the original depth.
+ */
+inline constexpr RHIExtent3D GetDX12TextureCopyFootprintExtent(TextureFormat format, RHIExtent3D extent)
+{
+    const auto* descriptor = GetTextureFormatDescriptor(format);
+    if (!descriptor || !descriptor->isCompressed)
+        return extent;
+
+    const auto roundToBlock = [](uint32_t size, uint32_t block)
+    {
+        return ((size + block - 1u) / block) * block;
+    };
+    extent.width = roundToBlock(extent.width, descriptor->blockWidth);
+    extent.height = roundToBlock(extent.height, descriptor->blockHeight);
+    return extent;
+}
+
     struct NLS_RENDER_API DX12TextureUploadSubresource
     {
         uint32_t mipLevel = 0;

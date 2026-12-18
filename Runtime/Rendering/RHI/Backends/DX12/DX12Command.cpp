@@ -7,6 +7,7 @@
 #include "Rendering/RHI/Backends/DX12/DX12InfoQueueUtils.h"
 #include "Rendering/RHI/Backends/DX12/DX12RenderPassUtils.h"
 #include "Rendering/RHI/Backends/DX12/DX12Resource.h"
+#include "Rendering/RHI/Backends/DX12/DX12TextureUploadUtils.h"
 #include "Rendering/RHI/Backends/DX12/DX12TextureViewUtils.h"
 
 #include <algorithm>
@@ -2034,9 +2035,10 @@ namespace NLS::Render
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 		footprint.Offset = desc.bufferOffset;
 		footprint.Footprint.Format = format;
-		footprint.Footprint.Width = desc.extent.width;
-		footprint.Footprint.Height = desc.extent.height;
-		footprint.Footprint.Depth = 1;
+        const auto physical = GetDX12TextureCopyFootprintExtent(destinationDesc.format, desc.extent);
+        footprint.Footprint.Width = physical.width;
+        footprint.Footprint.Height = physical.height;
+        footprint.Footprint.Depth = 1;
 		footprint.Footprint.RowPitch = sourceRowPitch;
 
 		D3D12_TEXTURE_COPY_LOCATION srcLocation{};
@@ -2050,22 +2052,13 @@ namespace NLS::Render
 		const uint32_t mipLevels = (std::max)(destinationDesc.mipLevels, 1u);
 		dstLocation.SubresourceIndex = desc.arrayLayer * mipLevels + desc.mipLevel;
 
-		D3D12_BOX srcBox{};
-		srcBox.left = 0;
-		srcBox.top = 0;
-		srcBox.front = 0;
-		srcBox.right = desc.extent.width;
-		srcBox.bottom = desc.extent.height;
-		srcBox.back = 1;
-
         const auto* formatDesc = NLS::Render::GetTextureFormatDescriptor(destinationDesc.format);
         const uint64_t slicePitch = desc.slicePitch ? desc.slicePitch :
             uint64_t(sourceRowPitch) * ((desc.extent.height + formatDesc->blockHeight - 1u) / formatDesc->blockHeight);
         for (uint32_t z = 0; z < desc.extent.depth; ++z)
         {
             srcLocation.PlacedFootprint.Offset = desc.bufferOffset + uint64_t(z) * slicePitch;
-            m_commandList->CopyTextureRegion(&dstLocation, desc.textureOffset.x,
-                desc.textureOffset.y, desc.textureOffset.z + z, &srcLocation, &srcBox);
+            m_commandList->CopyTextureRegion(&dstLocation, desc.textureOffset.x, desc.textureOffset.y, desc.textureOffset.z + z, &srcLocation, nullptr);
         }
 #else
 		(void)desc;

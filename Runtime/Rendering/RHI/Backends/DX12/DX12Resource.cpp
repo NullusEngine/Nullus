@@ -724,31 +724,25 @@ namespace NLS::Render
 		sourceLocation.PlacedFootprint.Offset = 0u;
 		sourceLocation.PlacedFootprint.Footprint.Format =
 			NLS::Render::ToDXGIFormat(textureDesc.format);
-		sourceLocation.PlacedFootprint.Footprint.Width = update.extent.width;
-		sourceLocation.PlacedFootprint.Footprint.Height = update.extent.height;
-		sourceLocation.PlacedFootprint.Footprint.Depth = 1u;
+        const auto physical = NLS::Render::GetDX12TextureCopyFootprintExtent(textureDesc.format, update.extent);
+        sourceLocation.PlacedFootprint.Footprint.Width = physical.width;
+        sourceLocation.PlacedFootprint.Footprint.Height = physical.height;
+        sourceLocation.PlacedFootprint.Footprint.Depth = 1u;
 		sourceLocation.PlacedFootprint.Footprint.RowPitch = nativeRowPitch;
 		D3D12_TEXTURE_COPY_LOCATION destinationLocation{};
 		destinationLocation.pResource = textureResource;
 		destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         destinationLocation.SubresourceIndex = update.arrayLayer * textureDesc.mipLevels + update.mipLevel;
-		D3D12_BOX sourceBox{};
-		sourceBox.left = 0u;
-		sourceBox.top = 0u;
-		sourceBox.front = 0u;
-		sourceBox.right = update.extent.width;
-		sourceBox.bottom = update.extent.height;
-		sourceBox.back = 1u;
         for (uint32_t z = 0; z < update.extent.depth; ++z)
         {
-        sourceLocation.PlacedFootprint.Offset = z * nativeSlicePitch;
-        commandList->CopyTextureRegion(
-			&destinationLocation,
-			update.x,
-			update.y,
-            update.z + z,
-			&sourceLocation,
-			&sourceBox);
+            sourceLocation.PlacedFootprint.Offset = z * nativeSlicePitch;
+            commandList->CopyTextureRegion(
+                &destinationLocation,
+                update.x,
+                update.y,
+                update.z + z,
+                &sourceLocation,
+                nullptr);
         }
 
 		outFinalState = textureDesc.usage != NLS::Render::TextureUsageFlags::None

@@ -5,6 +5,28 @@
 
 #include "Rendering/RHI/Backends/DX12/DX12TextureUploadUtils.h"
 
+TEST(DX12TextureUploadUtilsTests, StagingFootprintsCoverWholeBlocksAtMipEdges)
+{
+    using namespace NLS::Render;
+    const auto tiny = GetDX12TextureCopyFootprintExtent(TextureFormat::BC1, {1u, 2u, 1u});
+    EXPECT_EQ(tiny.width, 4u);
+    EXPECT_EQ(tiny.height, 4u);
+
+    const auto edge = GetDX12TextureCopyFootprintExtent(TextureFormat::BC7, {7u, 5u, 1u});
+    EXPECT_EQ(edge.width, 8u);
+    EXPECT_EQ(edge.height, 8u);
+    EXPECT_EQ(CalculateTextureSlicePitch(TextureFormat::BC7, edge.width, edge.height), 64u);
+
+    const auto aligned = GetDX12TextureCopyFootprintExtent(TextureFormat::BC5, {8u, 4u, 1u});
+    EXPECT_EQ(aligned.width, 8u);
+    EXPECT_EQ(aligned.height, 4u);
+
+    const auto raw = GetDX12TextureCopyFootprintExtent(TextureFormat::RGBA8, {7u, 5u, 3u});
+    EXPECT_EQ(raw.width, 7u);
+    EXPECT_EQ(raw.height, 5u);
+    EXPECT_EQ(raw.depth, 3u);
+}
+
 TEST(DX12TextureUploadUtilsTests, BuildsSingleSubresourcePlanFor2DTexture)
 {
     NLS::Render::RHITextureDesc desc;

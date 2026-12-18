@@ -185,15 +185,6 @@ std::string MetadataCacheKey(const std::filesystem::path& path)
     return path.lexically_normal().generic_string();
 }
 
-#ifdef _WIN32
-bool PathHasWindowsReparsePoint(const std::filesystem::path& path)
-{
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
-}
-#endif
-
 FilesystemContainmentStamp BuildFilesystemContainmentStamp(const std::filesystem::path& path)
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -202,7 +193,6 @@ FilesystemContainmentStamp BuildFilesystemContainmentStamp(const std::filesystem
     FilesystemContainmentStamp stamp;
 #ifdef _WIN32
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    const bool hasReparsePoint = PathHasWindowsReparsePoint(path);
     if (attributes == INVALID_FILE_ATTRIBUTES)
     {
         const DWORD error = GetLastError();
@@ -215,7 +205,7 @@ FilesystemContainmentStamp BuildFilesystemContainmentStamp(const std::filesystem
         return stamp;
     }
 
-    if (hasReparsePoint)
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u)
         stamp.type = std::filesystem::file_type::symlink;
     else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u)
         stamp.type = std::filesystem::file_type::directory;
@@ -293,11 +283,9 @@ std::string CacheEntryContainmentCacheKey(
     const std::filesystem::path& cacheRoot,
     const AssetThumbnailCacheEntry& entry)
 {
-    return MetadataCacheKey(projectRoot) + "|" +
-        MetadataCacheKey(cacheRoot) + "|" +
-        entry.cacheKey + "|" +
-        MetadataCacheKey(entry.imagePath) + "|" +
-        MetadataCacheKey(entry.metadataPath);
+    // A pack's virtual image selectors all address the same file. Each read
+    // still checks the selector's own filesystem stamp and the pack's parents.
+    return MetadataCacheKey(projectRoot) + "|" + MetadataCacheKey(cacheRoot) + "|" + MetadataCacheKey(entry.metadataPath);
 }
 
 std::string CacheRootContainmentCacheKey(

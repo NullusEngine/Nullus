@@ -13797,8 +13797,14 @@ TEST(AssetThumbnailCacheTests, PackGroupsSubAssetsByMainArtifact)
         ASSERT_TRUE(entry.has_value());
         ASSERT_TRUE(WriteAssetThumbnailCacheFile(request, entry->imagePath, TinyPng()));
         ASSERT_TRUE(WriteAssetThumbnailCacheMetadata(request, *entry, AssetThumbnailCacheStatus::Fresh, {}));
-        EXPECT_EQ(EvaluateAssetThumbnailCache(request).status, AssetThumbnailCacheStatus::Fresh);
     }
+    ASSERT_EQ(EvaluateAssetThumbnailCache(parent).status, AssetThumbnailCacheStatus::Fresh);
+    ResetAssetThumbnailCacheCanonicalPathAttemptCountForTesting();
+    EXPECT_EQ(EvaluateAssetThumbnailCache(mesh, AssetThumbnailCacheIntegrityMode::Fast).status, AssetThumbnailCacheStatus::Fresh);
+    EXPECT_EQ(EvaluateAssetThumbnailCache(material, AssetThumbnailCacheIntegrityMode::Fast).status, AssetThumbnailCacheStatus::Fresh);
+    EXPECT_EQ(GetAssetThumbnailCacheCanonicalPathAttemptCountForTesting(), 0u);
+    EXPECT_EQ(EvaluateAssetThumbnailCache(mesh).status, AssetThumbnailCacheStatus::Fresh);
+    EXPECT_EQ(EvaluateAssetThumbnailCache(material).status, AssetThumbnailCacheStatus::Fresh);
     EXPECT_TRUE(std::filesystem::exists(parentEntry->metadataPath));
     EXPECT_FALSE(std::filesystem::exists(root / "Library/Artifacts/cd/meshartifact.info"));
     EXPECT_FALSE(std::filesystem::exists(root / "Library/Artifacts/ef/materialartifact.info"));

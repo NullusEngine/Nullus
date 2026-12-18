@@ -21,6 +21,14 @@ namespace NLS::UI
         [[nodiscard]] UIElement* GetFocusedElement() const { return m_focused.element; }
         [[nodiscard]] bool HasPointerCapture() const { return !m_pointerCapture.empty(); }
         [[nodiscard]] bool HasPointerCapture(uint32_t pointerId) const { return m_pointerCapture.contains(pointerId); }
+        // The element currently owning the pointer, or null. A host resolves the pointer's shape
+        // from this rather than from the hovered element: while a control owns the pointer the
+        // pointer may be anywhere, and the owning control is what the gesture is doing.
+        [[nodiscard]] UIElement* GetPointerCaptureElement(uint32_t pointerId = 0u) const
+        {
+            const auto found = m_pointerCapture.find(pointerId);
+            return found != m_pointerCapture.end() ? found->second.element : nullptr;
+        }
         [[nodiscard]] bool HasPointerDown() const { return !m_pointerDownTargets.empty(); }
         [[nodiscard]] bool HasPointerDown(uint32_t pointerId) const { return m_pointerDownTargets.contains(pointerId); }
 

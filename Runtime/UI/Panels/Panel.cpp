@@ -251,8 +251,11 @@ UICursor Panel::GetCursorAt(const NLS::Maths::Vector2 position) const
 {
     if (!m_surface || !IsOpened())
         return UICursor::Default;
-    if (m_surface->input.HasPointerCapture())
-        return GetHoveredCursor();
+    // A captured control decides the pointer wherever it is. Reading the hovered element instead
+    // made the cursor revert the moment the pointer left the control that owns the gesture, which
+    // is exactly when the user needs the drag cursor to stay.
+    if (const auto* capture = m_surface->input.GetPointerCaptureElement())
+        return capture->GetStyle().cursor;
     const auto* target = m_surface->input.HitTest(position);
     return target ? target->GetStyle().cursor : UICursor::Default;
 }

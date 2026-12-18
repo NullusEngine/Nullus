@@ -1061,10 +1061,12 @@ TEST_F(InspectorPanelTests, MixedAxesShowSharedNumbersAndScrubbingPreservesOther
     ASSERT_NE(xCaption, nullptr);
     Send(*xCaption, UI::UIEventType::PointerDown);
     root = Build();
-    auto* drag = root->FindByName("numeric-drag-layer");
-    ASSERT_NE(drag, nullptr);
-    Send(*drag, UI::UIEventType::PointerMove, 110.0f);
-    Send(*drag, UI::UIEventType::PointerUp, 110.0f);
+    auto* movedCaption = dynamic_cast<UI::PropertyField*>(Find(*root, "", ".localPosition/X"));
+    ASSERT_NE(movedCaption, nullptr);
+    auto* caption = movedCaption->FindByName(movedCaption->GetName() + "/axis");
+    ASSERT_NE(caption, nullptr);
+    Send(*caption, UI::UIEventType::PointerMove, 110.0f);
+    Send(*caption, UI::UIEventType::PointerUp, 110.0f);
     const auto a = first.GetTransform()->GetLocalPosition();
     const auto b = second.GetTransform()->GetLocalPosition();
     EXPECT_GT(a.x, 1.0f);
@@ -1074,6 +1076,42 @@ TEST_F(InspectorPanelTests, MixedAxesShowSharedNumbersAndScrubbingPreservesOther
     ASSERT_TRUE(undo.RequestUndo().Succeeded());
     EXPECT_FLOAT_EQ(first.GetTransform()->GetLocalPosition().x, 1.0f);
     EXPECT_FLOAT_EQ(second.GetTransform()->GetLocalPosition().x, 1.0f);
+}
+
+TEST_F(InspectorPanelTests, NumericScrubKeepsFollowingThePointerOutsideThePanel)
+{
+    // The scrub used to run through a transparent full-panel overlay, so the drag died the moment
+    // the pointer left the panel: the overlay was no longer hit, and nothing else owned the
+    // gesture. Capture keeps the moves coming from anywhere, which is what makes the drag unbounded.
+    panel.SetStyleSheet(GetEditorNSSTheme());
+    UI::UIDrawSnapshot snapshot;
+    ASSERT_TRUE(panel.BuildFrameAt(480, 500, 1u, snapshot));
+    auto* root = panel.GetVisualPanel()->GetRoot();
+    auto* axis = Find(*root, "", ".localPosition/X");
+    ASSERT_NE(axis, nullptr);
+    auto* caption = axis->FindByName(axis->GetName() + "/axis");
+    ASSERT_NE(caption, nullptr);
+
+    const auto start = Centre(*caption);
+    Pointer(UI::UIEventType::PointerDown, start);
+    EXPECT_TRUE(panel.HasPointerCapture());
+    // The pointer keeps the scrub shape while the capture owns it, wherever the pointer goes.
+    EXPECT_EQ(panel.GetCursorAt(start), UI::UICursor::NumericDrag);
+
+    // A move well outside the panel's rect still reaches the captured caption. Moving left lowers
+    // the value, which is the point: the delta is applied rather than dropped at the panel's edge.
+    const Maths::Vector2 outside{-400.0f, -300.0f};
+    Pointer(UI::UIEventType::PointerMove, outside);
+    EXPECT_LT(first.GetTransform()->GetLocalPosition().x, 0.0f);
+    EXPECT_EQ(panel.GetCursorAt(outside), UI::UICursor::NumericDrag);
+    const float afterOutsideMove = first.GetTransform()->GetLocalPosition().x;
+
+    // Coming back is a normal continuation rather than a fresh gesture.
+    Pointer(UI::UIEventType::PointerMove, {outside.x + 20.0f, outside.y});
+    EXPECT_GT(first.GetTransform()->GetLocalPosition().x, afterOutsideMove);
+
+    Pointer(UI::UIEventType::PointerUp, outside);
+    EXPECT_FALSE(panel.HasPointerCapture());
 }
 
 TEST_F(InspectorPanelTests, TypedCoordinateCommitsAnExpressionAndPreservesTheOtherAxes)

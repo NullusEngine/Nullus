@@ -1993,6 +1993,11 @@ void Inspector::BindPropertyActions(UI::UIElement& label, UI::UIElement& field, 
         handle.SetInteractive(true);
         handle.SetFocusable(false);
         handle.AddClass("inspector-numeric-scrub");
+        // The gesture captures the pointer rather than relying on a full-panel overlay. Hit testing
+        // resolves nothing once the pointer leaves the panel, so an overlay would silently stop
+        // receiving moves at the panel's edge; a captured pointer keeps delivering them, and the
+        // release, wherever it happens. The session lives on the panel because the handle is rebuilt
+        // every frame; the router rebinds the capture to the rebuilt handle by identity.
         handle.AddEventListener(UI::UIEventType::PointerDown, [this, node, numeric, apply](UI::UIEvent& event)
                                 {
             if (m_numericDrag || event.target != event.currentTarget)
@@ -2008,14 +2013,29 @@ void Inspector::BindPropertyActions(UI::UIElement& label, UI::UIElement& field, 
             session.commit = apply;
             session.lastX = event.position.x;
             m_numericDrag = std::move(session);
+            event.requestPointerCapture = true;
             event.StopPropagation(); });
-        handle.AddEventListener(UI::UIEventType::PointerUp, [this](UI::UIEvent&)
+        handle.AddEventListener(UI::UIEventType::PointerMove, [this](UI::UIEvent& event)
                                 {
-            if (m_numericDrag)
-            {
-                (void)m_numericDrag->field.EndDrag();
-                m_numericDrag.reset();
-            } });
+            if (!m_numericDrag)
+                return;
+            const float delta = event.position.x - m_numericDrag->lastX;
+            m_numericDrag->lastX = event.position.x;
+            const bool fine = (event.modifiers & UI::UIInputModifierShift) != 0u;
+            const auto edit = m_numericDrag->field.Drag(delta, fine);
+            if (edit.changed)
+                m_numericDrag->commit(NumericPropertyValue::WriteNumeric(edit.value), ~0ull);
+            event.StopPropagation(); });
+        const auto endDrag = [this](UI::UIEvent& event)
+        {
+            if (!m_numericDrag)
+                return;
+            (void)m_numericDrag->field.EndDrag();
+            m_numericDrag.reset();
+            event.StopPropagation();
+        };
+        handle.AddEventListener(UI::UIEventType::PointerUp, endDrag);
+        handle.AddEventListener(UI::UIEventType::PointerCancel, endDrag);
     };
     if (commit && NumericPropertyValue::SupportsNumeric(node.kind))
     {
@@ -4862,45 +4882,6 @@ std::unique_ptr<UI::UIElement> Inspector::BuildContent(float width, float height
         root->AddChild(std::move(openComponentMenu));
     if (openPrefabOverridesMenu)
         root->AddChild(std::move(openPrefabOverridesMenu));
-    if (m_numericDrag)
-    {
-        // The label that started the scrub is rebuilt every frame, so the drag is owned by the
-        // panel: a transparent top layer receives moves and the release until the gesture ends.
-        auto layer = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "numeric-drag-layer");
-        layer->SetInteractive(true);
-        layer->SetFocusable(false);
-        layer->AddClass("inspector-numeric-scrub");
-        layer->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
-        Place(*layer, 0.0f, 0.0f, width, height);
-        layer->AddEventListener(UI::UIEventType::PointerMove, [this](UI::UIEvent& event)
-        {
-            if (!m_numericDrag)
-                return;
-            const float delta = event.position.x - m_numericDrag->lastX;
-            m_numericDrag->lastX = event.position.x;
-            const bool fine = (event.modifiers & UI::UIInputModifierShift) != 0u;
-            const auto edit = m_numericDrag->field.Drag(delta, fine);
-            if (edit.changed)
-            {
-                m_numericDrag->commit(NumericPropertyValue::WriteNumeric(edit.value), ~0ull);
-            }
-            event.StopPropagation();
-        });
-        const auto endDrag = [this](UI::UIEvent& event)
-        {
-            if (!m_numericDrag)
-                return;
-            (void)m_numericDrag->field.EndDrag();
-            m_numericDrag.reset();
-            event.StopPropagation();
-        };
-        layer->AddEventListener(UI::UIEventType::PointerUp, endDrag);
-        layer->AddEventListener(UI::UIEventType::PointerCancel, endDrag);
-        // A press on the layer means the previous gesture never saw its release (for example the
-        // pointer left the window); end it instead of leaving the inspector blocked.
-        layer->AddEventListener(UI::UIEventType::PointerDown, endDrag);
-        root->AddChild(std::move(layer));
-    }
     if (m_arrayDrag && m_arrayDrag->dragging)
     {
         // Array reordering follows the pointer after the header press crosses its drag threshold;

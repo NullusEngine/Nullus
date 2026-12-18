@@ -1611,25 +1611,44 @@ void AddSourceFreshnessInputs(
         telemetryPath);
 }
 
+ThumbnailArtifactFile InspectThumbnailArtifactFile(
+    const AssetThumbnailRequest& request, AssetThumbnailRequestBuildContext* context)
+{
+    if (request.artifactPath.empty() || !request.assetId.IsValid())
+        return {{}, {}, "missing"};
+
+    if (context)
+    {
+        auto pending = context->artifactChecks.extract(request.artifactPath);
+        if (pending && pending.mapped().valid() && pending.mapped().wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            try
+            {
+                const auto& file = pending.mapped().get();
+                if (file.projectRoot == request.projectRoot)
+                    return file;
+            }
+            catch (const std::exception&)
+            {
+                // Cancellation leaves the current request responsible for its own check.
+            }
+        }
+    }
+
+    auto path = ResolveThumbnailArtifactPath(request);
+    auto stamp = FileStampCached(path, context);
+    return {request.projectRoot, std::move(path), std::move(stamp)};
+}
+
 void AddArtifactFreshnessInputs(
-    AssetThumbnailRequest& request,
-    const AssetBrowserItem&,
-    AssetThumbnailRequestBuildContext* context)
+    AssetThumbnailRequest& request, const ThumbnailArtifactFile& file)
 {
     if (request.artifactPath.empty())
         return;
 
-    // The ArtifactDB file is shared by every asset, so its file stamp cannot be
-    // part of a durable thumbnail identity. The exact manifest record detects
-    // a reimport of this sub-asset, while artifact-file detects payload changes.
-    request.freshnessInputs.push_back({
-        "artifact-record",
-        ArtifactRecordStamp(request.artifactPath)
-    });
-    request.freshnessInputs.push_back({
-        "artifact-file",
-        FileStampCached(ResolveThumbnailArtifactPath(request), context)
-    });
+    // The shared ArtifactDB can change without affecting this record or its payload.
+    request.freshnessInputs.push_back({"artifact-record", ArtifactRecordStamp(request.artifactPath)});
+    request.freshnessInputs.push_back({"artifact-file", file.stamp});
 }
 
 bool IsFileFreshnessInputStillCurrent(
@@ -6205,7 +6224,8 @@ AssetThumbnailServiceResult TryGenerateThumbnailForRequest(
 std::string ItemFreshnessIdentity(
     const AssetBrowserItem& item,
     const NLS::Core::AssetId assetId,
-    const AssetThumbnailRequest& request)
+    const AssetThumbnailRequest& request,
+    const std::filesystem::path& resolvedArtifactPath)
 {
     auto appendPart = [](std::string& result, const char* label, const std::string& value)
     {
@@ -6238,7 +6258,6 @@ std::string ItemFreshnessIdentity(
         // project-relative path or from the scene hot cache as an absolute
         // path. Freshness must describe the physical canonical artifact, not
         // the spelling used by the producer.
-        const auto resolvedArtifactPath = ResolveThumbnailArtifactPath(request);
         appendPart(
             result,
             "artifactPath",
@@ -6380,6 +6399,49 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItem(
     return BuildAssetThumbnailRequestForItemWithContext(projectRoot, item, requestedSize, &context);
 }
 
+void AssetThumbnailRequestBuildContext::PrefetchArtifactFiles(
+    const std::filesystem::path& projectRoot,
+    const std::vector<AssetBrowserItem>& items,
+    const size_t first,
+    const size_t count)
+{
+    if (first >= items.size() || count == 0u || !NLS::Base::IsJobSystemInitialized())
+        return;
+
+    const size_t end = first + (std::min)(count, items.size() - first);
+    // The first request starts immediately. Its synchronous work overlaps the lookahead.
+    artifactLookaheadEnd = (std::max)(artifactLookaheadEnd, first + 1u);
+    for (; artifactLookaheadEnd < end; ++artifactLookaheadEnd)
+    {
+        const auto& item = items[artifactLookaheadEnd];
+        if (item.artifactPath.empty() || !item.assetId.IsValid() || artifactChecks.contains(item.artifactPath))
+            continue;
+        if (item.type == AssetBrowserItemType::Texture && item.kind == AssetBrowserItemKind::SourceAsset)
+            continue;
+
+        try
+        {
+            auto check = ScheduleThumbnailJobFuture(
+                "AssetThumbnailService.CheckArtifactFile",
+                [projectRoot, assetId = item.assetId, artifactPath = item.artifactPath]
+                {
+                    NLS_PROFILE_NAMED_SCOPE("AssetThumbnailService::CheckArtifactFile");
+                    AssetThumbnailRequest request;
+                    request.projectRoot = projectRoot;
+                    request.assetId = assetId;
+                    request.artifactPath = artifactPath;
+                    return InspectThumbnailArtifactFile(request, nullptr);
+                });
+            artifactChecks.emplace(item.artifactPath, check.share());
+        }
+        catch (const std::runtime_error&)
+        {
+            // A saturated queue must not stall the visible request.
+            break;
+        }
+    }
+}
+
 std::string BuildPrefabThumbnailDependencyStamp(
     const std::filesystem::path& projectRoot,
     const NLS::Core::AssetId& assetId,
@@ -6398,12 +6460,11 @@ std::string BuildPrefabThumbnailDependencyStamp(
     AssetBrowserItem item;
     item.sourceAssetPath = sourceAssetPath;
     item.subAssetKey = subAssetKey;
-    request.freshnessInputs.push_back({
-        "item",
-        ItemFreshnessIdentity(item, assetId, request)
-    });
+    const auto artifact = InspectThumbnailArtifactFile(request, nullptr);
+    request.freshnessInputs.push_back({"item",
+                                       ItemFreshnessIdentity(item, assetId, request, artifact.path)});
     AddSourceFreshnessInputs(request, nullptr);
-    AddArtifactFreshnessInputs(request, item, nullptr);
+    AddArtifactFreshnessInputs(request, artifact);
     return BuildThumbnailDependencyStamp(request.freshnessInputs);
 }
 
@@ -6648,15 +6709,20 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     if (provider != nullptr)
         request.previewRendererVersion = "script-static-preview:v1:" + provider->providerTypeName;
 
+    ThumbnailArtifactFile artifact;
+    {
+        ScopedThumbnailRequestBuildTelemetry artifactFreshnessTelemetry{
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestArtifactFreshness,
+            item};
+        artifact = InspectThumbnailArtifactFile(request, context);
+    }
     {
         ScopedThumbnailRequestBuildTelemetry identityTelemetry {
             NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestItemIdentity,
             item
         };
-        request.freshnessInputs.push_back({
-            "item",
-            ItemFreshnessIdentity(item, assetId, request)
-        });
+        request.freshnessInputs.push_back({"item",
+                                           ItemFreshnessIdentity(item, assetId, request, artifact.path)});
     }
     {
         ScopedThumbnailRequestBuildTelemetry sourceFreshnessTelemetry {
@@ -6665,13 +6731,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
         };
         AddSourceFreshnessInputs(request, context);
     }
-    {
-        ScopedThumbnailRequestBuildTelemetry artifactFreshnessTelemetry {
-            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestArtifactFreshness,
-            item
-        };
-        AddArtifactFreshnessInputs(request, item, context);
-    }
+    AddArtifactFreshnessInputs(request, artifact);
     {
         ScopedThumbnailRequestBuildTelemetry dependencyStampTelemetry {
             NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestDependencyStamp,

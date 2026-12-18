@@ -9271,6 +9271,43 @@ TEST(AssetThumbnailCacheTests, DeferredGeneratedRequestIgnoresUnrelatedArtifactD
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetThumbnailCacheTests, ArtifactLookaheadUsesTheSamePhysicalIdentityAndRejectsOutsideFiles)
+{
+    using namespace NLS::Editor;
+    ScopedAssetThumbnailCacheJobSystem jobs;
+    ASSERT_TRUE(jobs.IsInitialized());
+    const auto root = MakeAssetThumbnailCacheRoot();
+    AssetBrowserItem model;
+    model.kind = AssetBrowserItemKind::SourceAsset;
+    model.type = AssetBrowserItemType::Model;
+    model.assetId = NLS::Core::AssetId(NLS::Guid::New());
+    model.sourceAssetPath = "Assets/Models/Building.gltf";
+    model.subAssetKey = "prefab:Building";
+    model.artifactType = NLS::Core::ArtifactType::Prefab;
+    model.artifactPath = LibraryArtifactPath("670d35a0d13abf40dfcf953b26cff38db2ba16c57287f484aa491e4fcb490772");
+    auto outside = model;
+    outside.artifactPath = "Assets/Models/Building.gltf";
+    WriteBinaryFile(root / model.sourceAssetPath, std::vector<uint8_t>{1, 2});
+    WriteBinaryFile(root / model.artifactPath, std::vector<uint8_t>{1, 2, 3});
+    AssetThumbnailRequestBuildContext context;
+    context.PrefetchArtifactFiles(root, {AssetBrowserItem{}, model, outside}, 0u, 3u);
+    ASSERT_EQ(context.artifactChecks.size(), 2u);
+    EXPECT_EQ(context.artifactChecks.at(model.artifactPath).get().path, root / model.artifactPath);
+    EXPECT_TRUE(context.artifactChecks.at(outside.artifactPath).get().path.empty());
+    const auto prepared = BuildAssetThumbnailRequestForItem(root, model, 96u, context);
+    const auto direct = BuildAssetThumbnailRequestForItem(root, model, 96u);
+    ASSERT_TRUE(prepared && direct);
+    EXPECT_EQ(BuildAssetThumbnailCacheKey(*prepared), BuildAssetThumbnailCacheKey(*direct));
+    const auto rejected = BuildAssetThumbnailRequestForItem(root, outside, 96u, context);
+    ASSERT_TRUE(rejected);
+    EXPECT_NE(rejected->dependencyStamp.find("artifact-file=missing"), std::string::npos);
+    std::filesystem::resize_file(root / model.artifactPath, 1u);
+    const auto refreshed = BuildAssetThumbnailRequestForItem(root, model, 96u, context);
+    ASSERT_TRUE(refreshed);
+    EXPECT_NE(BuildAssetThumbnailCacheKey(*refreshed), BuildAssetThumbnailCacheKey(*prepared));
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, ServiceRequestFreshnessIgnoresUnrelatedDatabaseWritesForResolvedModel)
 {
     using namespace NLS::Core;

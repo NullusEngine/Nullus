@@ -10394,6 +10394,11 @@ void AssetBrowser::UpdateThumbnailGenerationScope()
 
 	const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
     const auto requestBudgetStart = std::chrono::steady_clock::now();
+    m_pendingThumbnailRequestContext.PrefetchArtifactFiles(
+        projectRoot,
+        m_pendingThumbnailScopeItems,
+        m_pendingThumbnailScopeOffset,
+        kMaxAssetBrowserThumbnailRequestsPerFrame);
     size_t processedThisFrame = 0u;
     const auto hasRequestBudget = [&]
     {

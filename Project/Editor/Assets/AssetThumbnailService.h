@@ -30,8 +30,31 @@ class IEditorThumbnailPreviewRenderer;
 class ResidentPrefabPreviewRegistry;
 struct EditorThumbnailPreviewResult;
 
+/// @brief Physical artifact identity for one thumbnail dependency check.
+struct ThumbnailArtifactFile
+{
+    std::filesystem::path projectRoot;
+    std::filesystem::path path;
+    std::string stamp;
+};
+
 struct AssetThumbnailRequestBuildContext
 {
+    /**
+     * @brief Starts nonblocking artifact checks for the next items in this scope.
+     * @param projectRoot Owning project directory.
+     * @param items Ordered visible and adjacent items for this context.
+     * @param first Index of the next request.
+     * @param count Maximum number of items to look ahead.
+     */
+    void PrefetchArtifactFiles(const std::filesystem::path& projectRoot,
+                               const std::vector<AssetBrowserItem>& items,
+                               size_t first,
+                               size_t count);
+
+    size_t artifactLookaheadEnd = 0u;
+    std::unordered_map<std::string, std::shared_future<ThumbnailArtifactFile>> artifactChecks;
+
     std::unordered_map<std::string, std::optional<NLS::Core::ArtifactManifest>> artifactManifestsByAssetId;
     std::unordered_map<std::string, std::string> fileStampsByPath;
     std::unordered_map<std::string, std::filesystem::path> sourcePathsByProjectAndAssetPath;

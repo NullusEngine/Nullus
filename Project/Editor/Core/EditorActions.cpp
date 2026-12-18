@@ -4406,7 +4406,7 @@ void RunRendererResourceResolutionStep(
         // Only meshes reserved in this batch may allocate from its placed heap.
         std::vector<uint64_t> batchBufferSizes;
         uint64_t batchBytes = 0u;
-        const size_t maxBatchMeshes = state->shareSceneLoadFrameBudget ? 128u : 8u;
+        const size_t maxBatchMeshes = std::min<size_t>(state->streamingBudget.meshBindsPerFrame, state->shareSceneLoadFrameBudget ? 128u : 8u);
         const uint64_t maxBatchBytes = state->shareSceneLoadFrameBudget ? 32u * 1024u * 1024u : 4u * 1024u * 1024u;
         const auto collectReadyMeshSizes = [&](const std::deque<RendererResourceResolutionTask>& tasks)
         {
@@ -4509,8 +4509,30 @@ void RunRendererResourceResolutionStep(
         return true;
     };
 
+    // A placed heap is submitted as a unit. Drain only the reserved loads before
+    // applying the interactive time slice so an expensive first bind cannot split it.
+    const bool interactiveBatch = batchGpuUploadActive && !state->shareSceneLoadFrameBudget;
+    if (interactiveBatch)
+    {
+        const auto bindReserved = [&](std::deque<RendererResourceResolutionTask>& tasks)
+        {
+            while (!state->failed && !batchedLoads.empty())
+            {
+                const auto next = std::find_if(tasks.begin(), tasks.end(), [&](const auto& task)
+                                               { return task.meshLoad && batchedLoads.contains(task.meshLoad.get()); });
+                if (next == tasks.end())
+                    break;
+                auto task = std::move(*next);
+                tasks.erase(next);
+                runTask(std::move(task));
+            }
+        };
+        bindReserved(state->inFlightTasks);
+        bindReserved(state->remainingTasks);
+    }
+
     const auto pollCount = std::min(state->inFlightTasks.size(), kRendererResourceResolutionInFlightPollTasksPerFrame);
-    bool exhausted = false;
+    bool exhausted = interactiveBatch && stepExhausted();
     while (!exhausted && polledInFlightTasksThisFrame < pollCount && processedTasksThisFrame < kRendererResourceResolutionBindTasksPerFrame)
     {
         auto task = std::move(state->inFlightTasks.front());

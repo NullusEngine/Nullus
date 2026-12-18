@@ -52,16 +52,16 @@ bool AddTypeToken(AssetSearchQuery& query, const std::string& value)
     return alias.has_value();
 }
 
-void AddLabelToken(AssetSearchQuery& query, const std::string& value)
+void AddUniqueToken(std::vector<std::string>& values, const std::string& value)
 {
-    const auto label = TrimAscii(value);
-    if (label.empty())
+    const auto trimmed = TrimAscii(value);
+    if (trimmed.empty())
         return;
-    const auto lowered = LowerAscii(label);
-    for (const auto& existing : query.labels)
+    const auto lowered = LowerAscii(trimmed);
+    for (const auto& existing : values)
         if (LowerAscii(existing) == lowered)
             return;
-    query.labels.push_back(label);
+    values.push_back(trimmed);
 }
 
 bool AddScopeToken(AssetSearchQuery& query, const std::string& value)
@@ -156,7 +156,7 @@ AssetSearchQuery ParseAssetSearchQuery(std::string_view text)
                     consumed = AddTypeToken(query, value);
                 else if (key == "l" || key == "label")
                 {
-                    AddLabelToken(query, value);
+                    AddUniqueToken(query.labels, value);
                     consumed = true;
                 }
                 else if (key == "a" || key == "scope")
@@ -175,9 +175,7 @@ AssetSearchQuery ParseAssetSearchQuery(std::string_view text)
                 }
                 else if (key == "b" || key == "pack")
                 {
-                    AddLabelToken(query, value);
-                    query.packNames.push_back(query.labels.back());
-                    query.labels.pop_back();
+                    AddUniqueToken(query.packNames, value);
                     consumed = true;
                 }
             }
@@ -200,14 +198,18 @@ std::string BuildAssetSearchQueryText(const AssetSearchQuery& query)
             text += token;
         }
     };
+    const auto quote = [](const std::string& value)
+    {
+        return value.find_first_of(" \t") == std::string::npos ? value : "\"" + value + "\"";
+    };
     for (const auto type : query.types)
         append(std::string("t:") + AssetBrowserItemTypeDisplayLabel(type));
     for (const auto& label : query.labels)
-        append("l:" + label);
+        append("l:" + quote(label));
     for (const auto& target : query.referencedBy)
         append("ref:\"" + target + "\"");
     for (const auto& pack : query.packNames)
-        append("b:" + pack);
+        append("b:" + quote(pack));
     if (!query.pathGlob.empty())
         append(query.pathGlob.find(' ') != std::string::npos
             ? "glob:\"" + query.pathGlob + "\""

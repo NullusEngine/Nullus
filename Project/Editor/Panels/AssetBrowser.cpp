@@ -1208,6 +1208,15 @@ std::string ProjectBrowserSelectionPathForItem(
 	return legacyPath;
 }
 
+InspectorTargetHandle ProjectBrowserSelectionTarget(const AssetBrowserItem& item)
+{
+    return InspectorTargetHandle::FromAsset(
+        item.type == AssetBrowserItemType::Material ? InspectorTargetKind::Material : InspectorTargetKind::AssetImporter,
+        ProjectBrowserSelectionPathForItem(item),
+        item.assetId.IsValid() ? item.assetId.ToString() : std::string{},
+        AssetBrowserItemTypeDisplayLabel(item.type));
+}
+
 std::filesystem::path ProjectBrowserAbsolutePathForResourcePath(
 	const std::string& projectAssetsFolder,
 	std::string resourcePath)
@@ -2740,9 +2749,10 @@ void AssetBrowser::PumpVcsStatusRefresh()
 
 void AssetBrowser::Fill()
 {
-	StartVcsStatusRefresh();
-	RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
-		NLS::Editor::AssetBrowserRefreshReason::InitialBuild));
+    LoadBrowserPreferences();
+    StartVcsStatusRefresh();
+    RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
+        NLS::Editor::AssetBrowserRefreshReason::InitialBuild));
 }
 
 void AssetBrowser::Clear()
@@ -3560,22 +3570,6 @@ void AssetBrowser::RebuildProjectAssetPresentation(
 						m_selectedProjectFolder,
 						nullptr,
 						fallbackBuildOptions);
-				NLS::Editor::AssetBrowserBuildOptions fallbackFilterOptions;
-				fallbackFilterOptions.includeGeneratedSubAssets = false;
-				fallbackFilterOptions.verifyGeneratedSubAssetManifests = false;
-				fallbackFilterOptions.searchQuery = m_effectiveNameQuery;
-				fallbackFilterOptions.typeFilter = m_effectiveTypeFilter;
-				fallbackFilterOptions.searchScope = m_effectiveSearchScope;
-			fallbackFilterOptions.twoColumnLayout = m_twoColumnLayout;
-			fallbackFilterOptions.selectedFolder = m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets");
-			fallbackFilterOptions.expandedFolders = m_expandedProjectFolders;
-				fallbackFilterOptions.labels = m_effectiveLabels;
-			fallbackFilterOptions.packNames = m_effectivePackNames;
-			fallbackFilterOptions.hiddenPackages = m_showHiddenPackages ? std::unordered_set<std::string>{} : m_hiddenPackages;
-			fallbackFilterOptions.pathGlob = m_effectivePathGlob;
-			fallbackFilterOptions.hasReferenceFilter = !m_effectiveReferencedBy.empty();
-			fallbackFilterOptions.referencingSources = ComputeReferencingSources();
-				fallbackFilterOptions.importLogFilter = m_effectiveImportLogFilter;
 				m_currentFolderItems = NLS::Editor::FilterAssetBrowserItems(
 					m_unfilteredCurrentFolderItems,
 					presentationBuildOptions);
@@ -3593,37 +3587,41 @@ void AssetBrowser::RebuildProjectAssetPresentation(
 	MarkProjectAssetDisplayItemsDirty();
 }
 
-void AssetBrowser::SelectProjectFolder(const std::string& projectRelativePath)
+void AssetBrowser::SelectProjectFolder(const std::string& projectRelativePath, bool keepSearch)
 {
-	const bool searchActive = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-        !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
-	if (searchActive && m_effectiveSearchScope != NLS::Editor::AssetBrowserSearchScope::CurrentFolder)
-	{
-		m_projectSearchQuery.clear();
-		m_projectTypeFilter = NLS::Editor::AssetBrowserItemType::All;
-		m_labelFilter.clear();
-		RefreshParsedSearch();
-	}
-	const auto requested = NormalizeProjectBrowserPath(projectRelativePath);
-	if (m_selectedProjectFolder == requested)
-		return;
+    const bool clearSearch = !keepSearch && HasActiveSearch() && m_effectiveSearchScope != AssetBrowserSearchScope::CurrentFolder;
+    if (clearSearch)
+        ClearBrowserFilters();
 
-	m_selectedProjectFolder = requested;
-	if (!(!m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-        !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty()))
-		m_lastBrowseFolder = requested;
-	m_selectedProjectItem.reset();
-	CloseContextMenu();
-	CancelInlineRenameProjectItem();
-	const double now = BrowserSeconds();
-	m_assetBrowserInteractiveUntil = now + kAssetBrowserScrollIdleDelaySeconds;
-	m_lightGpuThumbnailGenerationDeferredUntil = now + kAssetBrowserScrollIdleDelaySeconds;
-	m_heavyGpuThumbnailGenerationDeferredUntil = now + kAssetBrowserHeavyGpuThumbnailIdleDelaySeconds;
-	m_thumbnailRenderScheduler.DeferHeavyGpuPreviewUntil(
-		m_heavyGpuThumbnailGenerationDeferredUntil);
-	AddProjectBrowserAncestorFolders(m_expandedProjectFolders, m_selectedProjectFolder);
-	RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
-		NLS::Editor::AssetBrowserRefreshReason::FolderSelection));
+    const auto requested = NormalizeProjectBrowserPath(projectRelativePath);
+    if (m_selectedProjectFolder == requested)
+    {
+        if (clearSearch)
+        {
+            m_gridOffset = 0.0f;
+            RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
+        }
+        return;
+    }
+
+    m_selectedProjectFolder = requested;
+    if (!HasActiveSearch())
+        m_lastBrowseFolder = requested;
+    m_gridOffset = 0.0f;
+    m_selectedProjectItem.reset();
+    m_selectionAnchor.reset();
+    m_revealSelectedItem = false;
+    CloseContextMenu();
+    CancelInlineRenameProjectItem();
+    const double now = BrowserSeconds();
+    m_assetBrowserInteractiveUntil = now + kAssetBrowserScrollIdleDelaySeconds;
+    m_lightGpuThumbnailGenerationDeferredUntil = now + kAssetBrowserScrollIdleDelaySeconds;
+    m_heavyGpuThumbnailGenerationDeferredUntil = now + kAssetBrowserHeavyGpuThumbnailIdleDelaySeconds;
+    m_thumbnailRenderScheduler.DeferHeavyGpuPreviewUntil(
+        m_heavyGpuThumbnailGenerationDeferredUntil);
+    AddProjectBrowserAncestorFolders(m_expandedProjectFolders, m_selectedProjectFolder);
+    RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
+        NLS::Editor::AssetBrowserRefreshReason::FolderSelection));
 }
 
 std::unordered_set<std::string> AssetBrowser::ComputeReferencingSources()
@@ -3642,22 +3640,25 @@ std::unordered_set<std::string> AssetBrowser::ComputeReferencingSources()
 
 void AssetBrowser::RestoreBrowseLocationAfterSearchClear()
 {
-	if (m_selectedDuringSearch && m_selectedProjectItem.has_value() &&
-		!m_selectedProjectItem->canonicalSourcePath.empty())
-	{
-		const auto saved = m_selectedProjectItem;
-		auto folder = NormalizeProjectBrowserPath(
-			std::filesystem::path(m_selectedProjectItem->canonicalSourcePath).parent_path());
-		if (folder.empty())
-			folder = "Assets";
-		SelectProjectFolder(folder);
-		m_selectedProjectItem = saved;
-	}
-	else if (!m_lastBrowseFolder.empty())
-	{
-		SelectProjectFolder(m_lastBrowseFolder);
-	}
-	m_selectedDuringSearch = false;
+    if (m_selectedDuringSearch && m_selectedProjectItem.has_value() && !m_selectedProjectItem->canonicalSourcePath.empty())
+    {
+        const auto saved = m_selectedProjectItem;
+        auto folder = NormalizeProjectBrowserPath(
+            std::filesystem::path(m_selectedProjectItem->canonicalSourcePath).parent_path());
+        if (folder.empty())
+            folder = "Assets";
+        SelectProjectFolder(folder);
+        m_selectedProjectItem = saved;
+        m_selectionAnchor = saved;
+        m_revealSelectedItem = true;
+        if (!saved->subAssetKey.empty())
+            m_expandedProjectAssetItems.insert(saved->canonicalSourcePath);
+    }
+    else if (!m_lastBrowseFolder.empty())
+    {
+        SelectProjectFolder(m_lastBrowseFolder);
+    }
+    m_selectedDuringSearch = false;
 }
 
 void AssetBrowser::SelectProjectFolderForValidation(const std::string& projectRelativePath)
@@ -3667,15 +3668,14 @@ void AssetBrowser::SelectProjectFolderForValidation(const std::string& projectRe
 
 void AssetBrowser::RequestAssetPing(std::string projectRelativePath)
 {
-	const auto normalized = NormalizeProjectBrowserPath(std::move(projectRelativePath));
-	if (normalized.empty() || normalized.compare(0u, 7u, "Assets/") != 0)
-		return;
-
-	m_pendingPingProjectPath = normalized;
-	// A ping must reveal the asset even when the browser is currently filtered.
-	m_projectSearchQuery.clear();
-	m_projectTypeFilter = NLS::Editor::AssetBrowserItemType::All;
-	PrioritizeAssetBrowserUiFeedback();
+    auto target = ResolveAssetBrowserRevealTarget(projectRelativePath);
+    if (!target)
+        return;
+    m_pendingReveal = std::move(target);
+    m_sidebarFocused = false;
+    m_revealSidebarRow = false;
+    PrioritizeAssetBrowserUiFeedback();
+    MarkContentDirty();
 }
 
 void AssetBrowser::HandleEditorSelectionChanged(
@@ -3700,40 +3700,51 @@ void AssetBrowser::HandleEditorSelectionChanged(
 
 void AssetBrowser::ProcessPendingAssetPing()
 {
-	if (!m_pendingPingProjectPath.has_value())
-		return;
+    if (!m_pendingReveal)
+        return;
+    LoadBrowserPreferences();
 
-	const auto requested = *m_pendingPingProjectPath;
-	const auto folder = NormalizeProjectBrowserPath(std::filesystem::path(requested).parent_path());
-	if (NormalizeProjectBrowserPath(m_selectedProjectFolder) != folder)
-	{
-		// Selecting the folder rebuilds the listing (possibly asynchronously), so
-		// the request stays pending and matching resumes on a later frame.
-		SelectProjectFolder(folder);
-		return;
-	}
+    const auto& requested = *m_pendingReveal;
+    const auto folder = NormalizeProjectBrowserPath(std::filesystem::path(requested.sourcePath).parent_path());
+    const bool filtered = HasActiveSearch() || !m_projectSearchQuery.empty() || m_searchApplyDeadline > 0.0;
+    if (filtered)
+    {
+        ClearBrowserFilters();
+        m_selectedDuringSearch = false;
+    }
+    bool expanded = !requested.subAssetKey.empty() && m_expandedProjectAssetItems.insert(requested.sourcePath).second;
+    if (!m_twoColumnLayout)
+    {
+        const auto count = m_expandedProjectFolders.size();
+        AddProjectBrowserAncestorFolders(m_expandedProjectFolders, requested.sourcePath);
+        expanded |= count != m_expandedProjectFolders.size();
+    }
+    if (m_selectedProjectFolder != folder)
+    {
+        SelectProjectFolder(folder);
+        if (m_selectedProjectFolder != folder)
+            m_pendingReveal.reset();
+        return;
+    }
+    if (filtered || expanded)
+        MarkProjectAssetDisplayItemsDirty();
+    RebuildProjectAssetDisplayItemsIfNeeded();
 
-	RebuildProjectAssetDisplayItemsIfNeeded();
-	const auto found = std::find_if(
-		m_projectDisplayItems.begin(),
-		m_projectDisplayItems.end(),
-		[&requested](const NLS::Editor::AssetBrowserDisplayItem& candidate)
-		{
-			return NormalizeProjectBrowserPath(ProjectBrowserSelectionPathForItem(candidate.item)) == requested;
-		});
-	if (found == m_projectDisplayItems.end())
-	{
-		const bool stillLoading = m_projectAssetDatabaseRefreshState.status ==
-			NLS::Editor::AssetBrowserAsyncRefreshStatus::Loading;
-		if (!stillLoading)
-			m_pendingPingProjectPath.reset();
-		return;
-	}
-
-	m_selectedProjectItem = NLS::Editor::BuildAssetBrowserActionIdentity(found->item);
-	m_pingedProjectPath = requested;
-	m_pingHighlightExpiresAt = BrowserSeconds() + 1.0;
-	m_pendingPingProjectPath.reset();
+    // The provisional folder list can omit all children, and its indices can change on publication.
+    if (m_currentFolderItemsRefresh || m_pendingCurrentFolderItemsRefresh || m_projectAssetDatabaseRefresh)
+        return;
+    const auto found = std::find_if(m_projectDisplayItems.begin(), m_projectDisplayItems.end(), [&](const auto& display)
+                                    { return requested.Matches(display.item); });
+    m_pendingReveal.reset();
+    if (found == m_projectDisplayItems.end())
+        return;
+    m_selectedDuringSearch = false;
+    m_selectedProjectItem = BuildAssetBrowserActionIdentity(found->item);
+    m_selectionAnchor = m_selectedProjectItem;
+    m_revealSelectedItem = true;
+    m_pingedProjectPath = ProjectBrowserSelectionPathForItem(found->item);
+    m_pingHighlightExpiresAt = BrowserSeconds() + 1.0;
+    MarkContentDirty();
 }
 
 bool AssetBrowser::IsAssetBrowserInteractive() const
@@ -3802,109 +3813,92 @@ bool AssetBrowser::HandleSidebarKey(UI::UIEvent& event)
     if (m_sidebarFocusIndex >= static_cast<int>(rows.size()))
         m_sidebarFocusIndex = static_cast<int>(rows.size()) - 1;
 
-    const auto applyRow = [this, &rows](const size_t index) {
+    const auto applyRow = [this, &rows](const size_t index)
+    {
         const auto& row = rows[index];
         m_sidebarFocusIndex = static_cast<int>(index);
         if (row.kind == SidebarRow::Kind::SavedSearch)
         {
-            if (row.savedIndex < 0 || row.savedIndex >= static_cast<int>(m_savedSearches.size()))
-                return;
-            const auto entry = m_savedSearches[static_cast<size_t>(row.savedIndex)];
-            m_contextSavedSearchIndex = -1;
-            m_contextItem.reset();
-            m_projectSearchQuery = entry.query;
-            m_projectTypeFilter = entry.type;
-            if (entry.thumbnailSize > 0.0f)
-                m_thumbnailSize = (std::clamp)(entry.thumbnailSize, 16.0f, 96.0f);
-            m_searchScope = static_cast<AssetBrowserSearchScope>(
-                (std::clamp)(entry.searchScope, 0, 3));
-            RefreshParsedSearch();
-            m_gridOffset = 0;
-            if (entry.folder != m_selectedProjectFolder)
-                SelectProjectFolder(entry.folder);
-            else
-                RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
+            if (row.savedIndex >= 0)
+                ApplySavedSearch(static_cast<size_t>(row.savedIndex));
             return;
         }
         SelectProjectFolder(row.path);
     };
-    const auto parentPathOf = [](const std::string& path) {
+    const auto parentPathOf = [](const std::string& path)
+    {
         return std::filesystem::path(path).parent_path().generic_string();
     };
 
     bool handled = true;
     switch (event.keyCode)
     {
-    case 38u:
-        if (m_sidebarFocusIndex > 0)
-            applyRow(static_cast<size_t>(m_sidebarFocusIndex - 1));
-        break;
-    case 40u:
-        if (m_sidebarFocusIndex + 1 < static_cast<int>(rows.size()))
-            applyRow(static_cast<size_t>(m_sidebarFocusIndex + 1));
-        break;
-    case 36u:
-        applyRow(0);
-        break;
-    case 35u:
-        applyRow(rows.size() - 1u);
-        break;
-    case 33u:
-        applyRow(static_cast<size_t>((std::max)(0, m_sidebarFocusIndex - m_sidebarPageRows)));
-        break;
-    case 34u:
-        applyRow(static_cast<size_t>((std::min)(
-            static_cast<int>(rows.size()) - 1, m_sidebarFocusIndex + m_sidebarPageRows)));
-        break;
-    case 37u:
-    {
-        const auto& row = rows[static_cast<size_t>(m_sidebarFocusIndex)];
-        if (row.kind == SidebarRow::Kind::TreeFolder &&
-            m_expandedProjectFolders.contains(row.path) &&
-            row.path != m_projectFolderTree.projectRelativePath)
+        case 38u:
+            if (m_sidebarFocusIndex > 0)
+                applyRow(static_cast<size_t>(m_sidebarFocusIndex - 1));
+            break;
+        case 40u:
+            if (m_sidebarFocusIndex + 1 < static_cast<int>(rows.size()))
+                applyRow(static_cast<size_t>(m_sidebarFocusIndex + 1));
+            break;
+        case 36u:
+            applyRow(0);
+            break;
+        case 35u:
+            applyRow(rows.size() - 1u);
+            break;
+        case 33u:
+            applyRow(static_cast<size_t>((std::max)(0, m_sidebarFocusIndex - m_sidebarPageRows)));
+            break;
+        case 34u:
+            applyRow(static_cast<size_t>((std::min)(
+                static_cast<int>(rows.size()) - 1, m_sidebarFocusIndex + m_sidebarPageRows)));
+            break;
+        case 37u:
         {
-            SetProjectFolderExpanded(row.path, false);
-        }
-        else if (row.kind != SidebarRow::Kind::SavedSearch)
-        {
-            const auto parent = parentPathOf(row.path);
-            for (size_t i = 0; i < rows.size(); ++i)
+            const auto& row = rows[static_cast<size_t>(m_sidebarFocusIndex)];
+            if (row.kind == SidebarRow::Kind::TreeFolder && m_expandedProjectFolders.contains(row.path) && row.path != m_projectFolderTree.projectRelativePath)
             {
-                if (rows[i].path == parent)
+                SetProjectFolderExpanded(row.path, false);
+            }
+            else if (row.kind != SidebarRow::Kind::SavedSearch)
+            {
+                const auto parent = parentPathOf(row.path);
+                for (size_t i = 0; i < rows.size(); ++i)
                 {
-                    m_sidebarFocusIndex = static_cast<int>(i);
-                    break;
+                    if (rows[i].path == parent)
+                    {
+                        applyRow(i);
+                        break;
+                    }
                 }
             }
+            break;
         }
-        break;
-    }
-    case 39u:
-    {
-        const auto& row = rows[static_cast<size_t>(m_sidebarFocusIndex)];
-        if (row.kind == SidebarRow::Kind::TreeFolder &&
-            !m_expandedProjectFolders.contains(row.path) &&
-            row.path != m_projectFolderTree.projectRelativePath)
+        case 39u:
         {
-            SetProjectFolderExpanded(row.path, true);
+            const auto& row = rows[static_cast<size_t>(m_sidebarFocusIndex)];
+            if (row.kind == SidebarRow::Kind::TreeFolder && !m_expandedProjectFolders.contains(row.path) && row.path != m_projectFolderTree.projectRelativePath)
+            {
+                SetProjectFolderExpanded(row.path, true);
+            }
+            else if (row.kind == SidebarRow::Kind::TreeFolder && m_sidebarFocusIndex + 1 < static_cast<int>(rows.size()) && parentPathOf(rows[static_cast<size_t>(m_sidebarFocusIndex + 1)].path) == row.path)
+            {
+                applyRow(static_cast<size_t>(m_sidebarFocusIndex + 1));
+            }
+            break;
         }
-        else if (row.kind == SidebarRow::Kind::TreeFolder &&
-            m_sidebarFocusIndex + 1 < static_cast<int>(rows.size()) &&
-            parentPathOf(rows[static_cast<size_t>(m_sidebarFocusIndex + 1)].path) == row.path)
-        {
-            ++m_sidebarFocusIndex;
-        }
-        break;
-    }
-    case 13u:
-        applyRow(static_cast<size_t>(m_sidebarFocusIndex));
-        break;
-    default:
-        handled = false;
-        break;
+        case 13u:
+            applyRow(static_cast<size_t>(m_sidebarFocusIndex));
+            break;
+        default:
+            handled = false;
+            break;
     }
     if (handled)
     {
+        m_revealSidebarRow = true;
+        MarkContentDirty();
         event.PreventDefault();
         event.StopPropagation();
     }
@@ -4251,6 +4245,51 @@ std::string AssetBrowser::ResolveAssetBrowserDropFolderPath(const float x, const
     return {};
 }
 
+bool AssetBrowser::HasActiveSearch() const
+{
+    return !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All || !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
+}
+
+void AssetBrowser::ClearBrowserFilters()
+{
+    m_projectSearchQuery.clear();
+    m_projectTypeFilter = AssetBrowserItemType::All;
+    m_searchApplyDeadline = 0.0;
+    m_searchWasSearching = false;
+    if (!m_labelFilter.empty() || m_importLogFilter != 0)
+    {
+        m_labelFilter.clear();
+        m_importLogFilter = 0;
+        auto& settings = EDITOR_CONTEXT(projectSettings);
+        settings.Set("asset_browser_label_filter", m_labelFilter);
+        settings.Set("asset_browser_import_log", 0);
+        settings.Rewrite();
+    }
+    RefreshParsedSearch();
+}
+
+void AssetBrowser::ApplySavedSearch(size_t index)
+{
+    if (index >= m_savedSearches.size())
+        return;
+    const auto entry = m_savedSearches[index];
+    m_contextSavedSearchIndex = -1;
+    m_contextItem.reset();
+    m_pendingReveal.reset();
+    ClearBrowserFilters();
+    m_projectSearchQuery = entry.query;
+    m_projectTypeFilter = entry.type;
+    m_searchScope = entry.searchScope;
+    if (entry.thumbnailSize > 0.0f)
+        m_thumbnailSize = (std::clamp)(entry.thumbnailSize, 16.0f, 96.0f);
+    RefreshParsedSearch();
+    m_gridOffset = 0.0f;
+    if (entry.folder != m_selectedProjectFolder)
+        SelectProjectFolder(entry.folder, true);
+    else
+        RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
+}
+
 void AssetBrowser::RefreshParsedSearch()
 {
     const auto parsed = NLS::Editor::ParseAssetSearchQuery(m_projectSearchQuery);
@@ -4291,8 +4330,7 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
     // Virtual-key codes, matching Hierarchy::HandleKey: 13 Enter, 27 Escape,
     // 33 PageUp, 34 PageDown, 35 End, 36 Home, 37 Left, 38 Up, 39 Right,
     // 40 Down, 65 'A', 113 F2.
-    const bool editingName = m_projectBrowserInlineRename.active ||
-        m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None;
+    const bool editingName = m_projectBrowserInlineRename.active || m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None;
     if (editingName)
     {
         if (event.keyCode == 13u)
@@ -4322,7 +4360,7 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
     }
     if (event.target && event.target->AcceptsTextInput())
         return;
-    if (m_sidebarFocused && HandleSidebarKey(event))
+    if (m_twoColumnLayout && m_sidebarFocused && HandleSidebarKey(event))
         return;
     if (event.keyCode == 27u)
     {
@@ -4333,24 +4371,15 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
         }
         return;
     }
-    if (m_projectDisplayItems.empty())
-        return;
-    const auto makeTarget = [](const AssetBrowserItem& value) {
-        return InspectorTargetHandle::FromAsset(
-            value.type == AssetBrowserItemType::Material ? InspectorTargetKind::Material : InspectorTargetKind::AssetImporter,
-            ProjectBrowserSelectionPathForItem(value), value.assetId.IsValid() ? value.assetId.ToString() : std::string{},
-            AssetBrowserItemTypeDisplayLabel(value.type));
-    };
     constexpr auto selectAllAction = UI::UIInputModifierControl | UI::UIInputModifierSuper;
     if (event.keyCode == 65u && (event.modifiers & selectAllAction) != 0u)
     {
         InspectorTargetSet selection;
         for (const auto& display : m_projectDisplayItems)
-            if (display.item.kind != AssetBrowserItemKind::Folder &&
-                !ProjectBrowserSelectionPathForItem(display.item).empty())
-                selection.targets.push_back(makeTarget(display.item));
+            if (display.item.kind != AssetBrowserItemKind::Folder && !ProjectBrowserSelectionPathForItem(display.item).empty())
+                selection.targets.push_back(ProjectBrowserSelectionTarget(display.item));
         if (!selection.targets.empty())
-            EditorSelectionService::Get().SetSelection(std::move(selection));
+            PublishBrowserSelection(std::move(selection));
         event.StopPropagation();
         return;
     }
@@ -4364,64 +4393,19 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
                 break;
             }
     }
-    const auto ensureVisible = [this](const size_t index) {
-        if (m_gridTileHeight <= 0.0f || m_gridViewportHeight <= 0.0f || m_gridColumns == 0u)
-            return;
-        const float rowTop = static_cast<float>(index / m_gridColumns) * m_gridTileHeight;
-        if (rowTop < m_gridOffset)
-            m_gridOffset = rowTop;
-        else if (rowTop + m_gridTileHeight > m_gridOffset + m_gridViewportHeight)
-            m_gridOffset = rowTop + m_gridTileHeight - m_gridViewportHeight;
-        m_gridOffset = (std::max)(0.0f, m_gridOffset);
-    };
-    const auto moveTo = [this, &ensureVisible, &makeTarget](int index, const bool extend) {
+    const auto moveTo = [this](int index, bool extend)
+    {
         const int count = static_cast<int>(m_projectDisplayItems.size());
         if (count == 0)
             return false;
-        const int step = index >= 0 ? 1 : -1;
         index = (std::clamp)(index, 0, count - 1);
-        if (index < 0 || index >= count)
-            return false;
-        const auto& targetItem = m_projectDisplayItems[static_cast<size_t>(index)].item;
-        if (extend)
-        {
-            int anchorIndex = -1;
-            if (m_selectionAnchor)
-            {
-                for (size_t i = 0; i < m_projectDisplayItems.size(); ++i)
-                    if (AssetBrowserItemMatchesActionIdentity(m_projectDisplayItems[i].item, *m_selectionAnchor))
-                    {
-                        anchorIndex = static_cast<int>(i);
-                        break;
-                    }
-            }
-            if (anchorIndex < 0)
-                anchorIndex = index;
-            const int first = (std::min)(anchorIndex, index);
-            const int last = (std::max)(anchorIndex, index);
-            InspectorTargetSet selection;
-            for (int i = first; i <= last; ++i)
-            {
-                const auto& display = m_projectDisplayItems[static_cast<size_t>(i)];
-                if (display.item.kind != AssetBrowserItemKind::Folder &&
-                    !ProjectBrowserSelectionPathForItem(display.item).empty())
-                    selection.targets.push_back(makeTarget(display.item));
-            }
-            m_selectedProjectItem = BuildAssetBrowserActionIdentity(targetItem);
-            if (!selection.targets.empty())
-                EditorSelectionService::Get().SetSelection(std::move(selection));
-            else
-                SelectProjectGridItem(targetItem);
-            ensureVisible(static_cast<size_t>(index));
-            return true;
-        }
-        SelectProjectGridItem(targetItem);
-        m_selectionAnchor = BuildAssetBrowserActionIdentity(targetItem);
-        ensureVisible(static_cast<size_t>(index));
+        SelectProjectGridItem(m_projectDisplayItems[static_cast<size_t>(index)].item, extend ? UI::UIInputModifierShift : 0u);
+        m_gridOffset = m_gridLayout.Reveal(static_cast<size_t>(index), m_gridOffset, m_gridViewportHeight);
         return true;
     };
-    const int columns = static_cast<int>((std::max)(size_t{1}, m_gridColumns));
-    const int pageItems = static_cast<int>((std::max)(size_t{1}, m_gridPageItemCount));
+    const int columns = static_cast<int>(m_gridLayout.columns);
+    const bool searching = HasActiveSearch();
+    const bool listRows = ResolveAssetBrowserContentViewMode(m_thumbnailSize, m_twoColumnLayout, searching) == AssetBrowserContentViewMode::List;
     const int lastIndex = static_cast<int>(m_projectDisplayItems.size()) - 1;
     bool handled = false;
     // With nothing selected, any navigation key selects the first item.
@@ -4429,7 +4413,10 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
     {
         handled = moveTo(event.keyCode == 35u ? lastIndex : 0, false);
         if (handled)
+        {
+            event.PreventDefault();
             event.StopPropagation();
+        }
         return;
     }
     const bool extendSelection = (event.modifiers & UI::UIInputModifierShift) != 0u;
@@ -4441,8 +4428,7 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
         {
             const int candidate = (currentIndex + offset) % count;
             const auto& candidateName = m_projectDisplayItems[static_cast<size_t>(candidate)].item.displayName;
-            if (!candidateName.empty() &&
-                static_cast<char>(std::tolower(static_cast<unsigned char>(candidateName.front()))) == wanted)
+            if (!candidateName.empty() && static_cast<char>(std::tolower(static_cast<unsigned char>(candidateName.front()))) == wanted)
             {
                 if (moveTo(candidate, false))
                 {
@@ -4455,117 +4441,124 @@ void AssetBrowser::HandleAssetBrowserKey(UI::UIEvent& event)
     }
     switch (event.keyCode)
     {
-    case 33u: handled = moveTo(currentIndex - pageItems, extendSelection); break;
-    case 34u: handled = moveTo(currentIndex + pageItems, extendSelection); break;
-    case 35u: handled = moveTo(lastIndex, extendSelection); break;
-    case 36u: handled = moveTo(0, extendSelection); break;
-    case 37u:
-    {
-        bool collapseHandled = false;
-        if (!extendSelection && currentIndex >= 0)
+        case 33u:
+        case 34u:
+            if (currentIndex >= 0)
+                handled = moveTo(static_cast<int>(m_gridLayout.PageTarget(static_cast<size_t>(currentIndex), m_projectDisplayItems.size(), m_gridViewportHeight, event.keyCode == 34u)), extendSelection);
+            break;
+        case 35u:
+            handled = moveTo(lastIndex, extendSelection);
+            break;
+        case 36u:
+            handled = moveTo(0, extendSelection);
+            break;
+        case 37u:
         {
-            const auto& current = m_projectDisplayItems[static_cast<size_t>(currentIndex)];
-            const bool listRows = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize) <= 16.0f;
-            if (listRows && !m_twoColumnLayout && current.item.kind == AssetBrowserItemKind::Folder &&
-                m_expandedProjectFolders.contains(current.item.projectRelativePath))
+            bool collapseHandled = false;
+            if (listRows && !searching && !extendSelection && currentIndex >= 0)
             {
-                SetProjectFolderExpanded(current.item.projectRelativePath, false);
-                collapseHandled = true;
-            }
-            else if (listRows && ShouldShowAssetBrowserSubAssetDisclosure(current))
-            {
-                const auto key = current.item.sourceAssetPath.empty()
-                    ? current.item.projectRelativePath
-                    : current.item.sourceAssetPath;
-                if (m_expandedProjectAssetItems.contains(key))
+                const auto& current = m_projectDisplayItems[static_cast<size_t>(currentIndex)];
+                if (!m_twoColumnLayout && current.item.kind == AssetBrowserItemKind::Folder && m_expandedProjectFolders.contains(current.item.projectRelativePath))
                 {
-                    SetSubAssetParentExpanded(current.item, false);
+                    SetProjectFolderExpanded(current.item.projectRelativePath, false);
                     collapseHandled = true;
                 }
-            }
-        }
-        handled = collapseHandled || moveTo(currentIndex - 1, extendSelection);
-        break;
-    }
-    case 38u: handled = moveTo(currentIndex - columns, extendSelection); break;
-    case 39u:
-    {
-        bool expandHandled = false;
-        if (!extendSelection && currentIndex >= 0)
-        {
-            const auto& current = m_projectDisplayItems[static_cast<size_t>(currentIndex)];
-            const bool listRows = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize) <= 16.0f;
-            if (listRows && !m_twoColumnLayout && current.item.kind == AssetBrowserItemKind::Folder &&
-                !m_expandedProjectFolders.contains(current.item.projectRelativePath))
-            {
-                SetProjectFolderExpanded(current.item.projectRelativePath, true);
-                expandHandled = true;
-            }
-            else if (listRows && ShouldShowAssetBrowserSubAssetDisclosure(current))
-            {
-                const auto key = current.item.sourceAssetPath.empty()
-                    ? current.item.projectRelativePath
-                    : current.item.sourceAssetPath;
-                if (!m_expandedProjectAssetItems.contains(key))
+                else if (ShouldShowAssetBrowserSubAssetDisclosure(current))
                 {
-                    SetSubAssetParentExpanded(current.item, true);
-                    expandHandled = true;
+                    const auto key = current.item.sourceAssetPath.empty() ? current.item.projectRelativePath : current.item.sourceAssetPath;
+                    if (m_expandedProjectAssetItems.contains(key))
+                    {
+                        SetSubAssetParentExpanded(current.item, false);
+                        collapseHandled = true;
+                    }
                 }
             }
+            handled = collapseHandled || moveTo(currentIndex - 1, extendSelection);
+            break;
         }
-        handled = expandHandled || moveTo(currentIndex + 1, extendSelection);
-        break;
-    }
-    case 40u: handled = moveTo(currentIndex + columns, extendSelection); break;
-    case 13u:
-        if (currentIndex >= 0)
+        case 38u:
+            handled = moveTo(currentIndex - columns, extendSelection);
+            break;
+        case 39u:
         {
-            OpenProjectGridItem(m_projectDisplayItems[static_cast<size_t>(currentIndex)].item);
-            handled = true;
-        }
-        break;
-    case 113u:
-        if (currentIndex >= 0)
-        {
-            BeginInlineRenameProjectItem(m_projectDisplayItems[static_cast<size_t>(currentIndex)].item);
-            handled = true;
-        }
-        break;
-    case 8u:
-    {
-        const bool searchingNow = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-            !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() ||
-            !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
-        if (m_twoColumnLayout && !searchingNow)
-        {
-            const auto parent = NormalizeProjectBrowserPath(
-                std::filesystem::path(m_selectedProjectFolder).parent_path().generic_string());
-            if (!parent.empty() && parent != m_selectedProjectFolder)
+            bool expandHandled = false;
+            if (listRows && !searching && !extendSelection && currentIndex >= 0)
             {
-                const auto childFolder = m_selectedProjectFolder;
-                SelectProjectFolder(parent);
-                AssetBrowserItem folderItem;
-                folderItem.kind = AssetBrowserItemKind::Folder;
-                folderItem.type = AssetBrowserItemType::Folder;
-                folderItem.displayName = std::filesystem::path(childFolder).filename().generic_string();
-                folderItem.projectRelativePath = childFolder;
-                folderItem.sourceAssetPath = childFolder;
-                folderItem.dragResourcePath = childFolder;
-                folderItem.selectionResourcePath = childFolder;
-                m_selectedProjectItem = BuildAssetBrowserActionIdentity(folderItem);
+                const auto& current = m_projectDisplayItems[static_cast<size_t>(currentIndex)];
+                if (!m_twoColumnLayout && current.item.kind == AssetBrowserItemKind::Folder && !m_expandedProjectFolders.contains(current.item.projectRelativePath))
+                {
+                    SetProjectFolderExpanded(current.item.projectRelativePath, true);
+                    expandHandled = true;
+                }
+                else if (ShouldShowAssetBrowserSubAssetDisclosure(current))
+                {
+                    const auto key = current.item.sourceAssetPath.empty() ? current.item.projectRelativePath : current.item.sourceAssetPath;
+                    if (!m_expandedProjectAssetItems.contains(key))
+                    {
+                        SetSubAssetParentExpanded(current.item, true);
+                        expandHandled = true;
+                    }
+                }
+            }
+            handled = expandHandled || moveTo(currentIndex + 1, extendSelection);
+            break;
+        }
+        case 40u:
+            handled = moveTo(currentIndex + columns, extendSelection);
+            break;
+        case 13u:
+            if (currentIndex >= 0)
+            {
+                OpenProjectGridItem(m_projectDisplayItems[static_cast<size_t>(currentIndex)].item);
                 handled = true;
             }
+            break;
+        case 113u:
+            if (currentIndex >= 0)
+            {
+                BeginInlineRenameProjectItem(m_projectDisplayItems[static_cast<size_t>(currentIndex)].item);
+                handled = true;
+            }
+            break;
+        case 8u:
+        {
+            if (m_twoColumnLayout && !searching)
+            {
+                const auto parent = NormalizeProjectBrowserPath(
+                    std::filesystem::path(m_selectedProjectFolder).parent_path().generic_string());
+                if (!parent.empty() && parent != m_selectedProjectFolder)
+                {
+                    const auto childFolder = m_selectedProjectFolder;
+                    SelectProjectFolder(parent);
+                    AssetBrowserItem folderItem;
+                    folderItem.kind = AssetBrowserItemKind::Folder;
+                    folderItem.type = AssetBrowserItemType::Folder;
+                    folderItem.displayName = std::filesystem::path(childFolder).filename().generic_string();
+                    folderItem.projectRelativePath = childFolder;
+                    folderItem.sourceAssetPath = childFolder;
+                    folderItem.dragResourcePath = childFolder;
+                    folderItem.selectionResourcePath = childFolder;
+                    m_selectedProjectItem = BuildAssetBrowserActionIdentity(folderItem);
+                    m_selectionAnchor = m_selectedProjectItem;
+                    m_revealSelectedItem = true;
+                    handled = true;
+                }
+            }
+            break;
         }
-        break;
-    }
-    default: break;
+        default:
+            break;
     }
     if (handled)
+    {
+        event.PreventDefault();
         event.StopPropagation();
+    }
 }
 
 void AssetBrowser::PrepareContent()
 {
+    LoadBrowserPreferences();
     const auto now = BrowserSeconds();
     m_previousFrameSeconds = m_previousFrameAt > 0 ? static_cast<float>(now - m_previousFrameAt) : 0.0f;
     m_previousFrameAt = now;
@@ -4579,10 +4572,7 @@ void AssetBrowser::PrepareContent()
     {
         m_searchApplyDeadline = 0.0;
         RefreshParsedSearch();
-        const bool stillSearching = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-            !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() ||
-            !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
-        if (m_searchWasSearching && !stillSearching)
+        if (m_searchWasSearching && !HasActiveSearch())
             RestoreBrowseLocationAfterSearchClear();
         RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
     }
@@ -4690,6 +4680,7 @@ void AssetBrowser::OnDisplayWindowMenu(UI::GenericMenu& menu)
         m_twoColumnLayout = twoColumn;
         EDITOR_CONTEXT(projectSettings).Set("asset_browser_two_column", twoColumn ? 1 : 0);
         EDITOR_CONTEXT(projectSettings).Rewrite();
+        m_sidebarFocused = false;
         m_gridOffset = 0;
         MarkProjectAssetDisplayItemsDirty();
     };
@@ -5092,59 +5083,62 @@ void BindBrowserField(UI::TextField& field, std::string text, std::string hint, 
 }
 } // namespace
 
+void AssetBrowser::LoadBrowserPreferences()
+{
+    if (m_prefsLoaded)
+        return;
+    m_prefsLoaded = true;
+    auto& settings = EDITOR_CONTEXT(projectSettings);
+    m_twoColumnLayout = settings.GetOrDefault<int>("asset_browser_two_column", 1) != 0;
+    m_showHiddenPackages = settings.GetOrDefault<int>("asset_browser_show_hidden_packages", 0) != 0;
+    m_foldersFirst = settings.GetOrDefault<int>("asset_browser_folders_first", 1) != 0;
+    for (const auto& hidden : NLS::Editor::ParseAssetBrowserLabels(
+             settings.GetOrDefault<std::string>("asset_browser_hidden_packages", "")))
+        m_hiddenPackages.insert(hidden);
+    const float savedSidebar = settings.GetOrDefault<float>("asset_browser_sidebar_width", 0.0f);
+    if (savedSidebar > 0.0f)
+        m_sidebarWidthOverride = savedSidebar;
+    const float savedThumbnail = settings.GetOrDefault<float>("asset_browser_thumbnail_size", 0.0f);
+    if (savedThumbnail > 0.0f)
+        m_thumbnailSize = (std::clamp)(savedThumbnail, 16.0f, 96.0f);
+    m_browserLocked = settings.GetOrDefault<int>("asset_browser_locked", 0) != 0;
+    m_searchScope = RestoreAssetBrowserSearchScope(settings.GetOrDefault<int>("asset_browser_search_scope", 0));
+    m_labelFilter = settings.GetOrDefault<std::string>("asset_browser_label_filter", "");
+    const int legacyImportLog = (std::clamp)(settings.GetOrDefault<int>("asset_browser_import_log", 0), 0, 2);
+    m_importLogFilter = legacyImportLog == 1 ? 3 : legacyImportLog;
+    const auto expandedStored = settings.GetOrDefault<std::string>("asset_browser_expanded_folders", "");
+    std::string current;
+    for (const char c : expandedStored + ";")
+    {
+        if (c == ';')
+        {
+            if (!current.empty())
+                m_expandedProjectFolders.insert(NormalizeProjectBrowserPath(current));
+            current.clear();
+        }
+        else
+            current += c;
+    }
+    const auto subStored = settings.GetOrDefault<std::string>("asset_browser_expanded_subassets", "");
+    std::string subCurrent;
+    for (const char c : subStored + ";")
+    {
+        if (c == ';')
+        {
+            if (!subCurrent.empty())
+                m_expandedProjectAssetItems.insert(NormalizeProjectBrowserPath(subCurrent));
+            subCurrent.clear();
+        }
+        else
+            subCurrent += c;
+    }
+    RefreshParsedSearch();
+}
+
 std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float height)
 {
     using namespace NLS::Editor;
-    if (!m_prefsLoaded)
-    {
-        m_prefsLoaded = true;
-        auto& settings = EDITOR_CONTEXT(projectSettings);
-        m_twoColumnLayout = settings.GetOrDefault<int>("asset_browser_two_column", 1) != 0;
-        m_showHiddenPackages = settings.GetOrDefault<int>("asset_browser_show_hidden_packages", 0) != 0;
-        m_foldersFirst = settings.GetOrDefault<int>("asset_browser_folders_first", 1) != 0;
-        for (const auto& hidden : NLS::Editor::ParseAssetBrowserLabels(
-                 settings.GetOrDefault<std::string>("asset_browser_hidden_packages", "")))
-            m_hiddenPackages.insert(hidden);
-        const float savedSidebar = settings.GetOrDefault<float>("asset_browser_sidebar_width", 0.0f);
-        if (savedSidebar > 0.0f)
-            m_sidebarWidthOverride = savedSidebar;
-        const float savedThumbnail = settings.GetOrDefault<float>("asset_browser_thumbnail_size", 0.0f);
-        if (savedThumbnail > 0.0f)
-            m_thumbnailSize = (std::clamp)(savedThumbnail, 16.0f, 96.0f);
-        m_browserLocked = settings.GetOrDefault<int>("asset_browser_locked", 0) != 0;
-        m_searchScope = static_cast<AssetBrowserSearchScope>(
-            (std::clamp)(settings.GetOrDefault<int>("asset_browser_search_scope", 0), 0, 3));
-        m_labelFilter = settings.GetOrDefault<std::string>("asset_browser_label_filter", "");
-        const int legacyImportLog = (std::clamp)(settings.GetOrDefault<int>("asset_browser_import_log", 0), 0, 2);
-        m_importLogFilter = legacyImportLog == 1 ? 3 : legacyImportLog;
-        const auto expandedStored = settings.GetOrDefault<std::string>("asset_browser_expanded_folders", "");
-        std::string current;
-        for (const char c : expandedStored + ";")
-        {
-            if (c == ';')
-            {
-                if (!current.empty())
-                    m_expandedProjectFolders.insert(NormalizeProjectBrowserPath(current));
-                current.clear();
-            }
-            else
-                current += c;
-        }
-        const auto subStored = settings.GetOrDefault<std::string>("asset_browser_expanded_subassets", "");
-        std::string subCurrent;
-        for (const char c : subStored + ";")
-        {
-            if (c == ';')
-            {
-                if (!subCurrent.empty())
-                    m_expandedProjectAssetItems.insert(NormalizeProjectBrowserPath(subCurrent));
-                subCurrent.clear();
-            }
-            else
-                subCurrent += c;
-        }
-    }
-    const bool searchingNow = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All || !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
+    const bool searchingNow = HasActiveSearch();
     const bool editingName = m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None;
     UI::IdentityScopeGuard identity(GetContentIdentity());
     if (!m_browserLayout)
@@ -5153,7 +5147,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     if (GetStyleSheet() != styles)
         SetStyleSheet(styles);
     auto view = m_browserLayout->Instantiate(
-        {m_twoColumnLayout, searchingNow, !m_projectSearchQuery.empty(), editingName, m_sidebarWidthOverride},
+        {m_twoColumnLayout, searchingNow, searchingNow || !m_projectSearchQuery.empty(), editingName, m_sidebarWidthOverride},
         {width, height});
     auto& root = view.root;
     if (!root)
@@ -5265,7 +5259,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     constexpr float kMaxThumbnailSize = 96.0f;
     m_thumbnailSize = (std::clamp)(m_thumbnailSize, kMinThumbnailSize, kMaxThumbnailSize);
     const float displaySize = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize);
-    const bool listMode = (!m_twoColumnLayout && !searchingNow) || ResolveAssetBrowserContentViewMode(m_thumbnailSize) == AssetBrowserContentViewMode::List;
+    const bool listMode = ResolveAssetBrowserContentViewMode(m_thumbnailSize, m_twoColumnLayout, searchingNow) == AssetBrowserContentViewMode::List;
     if (view.pathLabel->IsVisibleInHierarchy())
     {
         std::string bottomSelectedPath = m_selectedProjectFolder;
@@ -5349,11 +5343,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 const float nextSize = (std::clamp)(
                     static_cast<float>(std::round(static_cast<const UI::Slider&>(*event.target).GetValue())),
                     16.0f, 96.0f);
-                if (nextSize != m_thumbnailSize)
-                {
-                    m_thumbnailSize = nextSize;
-                    m_gridOffset = 0.0f;
-                } });
+                m_thumbnailSize = nextSize; });
         iconSizeSlider->AddEventListener(UI::UIEventType::PointerUp, [saveThumbnailSize](UI::UIEvent&)
                                          { saveThumbnailSize(); });
     }
@@ -5366,11 +5356,21 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         (std::max)(1.0f, GetEditorMetrics().bodyFontSize) + 10.0f);
     const auto measureGrid = [&]
     {
-        return ComputeAssetBrowserGridLayout(grid->GetLayoutRect().width, displaySize, m_projectDisplayItems.size(), gridLabelHeight);
+        const float width = grid->GetLayoutRect().width;
+        if (!listMode)
+            return ComputeAssetBrowserGridLayout(width, displaySize, m_projectDisplayItems.size(), gridLabelHeight);
+        AssetBrowserGridLayout list;
+        list.cellWidth = width;
+        list.cellHeight = listRowHeight;
+        list.margin = 0.0f;
+        list.horizontalSpacing = 0.0f;
+        list.verticalSpacing = 0.0f;
+        list.rows = m_projectDisplayItems.size();
+        list.contentHeight = static_cast<float>(list.rows) * listRowHeight;
+        return list;
     };
     auto gridLayout = measureGrid();
-    const float fullHeight = listMode ? static_cast<float>(m_projectDisplayItems.size()) * listRowHeight : gridLayout.contentHeight;
-    if (gridHeight > 0.0f && fullHeight > gridHeight)
+    if (gridHeight > 0.0f && gridLayout.contentHeight > gridHeight)
     {
         view.ShowScrollbar(true);
         gridLayout = measureGrid();
@@ -5389,7 +5389,17 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                                      {
         OpenBackgroundContextMenu({event.position.x, event.position.y});
         event.StopPropagation(); });
-        m_sidebarPageRows = (std::max)(1, static_cast<int>(folderList->GetLayoutRect().height / treeRow) - 1);
+        m_sidebarPageRows = (std::max)(1, static_cast<int>(folderList->GetLayoutRect().height / (treeRow + gap)));
+        std::optional<float> focusedRowY;
+        const auto trackSidebarRow = [&](UI::UIElement& rowElement, int index, float y)
+        {
+            if (m_sidebarFocused && m_sidebarFocusIndex == index)
+                focusedRowY = y;
+            rowElement.AddEventListener(UI::UIEventType::PointerDown, [this, index](UI::UIEvent&)
+                                        {
+                m_sidebarFocused = true;
+                m_sidebarFocusIndex = index; });
+        };
         float folderY = gap;
         const auto attachFolderContextMenu = [this](UI::UIElement& folderButton, const std::string& path, const std::string& displayName)
         {
@@ -5412,7 +5422,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             place(*rowPanelPtr, x, y, w, treeRow);
             rowPanelPtr->SetInteractive(true);
             const int sidebarRowIndex = sidebarRowCounter++;
-            ApplyPanelRow(*rowPanelPtr, path == m_selectedProjectFolder || (m_sidebarFocused && sidebarRowIndex == m_sidebarFocusIndex), m_assetBrowserDragging && path == m_dropTargetFolderPath);
+            trackSidebarRow(*rowPanelPtr, sidebarRowIndex, y);
+            const bool highlighted = m_sidebarFocused ? sidebarRowIndex == m_sidebarFocusIndex : path == m_selectedProjectFolder;
+            ApplyPanelRow(*rowPanelPtr, highlighted, m_assetBrowserDragging && path == m_dropTargetFolderPath);
             auto& rowPanel = *rowPanelPtr;
             folderList->AddChild(std::move(rowPanelPtr));
             float labelX = 2.0f;
@@ -5439,7 +5451,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             for (auto* element = event.target; element != nullptr; element = element->GetParent())
                 if (element == event.currentTarget)
                 {
-                    m_gridOffset = 0;
+                    m_pendingReveal.reset();
                     CloseContextMenu();
                     SelectProjectFolder(path);
                     return;
@@ -5538,9 +5550,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 place(*rowPanelPtr, gap, folderY, sidebar - 2 * gap, treeRow);
                 rowPanelPtr->SetInteractive(true);
                 const int savedRowIndex = sidebarRowCounter++;
-                ApplyPanelRow(*rowPanelPtr,
-                              (entry.folder == m_selectedProjectFolder && entry.query == m_projectSearchQuery && entry.type == m_projectTypeFilter) || (m_sidebarFocused && savedRowIndex == m_sidebarFocusIndex),
-                              false);
+                trackSidebarRow(*rowPanelPtr, savedRowIndex, folderY);
+                const bool matches = entry.folder == m_selectedProjectFolder && entry.query == m_projectSearchQuery && entry.type == m_projectTypeFilter && entry.searchScope == m_searchScope;
+                ApplyPanelRow(*rowPanelPtr, m_sidebarFocused ? savedRowIndex == m_sidebarFocusIndex : matches);
                 auto& rowPanel = *rowPanelPtr;
                 folderList->AddChild(std::move(rowPanelPtr));
                 if (EDITOR_CONTEXT(editorResources))
@@ -5552,27 +5564,14 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     }
                 }
                 labelH(rowPanel, "saved-search-name/" + entry.name, ellipsized(entry.name, sidebar - 2 * gap - 24.0f), 20.0f, 0.0f, sidebar - 2 * gap - 24.0f, treeRow);
-                rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, entry](UI::UIEvent& event)
+                rowPanel.AddEventListener(UI::UIEventType::PointerUp, [this, i](UI::UIEvent& event)
                                           {
                 if (BrowserSeconds() - m_lastContextMenuAt < 0.3)
                     return;
                 for (auto* element = event.target; element != nullptr; element = element->GetParent())
                     if (element == event.currentTarget)
                     {
-                        m_contextSavedSearchIndex = -1;
-                        m_contextItem.reset();
-                        m_projectSearchQuery = entry.query;
-                        m_projectTypeFilter = entry.type;
-                        if (entry.thumbnailSize > 0.0f)
-                            m_thumbnailSize = (std::clamp)(entry.thumbnailSize, 16.0f, 96.0f);
-                        m_searchScope = static_cast<AssetBrowserSearchScope>((std::clamp)(entry.searchScope, 0, 2));
-                        RefreshParsedSearch();
-                        m_gridOffset = 0;
-                        if (entry.folder != m_selectedProjectFolder)
-                            SelectProjectFolder(entry.folder);
-                        else
-                            RebuildProjectAssetPresentation(
-                                BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange));
+                        ApplySavedSearch(i);
                         return;
                     } });
                 rowPanel.AddEventListener(UI::UIEventType::ContextMenu, [this, i](UI::UIEvent& event)
@@ -5586,6 +5585,19 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             folderY += 15.0f;
         addFolder(addFolder, m_projectFolderTree, 0);
         folderList->SetContentExtent({sidebar, folderY});
+        if (std::exchange(m_revealSidebarRow, false) && focusedRowY)
+        {
+            auto* panel = GetVisualPanel();
+            auto* previousRoot = panel ? panel->GetRoot() : nullptr;
+            const auto* previous = previousRoot ? previousRoot->FindByName("folders") : nullptr;
+            const float current = previous ? previous->GetScrollOffset().y : 0.0f;
+            const float bottom = *focusedRowY + treeRow + gap;
+            const float offset = (std::min)(*focusedRowY - gap, (std::max)(current, bottom - folderList->GetViewExtent().y));
+            auto options = folderList->GetOptions();
+            options.syncOffsetOnReconcile = true;
+            folderList->SynchronizeToLayout(options);
+            folderList->SetOffset({0.0f, offset});
+        }
         auto& splitter = *view.splitter;
         splitter.AddEventListener(UI::UIEventType::PointerDown, [this, sidebar](UI::UIEvent& event) {
             m_splitterDragging = true;
@@ -5624,6 +5636,13 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                      {
         m_searchWasSearching = searchingNow;
             m_sidebarFocused = false;
+            m_pendingReveal.reset();
+            m_projectTypeFilter = AssetBrowserItemType::All;
+            if (!m_labelFilter.empty() || m_importLogFilter != 0)
+            {
+                ClearBrowserFilters();
+                m_searchWasSearching = searchingNow;
+            }
             m_projectSearchQuery = text;
             m_gridOffset = 0;
             m_searchApplyDeadline = BrowserSeconds() + 0.25; });
@@ -5636,8 +5655,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     }
     view.clearSearch->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&)
                                        {
-                m_projectSearchQuery.clear();
-                RefreshParsedSearch();
+                ClearBrowserFilters();
                 RestoreBrowseLocationAfterSearchClear();
                 m_gridOffset = 0;
                 RebuildProjectAssetPresentation(BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::FilterChange)); });
@@ -5671,12 +5689,11 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_breadcrumbMenu.Clear();
                 for (const auto type : AssetBrowserItemTypeFilterOptions())
                 {
-                    m_breadcrumbMenu.AddItem(AssetBrowserItemTypeDisplayLabel(type),
-                        [this, rewriteSearchText, type] {
+                    m_breadcrumbMenu.AddItem(AssetBrowserItemTypeDisplayLabel(type), [this, rewriteSearchText, type]
+                                             {
                             m_projectTypeFilter = type;
-                            rewriteSearchText(type, std::nullopt);
-                        },
-                        type == m_projectTypeFilter);
+                            rewriteSearchText(type, std::nullopt); },
+                                             type == m_effectiveTypeFilter);
                 }
         m_breadcrumbMenu.ShowAt(BrowserMenuAnchor(event), {0.0f, 0.0f, width, height}); });
     view.labelFilter->AddEventListener(UI::UIEventType::Click, [this, rewriteSearchText, width, height](UI::UIEvent& event)
@@ -5691,24 +5708,22 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     labelNames.push_back(label);
         std::sort(labelNames.begin(), labelNames.end());
                 m_breadcrumbMenu.Clear();
-                m_breadcrumbMenu.AddItem("All Labels",
-                    [this, rewriteSearchText] {
+                m_breadcrumbMenu.AddItem("All Labels", [this, rewriteSearchText]
+                                         {
                         m_labelFilter.clear();
                         EDITOR_CONTEXT(projectSettings).Set("asset_browser_label_filter", m_labelFilter);
                         EDITOR_CONTEXT(projectSettings).Rewrite();
-                        rewriteSearchText(std::nullopt, std::string{});
-                    },
-                    m_labelFilter.empty());
+                        rewriteSearchText(std::nullopt, std::string{}); },
+                                         m_effectiveLabels.empty());
                 for (const auto& name : labelNames)
                 {
-                    m_breadcrumbMenu.AddItem(name,
-                        [this, rewriteSearchText, name] {
+                    m_breadcrumbMenu.AddItem(name, [this, rewriteSearchText, name]
+                                             {
                             m_labelFilter = name;
                             EDITOR_CONTEXT(projectSettings).Set("asset_browser_label_filter", m_labelFilter);
                             EDITOR_CONTEXT(projectSettings).Rewrite();
-                            rewriteSearchText(std::nullopt, name);
-                        },
-                        name == m_labelFilter);
+                            rewriteSearchText(std::nullopt, name); },
+                                             std::find(m_effectiveLabels.begin(), m_effectiveLabels.end(), name) != m_effectiveLabels.end());
                 }
         m_breadcrumbMenu.ShowAt(BrowserMenuAnchor(event), {0.0f, 0.0f, width, height}); });
 
@@ -5895,8 +5910,15 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     {
         const auto applyScope = [this](AssetBrowserSearchScope scope)
         {
-            if (m_searchScope == scope)
+            if (m_effectiveSearchScope == scope && m_searchScope == scope)
                 return;
+            auto parsed = ParseAssetSearchQuery(m_projectSearchQuery);
+            if (parsed.scope)
+            {
+                parsed.scope.reset();
+                m_projectSearchQuery = BuildAssetSearchQueryText(parsed);
+            }
+            m_searchApplyDeadline = 0.0;
             m_searchScope = scope;
             EDITOR_CONTEXT(projectSettings).Set("asset_browser_search_scope", static_cast<int>(m_searchScope));
             EDITOR_CONTEXT(projectSettings).Rewrite();
@@ -5909,7 +5931,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         {
             auto& choice = *view.scopeButtons[i];
             const auto scope = scopes[i];
-            const bool selected = m_searchScope == scope;
+            const bool selected = m_effectiveSearchScope == scope;
             ApplyPanelControl(choice, selected);
             choice.AddEventListener(UI::UIEventType::Click, [applyScope, scope](UI::UIEvent&)
                                     { applyScope(scope); });
@@ -5947,7 +5969,10 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             return;
             if (m_projectBrowserInlineRename.active)
                 (void)CommitInlineRenameProjectItem();
-            EditorSelectionService::Get().Clear();
+            m_pendingReveal.reset();
+            m_revealSelectedItem = false;
+            m_sidebarFocused = false;
+            PublishBrowserSelection({});
             m_selectedProjectItem.reset();
             m_selectionAnchor.reset();
             CloseContextMenu(); });
@@ -5955,34 +5980,36 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                            {
             OpenBackgroundContextMenu({event.position.x, event.position.y});
             event.StopPropagation(); });
-    const float tileWidth = listMode ? contentWidth : gridLayout.cellWidth;
-    const float tileHeight = listMode ? listRowHeight : gridLayout.cellHeight;
-    const float gridPitchY = listMode ? tileHeight : tileHeight + gridLayout.verticalSpacing;
-    const size_t columns = listMode ? size_t{1} : gridLayout.columns;
-    m_gridColumns = columns;
-    m_gridTileHeight = gridPitchY;
+    const float tileWidth = gridLayout.cellWidth;
+    const float tileHeight = gridLayout.cellHeight;
+    const float gridPitchY = gridLayout.RowPitch();
+    const size_t columns = gridLayout.columns;
+    const size_t rows = gridLayout.rows;
+    const float maximum = (std::max)(0.0f, gridLayout.contentHeight - gridHeight);
+    m_gridOffset = gridLayout.ReflowOffset(m_gridLayout, m_gridOffset, m_projectDisplayItems.size());
+    m_gridLayout = gridLayout;
     m_gridViewportHeight = gridHeight;
-    m_gridPageItemCount = gridPitchY > 0.0f
-        ? (std::max)(size_t{1}, static_cast<size_t>(std::ceil(gridHeight / gridPitchY))) * columns
-        : columns;
-    const size_t rows = listMode ? m_projectDisplayItems.size() : gridLayout.rows;
-    const float maximum = (std::max)(0.0f,
-        (listMode ? static_cast<float>(rows) * tileHeight : gridLayout.contentHeight) - gridHeight);
     m_gridOffset = (std::clamp)(m_gridOffset, 0.0f, maximum);
-    grid->AddEventListener(UI::UIEventType::Scroll, [this, maximum, saveThumbnailSize](UI::UIEvent& event) {
-        if ((event.modifiers & UI::UIInputModifierControl) != 0u && event.wheel != 0.0f)
+    if (m_revealSelectedItem && m_selectedProjectItem && gridHeight > 0.0f && !m_currentFolderItemsRefresh && !m_pendingCurrentFolderItemsRefresh)
+    {
+        const auto selected = std::find_if(m_projectDisplayItems.begin(), m_projectDisplayItems.end(), [&](const auto& entry)
+                                           { return AssetBrowserItemMatchesActionIdentity(entry.item, *m_selectedProjectItem); });
+        if (selected != m_projectDisplayItems.end())
         {
-            // Ctrl+wheel zooms the icon size. In this event convention a negative wheel step is
-            // the zoom-in direction.
-            const float step = event.wheel < 0.0f ? 7.0f : -7.0f;
-            const float effectiveSize = ResolveAssetBrowserThumbnailDisplaySize(m_thumbnailSize);
-            const float nextSize = (step > 0.0f && effectiveSize <= 16.0f) ? 32.0f
-                : (step < 0.0f && effectiveSize <= 32.0f) ? 16.0f
-                : (std::clamp)(m_thumbnailSize + step, 16.0f, 96.0f);
+            const auto index = static_cast<size_t>(selected - m_projectDisplayItems.begin());
+            m_gridOffset = gridLayout.Reveal(index, m_gridOffset, gridHeight);
+        }
+        m_revealSelectedItem = false;
+    }
+    grid->AddEventListener(UI::UIEventType::Scroll, [this, maximum, saveThumbnailSize](UI::UIEvent& event)
+                           {
+        if ((event.modifiers & (UI::UIInputModifierControl | UI::UIInputModifierSuper)) != 0u && event.wheel != 0.0f &&
+            (m_twoColumnLayout || HasActiveSearch()))
+        {
+            const float nextSize = StepAssetBrowserThumbnailSize(m_thumbnailSize, event.wheel < 0.0f);
             if (nextSize != m_thumbnailSize)
             {
                 m_thumbnailSize = nextSize;
-                m_gridOffset = 0.0f;
                 saveThumbnailSize();
             }
         }
@@ -5991,12 +6018,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             m_gridOffset = (std::clamp)(m_gridOffset + event.wheel * 45.0f, 0.0f, maximum);
         }
         m_assetBrowserInteractiveUntil = BrowserSeconds() + kAssetBrowserScrollIdleDelaySeconds;
-        event.StopPropagation();
-    });
+        event.StopPropagation(); });
     std::vector<AssetBrowserItem> visible;
-    const size_t first = listMode
-        ? static_cast<size_t>(m_gridOffset / tileHeight)
-        : static_cast<size_t>((std::max)(0.0f, m_gridOffset - gridLayout.margin) / gridPitchY);
+    const size_t first = static_cast<size_t>((std::max)(0.0f, m_gridOffset - gridLayout.margin) / gridPitchY);
     const size_t limit = (std::min)(rows, first + static_cast<size_t>(std::ceil(gridHeight / gridPitchY)) + 1u);
     if (!listMode && !searchingNow)
     {
@@ -6042,8 +6066,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             }
             const auto cellRect = AssetBrowserGridLayoutCellRect(
                 gridLayout, y * columns + x, m_gridOffset);
-            const float xPos = listMode ? x * tileWidth : cellRect.min.x;
-            const float yPos = listMode ? y * tileHeight - m_gridOffset : cellRect.min.y;
+            const float xPos = cellRect.min.x;
+            const float yPos = cellRect.min.y;
             auto cardPanelPtr = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "asset/" + id);
             place(*cardPanelPtr, xPos, yPos,
                 listMode ? tileWidth - gap : tileWidth,
@@ -6299,7 +6323,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         }
                         if (!renamed)
                         {
-                            SelectProjectGridItem(item, true);
+                            SelectProjectGridItem(item, event.modifiers);
                             if (activate && singleTreeList && item.kind == AssetBrowserItemKind::Folder)
                             {
                                 SetProjectFolderExpanded(item.projectRelativePath,
@@ -6745,99 +6769,98 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
 
 void AssetBrowser::LoadSavedSearchesFromSettings()
 {
-	m_savedSearches.clear();
-	const auto stored = EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("asset_browser_saved_searches", "");
-	std::string entry;
-	const auto flushEntry = [this](const std::string& text) {
-		std::vector<std::string> parts;
-		std::string current;
-		for (const char c : text + "|")
-		{
-			if (c == '|')
-			{
-				parts.push_back(current);
-				current.clear();
-			}
-			else
-				current += c;
-		}
-		if (parts.size() < 4 || parts[0].empty())
-			return;
-		SavedSearchFilter saved;
-		saved.name = parts[0];
-		saved.folder = NormalizeProjectBrowserPath(parts[1]);
-		saved.query = parts[2];
-		int typeIndex = 0;
-		try
-		{
-			typeIndex = std::stoi(parts[3]);
-		}
-		catch (...)
-		{
-			return;
-		}
-		if (typeIndex < 0 || static_cast<size_t>(typeIndex) >= kAssetBrowserItemTypeCount)
-			return;
-		saved.type = static_cast<AssetBrowserItemType>(typeIndex);
-		if (parts.size() > 4)
-		{
-			try
-			{
-				saved.thumbnailSize = std::stof(parts[4]);
-			}
-			catch (...)
-			{
-			}
-		}
-		if (parts.size() > 5)
-		{
-			try
-			{
-				saved.searchScope = (std::clamp)(std::stoi(parts[5]), 0, 2);
-			}
-			catch (...)
-			{
-			}
-		}
-		if (parts.size() > 6 && !parts[6].empty())
-			saved.id = parts[6];
-		if (saved.id.empty())
-			saved.id = Guid::New().ToString();
-		m_savedSearches.push_back(std::move(saved));
-	};
-	for (const char c : stored + ";")
-	{
-		if (c == ';')
-		{
-			if (!entry.empty())
-				flushEntry(entry);
-			entry.clear();
-		}
-		else
-			entry += c;
-	}
+    m_savedSearches.clear();
+    const auto stored = EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("asset_browser_saved_searches", "");
+    std::string entry;
+    const auto flushEntry = [this](const std::string& text)
+    {
+        std::vector<std::string> parts;
+        std::string current;
+        for (const char c : text + "|")
+        {
+            if (c == '|')
+            {
+                parts.push_back(current);
+                current.clear();
+            }
+            else
+                current += c;
+        }
+        if (parts.size() < 4 || parts[0].empty())
+            return;
+        SavedSearchFilter saved;
+        saved.name = parts[0];
+        saved.folder = NormalizeProjectBrowserPath(parts[1]);
+        saved.query = parts[2];
+        int typeIndex = 0;
+        try
+        {
+            typeIndex = std::stoi(parts[3]);
+        }
+        catch (...)
+        {
+            return;
+        }
+        if (typeIndex < 0 || static_cast<size_t>(typeIndex) >= kAssetBrowserItemTypeCount)
+            return;
+        saved.type = static_cast<AssetBrowserItemType>(typeIndex);
+        if (parts.size() > 4)
+        {
+            try
+            {
+                saved.thumbnailSize = std::stof(parts[4]);
+            }
+            catch (...)
+            {
+            }
+        }
+        if (parts.size() > 5)
+        {
+            try
+            {
+                saved.searchScope = RestoreAssetBrowserSearchScope(std::stoi(parts[5]));
+            }
+            catch (...)
+            {
+            }
+        }
+        if (parts.size() > 6 && !parts[6].empty())
+            saved.id = parts[6];
+        if (saved.id.empty())
+            saved.id = Guid::New().ToString();
+        m_savedSearches.push_back(std::move(saved));
+    };
+    for (const char c : stored + ";")
+    {
+        if (c == ';')
+        {
+            if (!entry.empty())
+                flushEntry(entry);
+            entry.clear();
+        }
+        else
+            entry += c;
+    }
 }
 
 void AssetBrowser::SaveSavedSearchesToSettings()
 {
-	const auto sanitizeField = [](std::string value) {
-		for (char& c : value)
-			if (c == ';' || c == '|')
-				c = ' ';
-		return value;
-	};
-	std::string joined;
-	for (const auto& saved : m_savedSearches)
-	{
-		if (!joined.empty())
-			joined += ";";
-		joined += sanitizeField(saved.name) + "|" + sanitizeField(saved.folder) + "|" +
-			sanitizeField(saved.query) + "|" + std::to_string(static_cast<int>(saved.type)) + "|" +
-			std::to_string(static_cast<int>(saved.thumbnailSize)) + "|" + std::to_string(saved.searchScope) + "|" +
-			sanitizeField(saved.id.empty() ? Guid::New().ToString() : saved.id);
-	}
-	EDITOR_CONTEXT(projectSettings).Set("asset_browser_saved_searches", joined);
-	EDITOR_CONTEXT(projectSettings).Rewrite();
+    const auto sanitizeField = [](std::string value)
+    {
+        for (char& c : value)
+            if (c == ';' || c == '|')
+                c = ' ';
+        return value;
+    };
+    std::string joined;
+    for (const auto& saved : m_savedSearches)
+    {
+        if (!joined.empty())
+            joined += ";";
+        joined += sanitizeField(saved.name) + "|" + sanitizeField(saved.folder) + "|" + sanitizeField(saved.query) + "|" + std::to_string(static_cast<int>(saved.type)) + "|" + std::to_string(static_cast<int>(saved.thumbnailSize)) + "|" + std::to_string(static_cast<int>(saved.searchScope)) + "|" + sanitizeField(saved.id.empty() ? Guid::New().ToString() : saved.id);
+    }
+    EDITOR_CONTEXT(projectSettings).Set("asset_browser_saved_searches", joined);
+    EDITOR_CONTEXT(projectSettings).Rewrite();
 }
 
 void AssetBrowser::RequestProjectBrowserTextDialog(
@@ -7149,40 +7172,39 @@ bool AssetBrowser::CommitProjectBrowserTextDialog()
 		}
 		break;
 	}
-	case ProjectBrowserTextDialogKind::CreateSavedSearch:
-	{
-		SavedSearchFilter entry;
-		entry.name = name;
-		entry.folder = m_projectBrowserTextDialog.targetProjectRelativeFolder.empty()
-			? m_selectedProjectFolder
-			: m_projectBrowserTextDialog.targetProjectRelativeFolder;
-		entry.query = m_projectSearchQuery;
-		entry.type = m_projectTypeFilter;
-		entry.thumbnailSize = m_thumbnailSize;
-		entry.searchScope = static_cast<int>(m_searchScope);
-		entry.id = Guid::New().ToString();
-		std::erase_if(m_savedSearches, [&entry](const SavedSearchFilter& saved) { return saved.name == entry.name; });
-		m_savedSearches.push_back(std::move(entry));
-		SaveSavedSearchesToSettings();
-		break;
-	}
-	case ProjectBrowserTextDialogKind::None:
-	default:
-		return false;
-	}
+    case ProjectBrowserTextDialogKind::CreateSavedSearch:
+    {
+        SavedSearchFilter entry;
+        entry.name = name;
+        entry.folder = m_projectBrowserTextDialog.targetProjectRelativeFolder.empty() ? m_selectedProjectFolder : m_projectBrowserTextDialog.targetProjectRelativeFolder;
+        entry.query = m_projectSearchQuery;
+        entry.type = m_projectTypeFilter;
+        entry.thumbnailSize = m_thumbnailSize;
+        entry.searchScope = m_searchScope;
+        entry.id = Guid::New().ToString();
+        std::erase_if(m_savedSearches, [&entry](const SavedSearchFilter& saved)
+                      { return saved.name == entry.name; });
+        m_savedSearches.push_back(std::move(entry));
+        SaveSavedSearchesToSettings();
+        break;
+    }
+    case ProjectBrowserTextDialogKind::None:
+    default:
+        return false;
+    }
 
-	if (!createdOrChangedProjectPath.empty())
-		ScheduleProjectAssetPreimportForPath(createdOrChangedProjectPath);
-	RebuildProjectAssetPresentationAfterWorkflow();
-	if (createdUIDocumentPath.has_value())
-	{
-		(void)OpenAssetDocument(EDITOR_EXEC(GetPanelsManager()), AssetDocumentEditor::UiDocument, *createdUIDocumentPath);
-	}
-	if (createdParticleSystemPath.has_value())
-	{
-		(void)OpenAssetDocument(EDITOR_EXEC(GetPanelsManager()), AssetDocumentEditor::Particle, *createdParticleSystemPath);
-	}
-	return true;
+    if (!createdOrChangedProjectPath.empty())
+        ScheduleProjectAssetPreimportForPath(createdOrChangedProjectPath);
+    RebuildProjectAssetPresentationAfterWorkflow();
+    if (createdUIDocumentPath.has_value())
+    {
+        (void)OpenAssetDocument(EDITOR_EXEC(GetPanelsManager()), AssetDocumentEditor::UiDocument, *createdUIDocumentPath);
+    }
+    if (createdParticleSystemPath.has_value())
+    {
+        (void)OpenAssetDocument(EDITOR_EXEC(GetPanelsManager()), AssetDocumentEditor::Particle, *createdParticleSystemPath);
+    }
+    return true;
 }
 
 void AssetBrowser::BeginInlineRenameProjectItem(
@@ -10892,66 +10914,87 @@ bool AssetBrowser::SaveHierarchyObjectAsPrefabIntoFolder(
 	return ExecuteAssetBrowserUndoCommand(std::move(command), "save as Prefab");
 }
 
-bool AssetBrowser::IsProjectGridItemSelected(
-    const NLS::Editor::AssetBrowserItem& item) const
+bool AssetBrowser::IsProjectGridItemSelected(const AssetBrowserItem& item) const
 {
-    if(item.kind==NLS::Editor::AssetBrowserItemKind::Folder)
-        return m_selectedProjectItem && NLS::Editor::AssetBrowserItemMatchesActionIdentity(item,*m_selectedProjectItem);
-    const auto path=ProjectBrowserSelectionPathForItem(item);
-    const auto& selection=NLS::Editor::EditorSelectionService::Get().GetSelection();
-    return std::any_of(selection.targets.begin(),selection.targets.end(),[&](const auto& target)
-        {return !target.IsObjectTarget() && target.resourcePath==path;});
+    if (item.kind == AssetBrowserItemKind::Folder)
+        return m_selectedProjectItem && AssetBrowserItemMatchesActionIdentity(item, *m_selectedProjectItem);
+
+    const auto path = ProjectBrowserSelectionPathForItem(item);
+    const auto& selection = EditorSelectionService::Get().GetSelection();
+    return std::any_of(selection.targets.begin(), selection.targets.end(), [&](const auto& target)
+                       {
+        if (target.IsObjectTarget())
+            return false;
+        const std::string_view resource = target.resourcePath;
+        return resource == path || (resource.starts_with("Assets/") && resource.substr(7u) == path); });
 }
 
-void AssetBrowser::SelectProjectGridItem(
-    const NLS::Editor::AssetBrowserItem& item, bool useModifiers)
+void AssetBrowser::PublishBrowserSelection(InspectorTargetSet selection)
 {
-    using namespace NLS::Editor;
-    auto& service=NLS::Editor::EditorSelectionService::Get();
-    const auto previous=m_selectedProjectItem;
-    m_selectedDuringSearch = !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All ||
-        !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
-    m_selectedProjectItem=BuildAssetBrowserActionIdentity(item);
-    m_selectionAnchor=m_selectedProjectItem;
-    const auto makeTarget=[](const AssetBrowserItem& value)
+    struct RestoreSelectionFlag
     {
-        return NLS::Editor::InspectorTargetHandle::FromAsset(
-            value.type==AssetBrowserItemType::Material ? NLS::Editor::InspectorTargetKind::Material : NLS::Editor::InspectorTargetKind::AssetImporter,
-            ProjectBrowserSelectionPathForItem(value),value.assetId.IsValid()?value.assetId.ToString():std::string{},AssetBrowserItemTypeDisplayLabel(value.type));
-    };
-    if(item.kind==AssetBrowserItemKind::Folder || ProjectBrowserSelectionPathForItem(item).empty())
-    {m_internalSelectionChange=true;service.Clear();m_internalSelectionChange=false;return;}
-    const auto& input = *EDITOR_CONTEXT(inputManager);
-    const bool toggle=useModifiers && (input.IsKeyDown(Windowing::EKey::KEY_LEFT_CONTROL) || input.IsKeyDown(Windowing::EKey::KEY_RIGHT_CONTROL));
-    if(useModifiers && (input.IsKeyDown(Windowing::EKey::KEY_LEFT_SHIFT) || input.IsKeyDown(Windowing::EKey::KEY_RIGHT_SHIFT)) && previous)
+        bool& flag;
+        bool previous;
+        ~RestoreSelectionFlag() { flag = previous; }
+    } restore{m_internalSelectionChange, std::exchange(m_internalSelectionChange, true)};
+    EditorSelectionService::Get().SetSelection(std::move(selection));
+}
+
+void AssetBrowser::SelectProjectGridItem(const AssetBrowserItem& item, uint32_t modifiers)
+{
+    m_pendingReveal.reset();
+    m_revealSelectedItem = false;
+    m_selectedDuringSearch = HasActiveSearch();
+    m_selectedProjectItem = BuildAssetBrowserActionIdentity(item);
+    const bool toggle = (modifiers & (UI::UIInputModifierControl | UI::UIInputModifierSuper)) != 0u;
+    const bool extend = (modifiers & UI::UIInputModifierShift) != 0u;
+    if (!extend || !m_selectionAnchor)
+        m_selectionAnchor = m_selectedProjectItem;
+
+    if (item.kind == AssetBrowserItemKind::Folder || ProjectBrowserSelectionPathForItem(item).empty())
     {
-        auto first=std::find_if(m_projectDisplayItems.begin(),m_projectDisplayItems.end(),[&](const auto& row)
-            {return AssetBrowserItemMatchesActionIdentity(row.item,*previous);});
-        auto last=std::find_if(m_projectDisplayItems.begin(),m_projectDisplayItems.end(),[&](const auto& row)
-            {return AssetBrowserItemMatchesActionIdentity(row.item,*m_selectedProjectItem);});
-        if(first!=m_projectDisplayItems.end() && last!=m_projectDisplayItems.end())
+        PublishBrowserSelection({});
+        return;
+    }
+
+    InspectorTargetSet selection;
+    if (toggle)
+    {
+        selection = EditorSelectionService::Get().GetSelection();
+        std::erase_if(selection.targets, [](const auto& target)
+                      { return target.IsObjectTarget(); });
+    }
+    const auto target = ProjectBrowserSelectionTarget(item);
+    if (extend && m_selectionAnchor && m_selectedProjectItem)
+    {
+        const auto findRow = [&](const auto& identity)
         {
-            if(last<first) std::swap(first,last);
-            NLS::Editor::InspectorTargetSet selection=toggle?service.GetSelection():NLS::Editor::InspectorTargetSet{};
-            for(auto row=first;row<=last;++row)
-                if(row->item.kind!=AssetBrowserItemKind::Folder)
-                    selection.targets.push_back(makeTarget(row->item));
-            m_internalSelectionChange=true;service.SetSelection(std::move(selection));m_internalSelectionChange=false;return;
+            return std::find_if(m_projectDisplayItems.begin(), m_projectDisplayItems.end(), [&](const auto& row)
+                                { return AssetBrowserItemMatchesActionIdentity(row.item, identity); });
+        };
+        auto first = findRow(*m_selectionAnchor);
+        auto last = findRow(*m_selectedProjectItem);
+        if (first != m_projectDisplayItems.end() && last != m_projectDisplayItems.end())
+        {
+            if (last < first)
+                std::swap(first, last);
+            for (auto row = first; row <= last; ++row)
+                if (row->item.kind != AssetBrowserItemKind::Folder && !ProjectBrowserSelectionPathForItem(row->item).empty())
+                    selection.targets.push_back(ProjectBrowserSelectionTarget(row->item));
+            selection.activeTarget = target;
+            PublishBrowserSelection(std::move(selection));
+            return;
         }
+        m_selectionAnchor = m_selectedProjectItem;
     }
-    if(toggle)
+    if (toggle && selection.Contains(target))
+        std::erase(selection.targets, target);
+    else
     {
-        auto selection=service.GetSelection();
-        std::erase_if(selection.targets,[](const auto& target){return target.IsObjectTarget();});
-        const auto target=makeTarget(item);
-        auto found=std::find(selection.targets.begin(),selection.targets.end(),target);
-        if(found==selection.targets.end()) selection.targets.push_back(target);else selection.targets.erase(found);
-        m_internalSelectionChange=true;service.SetSelection(std::move(selection));m_internalSelectionChange=false;return;
+        selection.targets.push_back(target);
+        selection.activeTarget = target;
     }
-    // Keep a selected group on mouse-down so dragging any member carries the
-    // group. Clicking a different item starts a new single selection.
-    if(useModifiers && IsProjectGridItemSelected(item) && service.GetSelection().targets.size()>1) return;
-    m_internalSelectionChange=true;service.Select(makeTarget(item));m_internalSelectionChange=false;
+    PublishBrowserSelection(std::move(selection));
 }
 
 void AssetBrowser::PrepareCSharpScriptDebugProject(

@@ -390,6 +390,18 @@ TEST(AssetBrowserPresentationTests, SearchQueryKeepsQuotedAndUnknownTokensAsName
     EXPECT_TRUE(parsed.labels.empty());
 }
 
+TEST(AssetBrowserPresentationTests, PackAndLabelTokensStayIndependent)
+{
+    const auto query = ParseAssetSearchQuery(R"(l:Shared l:"Day time" b:Shared pack:"UI icons" b:shared)");
+    EXPECT_EQ(query.labels, (std::vector<std::string>{"Shared", "Day time"}));
+    EXPECT_EQ(query.packNames, (std::vector<std::string>{"Shared", "UI icons"}));
+    const auto restored = ParseAssetSearchQuery(BuildAssetSearchQueryText(query));
+    EXPECT_EQ(restored.labels, query.labels);
+    EXPECT_EQ(restored.packNames, query.packNames);
+    EXPECT_TRUE(restored.name.empty());
+    EXPECT_TRUE(ParseAssetSearchQuery(R"(b:"   ")").packNames.empty());
+}
+
 TEST(AssetBrowserPresentationTests, SearchQueryRoundTripsThroughText)
 {
     const auto parsed = ParseAssetSearchQuery("hero t:Material l:outdoor i:warnings");
@@ -533,6 +545,78 @@ TEST(AssetBrowserPresentationTests, ThumbnailGenerationFollowsNormalizedFolderAn
     EXPECT_EQ(initial, BuildAssetBrowserThumbnailGenerationScopeKey("Assets\\Characters/", 128u));
     EXPECT_NE(initial, BuildAssetBrowserThumbnailGenerationScopeKey("Assets/Characters/Props", 128u));
     EXPECT_NE(initial, BuildAssetBrowserThumbnailGenerationScopeKey("Assets/Characters", 64u));
+}
+
+TEST(AssetBrowserPresentationTests, RevealSeparatesResourcePathFromOpaqueChildKey)
+{
+    const auto relative = ResolveAssetBrowserRevealTarget("Models\\House.fbx#mesh:id/level/1");
+    ASSERT_TRUE(relative);
+    EXPECT_EQ(relative->sourcePath, "Assets/Models/House.fbx");
+    EXPECT_EQ(relative->subAssetKey, "mesh:id/level/1");
+    const auto project = ResolveAssetBrowserRevealTarget("Assets/Models/House.fbx");
+    ASSERT_TRUE(project);
+    EXPECT_EQ(project->sourcePath, relative->sourcePath);
+    EXPECT_TRUE(project->subAssetKey.empty());
+    AssetBrowserItem model;
+    model.kind = AssetBrowserItemKind::SourceAsset;
+    model.sourceAssetPath = project->sourcePath;
+    model.subAssetKey = "prefab:House";
+    EXPECT_TRUE(project->Matches(model));
+    EXPECT_FALSE(relative->Matches(model));
+    model.kind = AssetBrowserItemKind::GeneratedSubAsset;
+    model.subAssetKey = relative->subAssetKey;
+    EXPECT_TRUE(relative->Matches(model));
+    EXPECT_FALSE(project->Matches(model));
+    EXPECT_FALSE(ResolveAssetBrowserRevealTarget("Assets/../Outside.asset"));
+    EXPECT_FALSE(ResolveAssetBrowserRevealTarget("../Outside.asset"));
+    EXPECT_FALSE(ResolveAssetBrowserRevealTarget("C:/Other/House.fbx"));
+    EXPECT_FALSE(ResolveAssetBrowserRevealTarget("Packages/pkg/icon.png"));
+}
+
+TEST(AssetBrowserPresentationTests, GridPagingKeepsColumnAtBothEndsOfAPartialGrid)
+{
+    const auto layout = ComputeAssetBrowserGridLayout(400.0f, 64.0f, 17, 14.0f);
+    EXPECT_EQ(layout.PageTarget(8, 17, 300.0f, false), 3u);
+    EXPECT_EQ(layout.PageTarget(8, 17, 300.0f, true), 13u);
+    EXPECT_EQ(layout.PageTarget(1, 17, 300.0f, true), 16u);
+    EXPECT_EQ(layout.PageTarget(13, 17, 300.0f, true), 13u);
+}
+
+TEST(AssetBrowserPresentationTests, GridRevealHonorsMarginsAndClampsShortViewports)
+{
+    const auto layout = ComputeAssetBrowserGridLayout(400.0f, 64.0f, 42, 14.0f);
+    const auto offset = layout.Reveal(12, 0.0f, 130.0f);
+    const auto rect = AssetBrowserGridLayoutCellRect(layout, 12, offset);
+    EXPECT_GE(rect.min.y, 0.0f);
+    EXPECT_LE(rect.max.y, 130.0f);
+    EXPECT_FLOAT_EQ(layout.Reveal(12, offset, 130.0f), offset);
+    EXPECT_FLOAT_EQ(layout.Reveal(0, offset, 130.0f), 0.0f);
+    EXPECT_FLOAT_EQ(layout.Reveal(41, 0.0f, 130.0f), layout.contentHeight - 130.0f);
+    EXPECT_FLOAT_EQ(layout.Reveal(12, offset, 40.0f), AssetBrowserGridLayoutCellRect(layout, 12, 0.0f).min.y);
+}
+
+TEST(AssetBrowserPresentationTests, ReflowKeepsTheFirstVisibleAssetAcrossColumnAndZoomChanges)
+{
+    const auto before = ComputeAssetBrowserGridLayout(400.0f, 64.0f, 128, 14.0f);
+    const auto after = ComputeAssetBrowserGridLayout(350.0f, 96.0f, 128, 14.0f);
+    const float offset = AssetBrowserGridLayoutCellRect(before, 20, 0.0f).min.y + 39.0f;
+    const float next = after.ReflowOffset(before, offset, 128);
+    const auto rect = AssetBrowserGridLayoutCellRect(after, 20, next);
+    EXPECT_FLOAT_EQ(rect.min.y, -55.0f);
+    EXPECT_FLOAT_EQ(rect.max.y, 55.0f);
+    EXPECT_FLOAT_EQ(after.ReflowOffset(before, 0.0f, 128), 0.0f);
+    EXPECT_FLOAT_EQ(before.ReflowOffset(before, offset, 128), offset);
+}
+
+TEST(AssetBrowserPresentationTests, OneColumnTreeUsesListKeysAndWheelSkipsTheSliderDeadBand)
+{
+    EXPECT_EQ(ResolveAssetBrowserContentViewMode(96.0f, false, false), AssetBrowserContentViewMode::List);
+    EXPECT_EQ(ResolveAssetBrowserContentViewMode(96.0f, false, true), AssetBrowserContentViewMode::Grid);
+    EXPECT_FLOAT_EQ(StepAssetBrowserThumbnailSize(16.0f, true), 32.0f);
+    EXPECT_FLOAT_EQ(StepAssetBrowserThumbnailSize(24.0f, true), 39.0f);
+    EXPECT_FLOAT_EQ(StepAssetBrowserThumbnailSize(36.0f, false), 16.0f);
+    EXPECT_FLOAT_EQ(StepAssetBrowserThumbnailSize(96.0f, true), 96.0f);
+    EXPECT_EQ(RestoreAssetBrowserSearchScope(3), AssetBrowserSearchScope::All);
 }
 
 TEST(AssetBrowserPresentationTests, ThumbnailDisplaySizeNormalizesSliderBands)

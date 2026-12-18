@@ -1277,11 +1277,56 @@ float ResolveAssetBrowserThumbnailDisplaySize(const float thumbnailSize)
     return (std::clamp)(thumbnailSize, 32.0f, 96.0f);
 }
 
-AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(const float thumbnailSize)
+bool AssetBrowserRevealTarget::Matches(const AssetBrowserItem& item) const
 {
-    return ResolveAssetBrowserThumbnailDisplaySize(thumbnailSize) <= 16.0f
-        ? AssetBrowserContentViewMode::List
-        : AssetBrowserContentViewMode::Grid;
+    const auto& source = item.sourceAssetPath.empty() ? item.projectRelativePath : item.sourceAssetPath;
+    if (source != sourcePath)
+        return false;
+    // Imported source rows can carry the default artifact key even when the request names only the file.
+    if (subAssetKey.empty())
+        return item.kind != AssetBrowserItemKind::GeneratedSubAsset;
+    return item.kind == AssetBrowserItemKind::GeneratedSubAsset && item.subAssetKey == subAssetKey;
+}
+
+std::optional<AssetBrowserRevealTarget> ResolveAssetBrowserRevealTarget(std::string_view resourcePath)
+{
+    const auto separator = resourcePath.find('#');
+    const auto rawPath = resourcePath.substr(0, separator);
+    if (rawPath.empty() || rawPath.find(':') != std::string_view::npos || rawPath.front() == '/' || rawPath.front() == '\\')
+        return std::nullopt;
+    std::string path(rawPath);
+    std::replace(path.begin(), path.end(), '\\', '/');
+    if (path == "Assets" || path == "Packages" || path.starts_with("Packages/"))
+        return std::nullopt;
+    if (!path.starts_with("Assets/"))
+        path.insert(0, "Assets/");
+    path = NormalizeAssetBrowserProjectRelativePath(std::move(path));
+    if (!path.starts_with("Assets/"))
+        return std::nullopt;
+    AssetBrowserRevealTarget target;
+    target.sourcePath = std::move(path);
+    if (separator != std::string_view::npos)
+        target.subAssetKey = resourcePath.substr(separator + 1);
+    return target;
+}
+
+AssetBrowserSearchScope RestoreAssetBrowserSearchScope(int value)
+{
+    return static_cast<AssetBrowserSearchScope>((std::clamp)(value, 0, static_cast<int>(AssetBrowserSearchScope::All)));
+}
+
+float StepAssetBrowserThumbnailSize(float size, bool zoomIn)
+{
+    const float current = ResolveAssetBrowserThumbnailDisplaySize(size);
+    if (current <= 16.0f)
+        return zoomIn ? 32.0f : 16.0f;
+    const float next = current + (zoomIn ? 7.0f : -7.0f);
+    return next < 32.0f ? 16.0f : (std::min)(next, 96.0f);
+}
+
+AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(float thumbnailSize, bool twoColumns, bool searching)
+{
+    return (!twoColumns && !searching) || ResolveAssetBrowserThumbnailDisplaySize(thumbnailSize) <= 16.0f ? AssetBrowserContentViewMode::List : AssetBrowserContentViewMode::Grid;
 }
 
 float AssetBrowserGridLabelHeight(const float bodyFontSize)
@@ -1317,6 +1362,45 @@ AssetBrowserGridLayout ComputeAssetBrowserGridLayout(
         : static_cast<float>(layout.rows) * (layout.cellHeight + layout.verticalSpacing) -
             layout.verticalSpacing + 2.0f * layout.margin;
     return layout;
+}
+
+float AssetBrowserGridLayout::Reveal(size_t index, float offset, float viewportHeight) const
+{
+    if (columns == 0u || viewportHeight <= 0.0f || cellHeight <= 0.0f)
+        return offset;
+    const auto rect = AssetBrowserGridLayoutCellRect(*this, index, 0.0f);
+    const float padding = (std::min)(verticalSpacing, (std::max)(0.0f, (viewportHeight - cellHeight) * 0.5f));
+    const float top = rect.min.y - padding;
+    const float bottom = rect.max.y + padding;
+    const float next = (std::min)(top, (std::max)(offset, bottom - viewportHeight));
+    return (std::clamp)(next, 0.0f, (std::max)(0.0f, contentHeight - viewportHeight));
+}
+
+float AssetBrowserGridLayout::ReflowOffset(const AssetBrowserGridLayout& previous, float offset, size_t itemCount) const
+{
+    if (itemCount == 0u || offset <= 0.0f || previous.columns == 0u || columns == 0u || previous.cellHeight <= 0.0f || previous.RowPitch() <= 0.0f)
+        return 0.0f;
+    if (previous.columns == columns && previous.RowPitch() == RowPitch() && previous.margin == margin)
+        return offset;
+
+    const float position = (std::max)(0.0f, offset - previous.margin);
+    const auto row = static_cast<size_t>(position / previous.RowPitch());
+    const float withinRow = position - static_cast<float>(row) * previous.RowPitch();
+    const bool inGap = withinRow >= previous.cellHeight;
+    const size_t anchor = (std::min)(itemCount - 1u, (row + static_cast<size_t>(inGap)) * previous.columns);
+    const float clipped = inGap ? 0.0f : withinRow / previous.cellHeight;
+    return margin + static_cast<float>(anchor / columns) * RowPitch() + clipped * cellHeight;
+}
+
+size_t AssetBrowserGridLayout::PageTarget(size_t index, size_t itemCount, float viewportHeight, bool forward) const
+{
+    if (itemCount == 0u || columns == 0u || RowPitch() <= 0.0f)
+        return 0u;
+    index = (std::min)(index, itemCount - 1u);
+    const size_t page = static_cast<size_t>((std::max)(1.0f, std::round(viewportHeight / RowPitch())));
+    const size_t available = forward ? (itemCount - 1u - index) / columns : index / columns;
+    const size_t delta = (std::min)(page, available) * columns;
+    return forward ? index + delta : index - delta;
 }
 
 AssetBrowserRect AssetBrowserGridLayoutCellRect(

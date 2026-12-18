@@ -456,7 +456,50 @@ std::string_view ResolveAssetBrowserDisplayFallbackIconId(
     std::string_view thumbnailFallbackIcon,
     std::string_view sourceAssetPath = {});
 
-AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(float thumbnailSize);
+/** @brief Source path and opaque child identifier for a project selection. */
+struct AssetBrowserRevealTarget
+{
+    std::string sourcePath;
+    std::string subAssetKey;
+
+    /**
+     * @brief Matches a source or one specific generated child of that source.
+     * @param item Candidate display item.
+     * @return Whether this is the requested browser entry.
+     */
+    [[nodiscard]] bool Matches(const AssetBrowserItem& item) const;
+};
+
+/**
+ * @brief Resolves project and Assets-relative paths without interpreting the child key as a path.
+ * @param resourcePath Resource to reveal, optionally followed by a hash and sub-asset key.
+ * @return A normalized project target, or no target for a path outside Assets.
+ */
+[[nodiscard]] std::optional<AssetBrowserRevealTarget> ResolveAssetBrowserRevealTarget(std::string_view resourcePath);
+
+/**
+ * @brief Restores a saved scope from its persisted integer.
+ * @param value Stored scope.
+ * @return A supported search scope.
+ */
+[[nodiscard]] AssetBrowserSearchScope RestoreAssetBrowserSearchScope(int value);
+
+/**
+ * @brief Resolves a wheel step across the list and grid display bands.
+ * @param size Current slider value.
+ * @param zoomIn Whether to enlarge previews.
+ * @return Next slider value.
+ */
+[[nodiscard]] float StepAssetBrowserThumbnailSize(float size, bool zoomIn);
+
+/**
+ * @brief Selects the presentation shared by layout and keyboard navigation.
+ * @param thumbnailSize Current slider value.
+ * @param twoColumns Whether the folder sidebar is visible.
+ * @param searching Whether results are shown instead of the folder tree.
+ * @return The effective grid or list mode.
+ */
+AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(float thumbnailSize, bool twoColumns = true, bool searching = false);
 
 /// @brief Normalizes a raw zoom-slider value to the effective display
 /// size: below 20 becomes 16 (list), 20-31 becomes 32 (grid minimum),
@@ -476,6 +519,37 @@ struct AssetBrowserGridLayout
     float verticalSpacing = 15.0f;
     float margin = 10.0f;
     float contentHeight = 0.0f;
+
+    /** @brief Returns this view's vertical distance between successive rows. */
+    [[nodiscard]] float RowPitch() const { return cellHeight + verticalSpacing; }
+
+    /**
+     * @brief Scrolls just enough to reveal the item, including available label padding.
+     * @param index Display index including expanded children.
+     * @param offset Current scroll position.
+     * @param viewportHeight Height of the clipped grid or list.
+     * @return A scroll position within the content bounds.
+     */
+    [[nodiscard]] float Reveal(size_t index, float offset, float viewportHeight) const;
+
+    /**
+     * @brief Keeps the first visible item in view when zoom or width changes the column count.
+     * @param previous Geometry used to draw the preceding frame.
+     * @param offset Previous scroll position.
+     * @param itemCount Number of displayed entries.
+     * @return Scroll position before clamping to the new viewport.
+     */
+    [[nodiscard]] float ReflowOffset(const AssetBrowserGridLayout& previous, float offset, size_t itemCount) const;
+
+    /**
+     * @brief Moves a page without jumping columns at the first or last row.
+     * @param index Current display index.
+     * @param itemCount Number of displayed entries.
+     * @param viewportHeight Height available for rows.
+     * @param forward True for Page Down and false for Page Up.
+     * @return Destination in the same column.
+     */
+    [[nodiscard]] size_t PageTarget(size_t index, size_t itemCount, float viewportHeight, bool forward) const;
 };
 
 /// @brief Height the label under a grid icon needs for one line of the body

@@ -357,28 +357,43 @@ private:
     void RefreshPreservingExpandedFolders();
     void RebuildProjectFolderTreePresentation();
     void RebuildProjectAssetPresentation(NLS::Editor::AssetBrowserRefreshPlan refreshPlan);
-	void SelectProjectFolder(const std::string& projectRelativePath);
-	// Reveals an asset selected elsewhere (for example by the Inspector object
-	// reference Ping button): switches to its folder, selects it and flashes a
-	// highlight. The request is retried until the folder listing is available.
-	void RequestAssetPing(std::string projectRelativePath);
-	void ProcessPendingAssetPing();
-	void RestoreBrowseLocationAfterSearchClear();
-	struct SidebarRow
-	{
-		enum class Kind { FavoriteFolder, SavedSearch, TreeFolder };
-		Kind kind = Kind::TreeFolder;
-		std::string path;
-		int savedIndex = -1;
-	};
-	[[nodiscard]] std::vector<SidebarRow> BuildSidebarVisibleRows() const;
-	bool HandleSidebarKey(UI::UIEvent& event);
-	void SetProjectFolderExpanded(const std::string& path, bool expanded);
-	void SetSubAssetParentExpanded(const NLS::Editor::AssetBrowserItem& item, bool expanded);
-	void StartVcsStatusRefresh();
-	void PumpVcsStatusRefresh();
-	std::unordered_set<std::string> ComputeReferencingSources();
-	void HandleEditorSelectionChanged(const NLS::Editor::InspectorTargetSet& targets);
+    /** @brief Loads the layout and search settings before the first folder request. */
+    void LoadBrowserPreferences();
+
+    /**
+     * @brief Changes the browse location and resets navigation for the new folder.
+     * @param projectRelativePath Project folder to open.
+     * @param keepSearch Preserve a saved search while changing its root.
+     */
+    void SelectProjectFolder(const std::string& projectRelativePath, bool keepSearch = false);
+
+    /**
+     * @brief Requests a reveal after pending folder and sub-asset refreshes complete.
+     * @param projectRelativePath Project path or resource path with an optional child key.
+     */
+    void RequestAssetPing(std::string projectRelativePath);
+    void ProcessPendingAssetPing();
+    void RestoreBrowseLocationAfterSearchClear();
+    struct SidebarRow
+    {
+        enum class Kind
+        {
+            FavoriteFolder,
+            SavedSearch,
+            TreeFolder
+        };
+        Kind kind = Kind::TreeFolder;
+        std::string path;
+        int savedIndex = -1;
+    };
+    [[nodiscard]] std::vector<SidebarRow> BuildSidebarVisibleRows() const;
+    bool HandleSidebarKey(UI::UIEvent& event);
+    void SetProjectFolderExpanded(const std::string& path, bool expanded);
+    void SetSubAssetParentExpanded(const NLS::Editor::AssetBrowserItem& item, bool expanded);
+    void StartVcsStatusRefresh();
+    void PumpVcsStatusRefresh();
+    std::unordered_set<std::string> ComputeReferencingSources();
+    void HandleEditorSelectionChanged(const NLS::Editor::InspectorTargetSet& targets);
     bool IsAssetBrowserInteractive() const;
     void PrioritizeAssetBrowserUiFeedback();
     bool IsAssetBrowserUiFeedbackPriorityActive() const;
@@ -405,6 +420,15 @@ private:
     void LoadSavedSearchesFromSettings();
     void SaveSavedSearchesToSettings();
     void RefreshParsedSearch();
+    /** @brief Returns whether the current parsed filters restrict the listing. */
+    [[nodiscard]] bool HasActiveSearch() const;
+    /** @brief Clears the active query, pending text edits and stored filter overrides. */
+    void ClearBrowserFilters();
+    /**
+     * @brief Applies a saved search through the same path for mouse and keyboard activation.
+     * @param index Position in the saved search list.
+     */
+    void ApplySavedSearch(size_t index);
     bool IsResidentPrefabPreviewAvailableForItem(
         const NLS::Editor::AssetBrowserItem& item) const;
     [[nodiscard]] bool ShouldHoldResidentPrefabThumbnailFallback(
@@ -412,7 +436,17 @@ private:
         const NLS::Editor::AssetThumbnailServiceResult* result) const;
     void PumpStandardPbrShaderPassPrewarm();
     void PumpThumbnailPreviewRenderWarmup();
-    void SelectProjectGridItem(const NLS::Editor::AssetBrowserItem& item, bool useModifiers = false);
+    /**
+     * @brief Updates the grid selection using the modifiers on the triggering event.
+     * @param item Row or tile to select.
+     * @param modifiers Shift extends the range and Ctrl or Command toggles membership.
+     */
+    void SelectProjectGridItem(const NLS::Editor::AssetBrowserItem& item, uint32_t modifiers = 0u);
+    /**
+     * @brief Publishes the browser selection without treating it as an external reveal.
+     * @param selection Selected asset targets, or an empty set for a folder.
+     */
+    void PublishBrowserSelection(NLS::Editor::InspectorTargetSet selection);
     void HandleAssetBrowserKey(NLS::UI::UIEvent& event);
     std::string ResolveAssetBrowserDropFolderPath(float x, float y);
     bool IsProjectGridItemSelected(const NLS::Editor::AssetBrowserItem& item) const;
@@ -587,7 +621,8 @@ private:
     std::string m_selectedProjectFolder = "Assets";
     std::optional<NLS::Editor::AssetBrowserActionIdentity> m_selectedProjectItem;
     NLS::ListenerID m_editorSelectionListener = NLS::InvalidListenerID;
-    std::optional<std::string> m_pendingPingProjectPath;
+    std::optional<NLS::Editor::AssetBrowserRevealTarget> m_pendingReveal;
+    bool m_revealSelectedItem = false;
     std::string m_pingedProjectPath;
     double m_pingHighlightExpiresAt = 0.0;
     std::string m_projectSearchQuery;
@@ -620,6 +655,7 @@ private:
     bool m_sidebarFocused = false;
     int m_sidebarFocusIndex = 0;
     int m_sidebarPageRows = 10;
+    bool m_revealSidebarRow = false;
     // Recently expanded group keys -> expand time, for fade-in.
     std::unordered_map<std::string, double> m_groupFadeStart;
     double m_lastThumbnailPruneAt = 0.0;
@@ -648,7 +684,7 @@ private:
         std::string query;
         NLS::Editor::AssetBrowserItemType type = NLS::Editor::AssetBrowserItemType::All;
         float thumbnailSize = 0.0f;
-        int searchScope = 0;
+        NLS::Editor::AssetBrowserSearchScope searchScope = NLS::Editor::AssetBrowserSearchScope::CurrentFolder;
         // Stable identity assigned on creation/migration; lets rows and
         // reordering survive renames and duplicate display names.
         std::string id;
@@ -674,9 +710,7 @@ private:
     bool m_dragCopyMode = false;
     AssetDragStarter m_assetDragStarter;
     std::unordered_map<uint64_t, std::string> m_folderDropTargets;
-    size_t m_gridColumns = 1;
-    size_t m_gridPageItemCount = 1;
-    float m_gridTileHeight = 0.0f;
+    NLS::Editor::AssetBrowserGridLayout m_gridLayout;
     float m_gridViewportHeight = 0.0f;
     float m_thumbnailSize = 64.0f;
     float m_gridOffset = 0.0f;

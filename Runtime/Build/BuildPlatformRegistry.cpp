@@ -39,8 +39,7 @@ std::string IOSCapabilityReason()
     std::string reason =
         "iOS requires Xcode archives, Metal, AOT scripting, and provisioning profiles.";
 #if defined(__APPLE__)
-    std::error_code error;
-    if (NLS::Core::FilesystemQuery::IsRegularFile("/usr/bin/xcodebuild").value && error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile("/usr/bin/xcodebuild").value)
     {
         reason += " Xcode was detected, but the archive/asset-injection backend is still missing.";
         return reason;

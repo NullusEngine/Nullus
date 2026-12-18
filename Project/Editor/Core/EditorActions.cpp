@@ -3949,12 +3949,14 @@ void RunRendererResourceResolutionStep(
     auto scheduleNextStep = [&actions, state]
     {
         LogSceneLoadRendererResourceResolutionDiagnostics(*state, "progress");
+        // ExecuteDelayedActions drains a detached queue. A zero delay here runs
+        // on the next frame, while scene restore keeps its existing pacing.
         actions.DelayAction(
             [&actions, state]
             {
                 RunRendererResourceResolutionStep(actions, state);
             },
-            1);
+            state->shareSceneLoadFrameBudget ? 1u : 0u);
     };
 
     const auto frameStart = std::chrono::steady_clock::now();
@@ -4224,11 +4226,19 @@ void RunRendererResourceResolutionStep(
         {
             auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
             NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::PumpTextureLoads");
+            // Allow one ready upload even when prewarming has consumed the slice.
+            // The next completion can wait for another interactive frame.
+            const auto stopTexturePump = [&, first = true]() mutable
+            {
+                const bool started = !first;
+                first = false;
+                return started && frameBudgetExpired();
+            };
             textureManager.PumpAsyncLoadsForPaths(
                 state->textureLoadsByPath,
                 state->streamingBudget.textureCompletionsPerFrame,
-                frameBudgetExpired,
-                true);
+                stopTexturePump,
+                state->shareSceneLoadFrameBudget);
         }
         if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
         {

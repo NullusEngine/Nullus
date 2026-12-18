@@ -919,11 +919,7 @@ namespace
         if (const auto* integer = std::get_if<int64_t>(&value)) return std::to_string(*integer);
         if (const auto* unsignedInteger = std::get_if<uint64_t>(&value)) return std::to_string(*unsignedInteger);
         if (const auto* real = std::get_if<double>(&value))
-        {
-            char buffer[64];
-            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *real);
-            return std::string(buffer, result.ptr);
-        }
+            return NLS::Base::FormatFloatingPoint(*real);
         return {};
     }
 

@@ -9,6 +9,8 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include "Common/ParseFloatingPoint.h"
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -71,9 +73,9 @@ static std::u16string SortKey(std::string_view text)
 static std::string Number(double value)
 {
     Require(std::isfinite(value),"InvalidSchema","Invalid number");if(value==0)return "0";
-    std::array<char,128> buffer{};const auto result=std::to_chars(buffer.data(),buffer.data()+buffer.size(),value,std::chars_format::general);
-    Require(result.ec==std::errc(),"InvalidSchema","Number conversion failed");
-    std::string s(buffer.data(),result.ptr);bool negative=s[0]=='-';if(negative)s.erase(0,1);
+    std::string s=NLS::Base::FormatFloatingPoint(value);
+    Require(!s.empty(),"InvalidSchema","Number conversion failed");
+    bool negative=s[0]=='-';if(negative)s.erase(0,1);
     const auto e=s.find_first_of("eE");int exponent=0;
     if(e!=std::string::npos){exponent=std::stoi(s.substr(e+1));s.resize(e);}
     const auto dot=s.find('.');int point=dot==std::string::npos?static_cast<int>(s.size()):static_cast<int>(dot);

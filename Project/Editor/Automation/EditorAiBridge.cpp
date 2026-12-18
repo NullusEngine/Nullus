@@ -148,7 +148,7 @@ Json ProcessIdentity(std::string projectId)
     FILETIME created{},exit{},kernel{},user{};Require(GetProcessTimes(GetCurrentProcess(),&created,&exit,&kernel,&user)!=0,"InternalError","Process start unavailable");ULARGE_INTEGER ticks{};ticks.LowPart=created.dwLowDateTime;ticks.HighPart=created.dwHighDateTime;
     const auto started=static_cast<int64_t>(ticks.QuadPart/10000-11644473600000ULL);const auto pid=GetCurrentProcessId();
 #else
-    const auto process=NativeEvidence::Read(static_cast<int>(getpid()));const auto&path=process.executable;const auto started=process.startedMillis;const auto pid=process.pid;
+    const auto process=Read(static_cast<int>(getpid()));const auto&path=process.executable;const auto started=process.startedMillis;const auto pid=process.pid;
 #endif
     std::ifstream file(std::filesystem::path(path),std::ios::binary);Require(file.good(),"InternalError","Executable unavailable");const std::string image((std::istreambuf_iterator<char>(file)),{});
     Json identity={{"schemaVersion",2},{"instanceId",instanceId},{"sessionGeneration",++Generation},{"projectId",std::move(projectId)},{"workspaceId",nullptr},{"buildId",nullptr},{"buildVerification","Unverified"},{"processId",pid},{"processStartedAt",Timestamp(started)},{"imageHash",Sha256(image)},{"capabilityVersion",{{"major",2},{"minor",0}}},{"bridgeProtocolVersion",{{"major",2},{"minor",0}}},{"launchNonce",launchNonce}};

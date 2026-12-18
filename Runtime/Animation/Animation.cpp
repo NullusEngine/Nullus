@@ -1,4 +1,5 @@
 #include "Animation.h"
+#include "Common/ParseFloatingPoint.h"
 #include <Assets/ArtifactManifest.h>
 #include <Json/json.hpp>
 #include <Math/Vector4.h>
@@ -82,7 +83,7 @@ std::string Skeleton::Signature() const
         value+=b.id;value+='\0';value+=std::to_string(b.parent);value+='\0';
         const auto matrix=ToMatrix(b.reference);
         for(float component:matrix.data)
-        {std::array<char,128> text{};const auto converted=std::to_chars(text.data(),text.data()+text.size(),component==0?0.f:component,std::chars_format::fixed,4);value.append(text.data(),converted.ptr);value+='\0';}
+        {value+=NLS::Base::FormatFloatingPointFixed(component==0?0.f:component,4);value+='\0';}
     }
     return Core::ToHexString(Core::ComputeSha256(reinterpret_cast<const uint8_t*>(value.data()),value.size()));
 }

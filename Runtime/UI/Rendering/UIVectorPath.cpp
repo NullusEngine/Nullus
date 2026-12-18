@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <string>
 #include <vector>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -309,9 +310,7 @@ namespace
     {
         if (!output.empty())
             output.push_back(' ');
-        char buffer[64];
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        output.append(buffer, result.ptr);
+        output += NLS::Base::FormatFloatingPoint(value);
     }
 
     void AppendPoint(std::string& output, const NLS::Maths::Vector2 point)

@@ -496,11 +496,9 @@ namespace NLS::Editor
                 node.authoredAttributes.emplace_back(name);
         }
 
-        std::string FloatAttributeText(float value)
+        std::string FloatAttributeText(const float value)
         {
-            char buffer[64];
-            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-            return std::string(buffer, result.ptr);
+            return NLS::Base::FormatFloatingPoint(value);
         }
 
         UI::NxmlAttributeValue ToOverrideValue(const Value& value)
@@ -1994,11 +1992,7 @@ namespace NLS::Editor
         if (const auto* field = ControlAttribute(node, path))
         {
             if (field->name == "value" && node.value)
-            {
-                char buffer[64];
-                const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *node.value);
-                return std::string(buffer, result.ptr);
-            }
+                return NLS::Base::FormatFloatingPoint(*node.value);
             if (field->name == "selected" && node.selected)
                 return std::to_string(*node.selected);
             for (const auto& entry : node.attributes)

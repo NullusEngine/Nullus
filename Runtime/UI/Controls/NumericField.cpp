@@ -230,11 +230,12 @@ namespace NLS::UI
 
     std::string NumericField::FormatValue(const NumericValue& value)
     {
-        char buffer[128];
-        const auto format = [&](auto number)
+        const auto format = [](auto number) -> std::string
         {
-            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), number);
-            return result.ec == std::errc{} ? std::string(buffer, result.ptr) : std::string{};
+            if constexpr (std::is_floating_point_v<decltype(number)>)
+                return NLS::Base::FormatFloatingPoint(number);
+            else
+                return std::to_string(number);
         };
         return std::visit(format, value);
     }

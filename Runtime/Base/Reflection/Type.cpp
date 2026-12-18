@@ -684,17 +684,10 @@ namespace NLS::meta
                 return GetEnum( ).GetKey( Argument( value ) );
             case TypeKind::Float:
             {
-                char buffer[64] { };
                 if (GetSize( ) == 4u)
-                {
-                    const auto result = std::to_chars( buffer, buffer + sizeof( buffer ), value.GetValue<float>( ) );
-                    return std::string( buffer, result.ptr );
-                }
+                    return NLS::Base::FormatFloatingPoint( value.GetValue<float>( ) );
                 if (GetSize( ) == 8u)
-                {
-                    const auto result = std::to_chars( buffer, buffer + sizeof( buffer ), value.GetValue<double>( ) );
-                    return std::string( buffer, result.ptr );
-                }
+                    return NLS::Base::FormatFloatingPoint( value.GetValue<double>( ) );
                 return {};
             }
             case TypeKind::SignedInteger:

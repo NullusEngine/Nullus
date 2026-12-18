@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <variant>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -46,11 +47,12 @@ namespace
     }
 
     template<typename T>
-    std::string Number(T value)
+    std::string Number(const T value)
     {
-        char buffer[64];
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        return std::string(buffer, result.ptr);
+        if constexpr (std::is_floating_point_v<T>)
+            return NLS::Base::FormatFloatingPoint(value);
+        else
+            return std::to_string(value);
     }
 
     std::string Vector(const Maths::Vector2& value)

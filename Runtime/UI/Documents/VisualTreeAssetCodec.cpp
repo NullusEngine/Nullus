@@ -41,9 +41,10 @@ namespace
     template<typename T>
     std::string Number(const T value)
     {
-        char buffer[64];
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        return std::string(buffer, result.ptr);
+        if constexpr (std::is_floating_point_v<T>)
+            return NLS::Base::FormatFloatingPoint(value);
+        else
+            return std::to_string(value);
     }
 
     std::string Vector(const Maths::Vector2& value)
@@ -238,8 +239,7 @@ namespace
 
     bool ParseFloat(const std::string& text, float& value)
     {
-        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-        return result.ec == std::errc() && result.ptr == text.data() + text.size();
+        return NLS::Base::ParseFloatingPoint(text, value);
     }
 
     bool ParseBool(const std::string& text, bool& value)

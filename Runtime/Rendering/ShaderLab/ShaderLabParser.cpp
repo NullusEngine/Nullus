@@ -5,16 +5,14 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
-#include <cerrno>
-#include <cstdlib>
 #include <cstdint>
 #include <limits>
-#include <locale>
 #include <sstream>
 #include <optional>
 #include <system_error>
 #include <unordered_set>
 #include <utility>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::Render
 {
@@ -36,24 +34,7 @@ namespace NLS::Render
 
         bool ParseFloatLiteral(const std::string& text, float& value)
         {
-            const auto* begin = text.data();
-            const auto* end = begin + text.size();
-#if defined(__APPLE__) && defined(_LIBCPP_VERSION)
-            std::istringstream stream(text);
-            stream.imbue(std::locale::classic());
-            stream >> value;
-            return !stream.fail() && stream.eof();
-#elif defined(__GNUC__) && (__GNUC__ < 11)
-            // GCC 10's libstdc++ has no floating-point from_chars overload.
-            // Use the C locale-independent parser and reject trailing input.
-            char* parsedEnd = nullptr;
-            errno = 0;
-            value = std::strtof(text.c_str(), &parsedEnd);
-            return errno == 0 && parsedEnd == end;
-#else
-            const auto [ptr, ec] = std::from_chars(begin, end, value);
-            return ec == std::errc{} && ptr == end;
-#endif
+            return NLS::Base::ParseFloatingPoint(text, value);
         }
 
         struct Token

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -66,11 +67,7 @@ namespace
     // same, and few enough digits that the file is readable.
     std::string FormatFloat(const float value)
     {
-        char buffer[32] = {};
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer) - 1u, value, std::chars_format::fixed, 4);
-        if (result.ec != std::errc{})
-            return "0";
-        return std::string(buffer, result.ptr);
+        return NLS::Base::FormatFloatingPointFixed(value, 4);
     }
 } // namespace
 

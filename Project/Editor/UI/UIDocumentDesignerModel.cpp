@@ -19,6 +19,7 @@
 #include <Guid.h>
 #include <Reflection/Variant.h>
 #include <ServiceLocator.h>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::Editor
 {
@@ -1931,9 +1932,7 @@ namespace NLS::Editor
             if (name == "value")
             {
                 double number{};
-                const auto end = text->data() + text->size();
-                const auto result = std::from_chars(text->data(), end, number);
-                if (result.ec != std::errc() || result.ptr != end || !std::isfinite(number))
+                if (!NLS::Base::ParseFloatingPoint(*text, number))
                     return false;
                 node.value = number;
             }

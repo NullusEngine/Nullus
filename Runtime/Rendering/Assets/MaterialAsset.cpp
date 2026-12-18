@@ -28,6 +28,7 @@
 #include "Reflection/Variant.h"
 #include "Rendering/Resources/MaterialSerialization.h"
 #include "Guid.h"
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::Render
 {
@@ -608,8 +609,7 @@ std::shared_ptr<MaterialAsset> DeserializeMaterialAsset(std::string_view payload
                 else if (type == "Float" || type == "Range")
                 {
                     float parsed = 0;
-                    const auto [end, result] = std::from_chars(numericValue.data(), numericValue.data() + numericValue.size(), parsed);
-                    if (result != std::errc{} || end != numericValue.data() + numericValue.size() || !std::isfinite(parsed)) continue;
+                    if (!NLS::Base::ParseFloatingPoint(numericValue, parsed)) continue;
                     parameter.type = Type::UNIFORM_FLOAT; parameter.SetValue(parsed);
                 }
                 else continue;

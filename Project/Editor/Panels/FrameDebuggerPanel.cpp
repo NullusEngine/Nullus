@@ -16,10 +16,9 @@
 #include <UI/Text/UIClipboard.h>
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <format>
 #include <string>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::Editor
 {
@@ -366,8 +365,7 @@ void FrameDebuggerPanel::BuildOutputControls(RetainedEditorForm& form, const flo
                                 {
             const auto& text = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
             float value = 0;
-            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (ec != std::errc{} || end != text.data() + text.size() || !std::isfinite(value))
+            if (!NLS::Base::ParseFloatingPoint(text, value))
                 return;
             if (isBlack ? value >= m_white : value <= m_black)
                 return;

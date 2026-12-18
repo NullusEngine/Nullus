@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -29,8 +30,7 @@ namespace
 
     bool ParseFloat(const std::string& text, float& output)
     {
-        const auto result = std::from_chars(text.data(), text.data() + text.size(), output);
-        return result.ec == std::errc{} && result.ptr == text.data() + text.size() && std::isfinite(output);
+        return NLS::Base::ParseFloatingPoint(text, output);
     }
 
 

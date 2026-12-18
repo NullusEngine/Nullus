@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <iterator>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -21,8 +22,7 @@ namespace
 
     bool Float(std::string_view text, float& value)
     {
-        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-        return result.ec == std::errc() && result.ptr == text.data() + text.size() && std::isfinite(value);
+        return NLS::Base::ParseFloatingPoint(text, value);
     }
 
     bool Boolean(std::string_view text, bool& value)

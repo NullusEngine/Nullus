@@ -5171,7 +5171,7 @@ std::shared_ptr<const NLS::Engine::PrefabArtifact> EditorAssetDragDropBridge::Tr
     return fastLoad.prefab;
 }
 
-void NLS::Editor::WarmSessionPrefabArtifactDatabase(const std::filesystem::path& projectRoot)
+void WarmSessionPrefabArtifactDatabase(const std::filesystem::path& projectRoot)
 {
     WarmSessionPrefabArtifactDatabaseImpl(projectRoot);
 }

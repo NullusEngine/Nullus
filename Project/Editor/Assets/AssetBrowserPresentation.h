@@ -1019,6 +1019,48 @@ std::decay_t<decltype(std::declval<const IncomingResult&>())> PreserveAssetBrows
     return replacement;
 }
 
+/**
+ * @brief Updates progress without rebuilding the grid when all bindings still show the same request.
+ * @param cacheBindings Item keys grouped by thumbnail cache key.
+ * @param presentationBindings Item keys grouped by stable presentation key.
+ * @param results Latest result for each item.
+ * @param update Incoming resource progress.
+ * @return True when only diagnostics changed for all bound items.
+ */
+template<typename BindingMap, typename ResultMap, typename Result>
+bool TryApplyAssetBrowserThumbnailProgress(
+    const BindingMap& cacheBindings,
+    const BindingMap& presentationBindings,
+    ResultMap& results,
+    const Result& update)
+{
+    if (!update.cacheEntry)
+        return false;
+    const auto cache = cacheBindings.find(update.cacheEntry->cacheKey);
+    if (cache == cacheBindings.end() || cache->second.empty())
+        return false;
+
+    const auto presentation = presentationBindings.find(update.presentationKey);
+    const auto matches = [&](const auto& key)
+    {
+        const auto tile = results.find(key);
+        return tile != results.end() && update.IsProgressOnlyUpdateFor(tile->second);
+    };
+    if (!std::all_of(cache->second.begin(), cache->second.end(), matches))
+        return false;
+    if (presentation != presentationBindings.end() && !std::all_of(presentation->second.begin(), presentation->second.end(), matches))
+        return false;
+
+    for (const auto& key : cache->second)
+        results.at(key).diagnostic = update.diagnostic;
+    if (presentation != presentationBindings.end() && presentation->second != cache->second)
+    {
+        for (const auto& key : presentation->second)
+            results.at(key).diagnostic = update.diagnostic;
+    }
+    return true;
+}
+
 template<typename ItemKeyRange, typename ResultMap, typename Result>
 void ApplyAssetBrowserThumbnailResultToItemKeys(
     const ItemKeyRange& itemKeys,

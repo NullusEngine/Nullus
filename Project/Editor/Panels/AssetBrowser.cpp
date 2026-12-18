@@ -7877,19 +7877,10 @@ void AssetBrowser::ApplyThumbnailServiceResult(
 	const NLS::Editor::AssetThumbnailServiceResult& generated)
 {
     // The visible recovery pump separately probes the presentation index for late completions.
-    if (generated.status == AssetThumbnailServiceStatus::Pending && generated.cacheEntry)
+    if (generated.status == AssetThumbnailServiceStatus::Pending && TryApplyAssetBrowserThumbnailProgress(m_thumbnailItemKeyByCacheKey, m_thumbnailItemKeyByPresentationKey, m_thumbnailResultsByItemKey, generated))
     {
-        const auto binding = m_thumbnailItemKeyByCacheKey.find(generated.cacheEntry->cacheKey);
-        if (binding != m_thumbnailItemKeyByCacheKey.end() && binding->second.size() == 1u)
-        {
-            const auto tile = m_thumbnailResultsByItemKey.find(binding->second.front());
-            if (tile != m_thumbnailResultsByItemKey.end() && generated.IsProgressOnlyUpdateFor(tile->second))
-            {
-                tile->second.diagnostic = generated.diagnostic;
-                RecordAssetBrowserThumbnailResultTelemetry(generated);
-                return;
-            }
-        }
+        RecordAssetBrowserThumbnailResultTelemetry(generated);
+        return;
     }
 
 	auto recovered = generated;

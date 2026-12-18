@@ -2773,6 +2773,36 @@ TEST(AssetThumbnailBehaviorTests, ResourceProgressCoalescesOnlyForTheSameUnchang
     EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
 }
 
+TEST(AssetThumbnailBehaviorTests, ResourceProgressUpdatesAllModelAliasesOnlyWhenEveryBindingMatches)
+{
+    using namespace NLS::Editor;
+    AssetThumbnailServiceResult tile;
+    tile.status = AssetThumbnailServiceStatus::Pending;
+    tile.presentationState = ThumbnailPresentationState::Loading;
+    tile.presentationKey = "building";
+    tile.requestSessionId = 3u;
+    tile.requestRevision = 7u;
+    tile.cacheEntry = AssetThumbnailCacheEntry{"building-v1", "preview.png", "preview.info"};
+    tile.diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=1/405";
+    auto update = tile;
+    update.diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=2/405";
+    using Bindings = std::unordered_map<std::string, std::vector<std::string>>;
+    Bindings cache{{"building-v1", {"model", "prefab"}}};
+    Bindings presentations{{"building", {"model", "prefab", "source"}}};
+    std::unordered_map<std::string, AssetThumbnailServiceResult> results{{"model", tile}, {"prefab", tile}};
+    EXPECT_FALSE(TryApplyAssetBrowserThumbnailProgress(cache, presentations, results, update));
+    EXPECT_EQ(results.at("model").diagnostic, tile.diagnostic);
+    results.emplace("source", tile);
+    ++results.at("prefab").requestRevision;
+    EXPECT_FALSE(TryApplyAssetBrowserThumbnailProgress(cache, presentations, results, update));
+    EXPECT_EQ(results.at("model").diagnostic, tile.diagnostic);
+    results.at("prefab") = tile;
+    ASSERT_TRUE(TryApplyAssetBrowserThumbnailProgress(cache, presentations, results, update));
+    EXPECT_EQ(results.at("model").diagnostic, update.diagnostic);
+    EXPECT_EQ(results.at("prefab").diagnostic, update.diagnostic);
+    EXPECT_EQ(results.at("source").diagnostic, update.diagnostic);
+}
+
 TEST(AssetThumbnailBehaviorTests, PrefabSceneContinuationDoesNotInterleaveRequests)
 {
     using namespace NLS::Editor;

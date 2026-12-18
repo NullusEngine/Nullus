@@ -3357,6 +3357,41 @@ TEST(AssetThumbnailCacheTests, ThumbnailPipelineUsesTransparentDecalSpheresWitho
     EXPECT_TRUE(decal.IsDecal());
 }
 
+TEST(AssetThumbnailCacheTests, ThumbnailPipelineTracksNestedIncludesAndRejectsLateEffects)
+{
+    using namespace NLS::Editor;
+    using namespace NLS::Engine;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    const auto shader = root / "Surface.hlsl";
+    const auto shared = root / "Shared.hlsli";
+    const auto nested = root / "Color.hlsli";
+    std::ofstream(shader) << "#include \"Shared.hlsli\"\n";
+    std::ofstream(shared) << "#include \"Color.hlsli\"\n";
+    std::ofstream(nested) << "float shade = 0.3;\n";
+    ScenePreviewEffect effect;
+    effect.views = {ScenePreviewKind::Material};
+    effect.shaderSources = [shader]
+    { return std::vector<std::string>{shader.string()}; };
+    ScenePreviewEffectRegistration registration("Test.MaterialInclude", effect);
+    const auto material = ResolveThumbnailScenePreview(AssetThumbnailKind::MaterialSphere);
+    const auto mesh = ResolveThumbnailScenePreview(AssetThumbnailKind::ModelPreview);
+    const auto before = ResolveScenePreviewEffects(material.purpose, material.renderer);
+    const auto wire = mesh.Fingerprint();
+    const auto original = material.Fingerprint(before);
+    const auto revision = ScenePreviewEffectsRevision();
+    std::ofstream(nested) << "float shade = 0.7;\n";
+    EXPECT_TRUE(RefreshScenePreviewShaders());
+    EXPECT_NE(ScenePreviewEffectsRevision(), revision);
+    EXPECT_FALSE(material.IsCurrent(before->fingerprint));
+    EXPECT_NE(original, material.Fingerprint());
+    EXPECT_EQ(wire, mesh.Fingerprint());
+    EXPECT_FALSE(RefreshScenePreviewShaders());
+    std::ofstream(nested) << "float shade = 0.3;\n";
+    EXPECT_TRUE(RefreshScenePreviewShaders());
+    EXPECT_EQ(original, material.Fingerprint());
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, PreviewShaderReimportChangesOnlyDependentThumbnailKeys)
 {
     using namespace NLS::Editor;
@@ -3419,6 +3454,29 @@ TEST(AssetThumbnailCacheTests, PreviewShaderReimportChangesOnlyDependentThumbnai
     EXPECT_EQ(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*unrelatedChange));
     EXPECT_NE(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*changed));
     EXPECT_NE(BuildAssetThumbnailPresentationKey(*original), BuildAssetThumbnailPresentationKey(*changed));
+
+    NLS::Engine::ScenePreviewEffect effect;
+    effect.views = {NLS::Engine::ScenePreviewKind::Prefab};
+    NLS::Engine::ScenePreviewEffectRegistration registration("Test.MaterialSettings", effect);
+    auto unaffected = build("v1", "other");
+    ASSERT_TRUE(unaffected);
+    EXPECT_EQ(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*unaffected));
+    effect.views = {NLS::Engine::ScenePreviewKind::Material};
+    effect.configuration = "contrast=1";
+    registration.Update(effect);
+    auto active = build("v1", "other");
+    ASSERT_TRUE(active);
+    effect.configuration = "contrast=2";
+    registration.Update(effect);
+    auto adjusted = build("v1", "other");
+    ASSERT_TRUE(adjusted);
+    EXPECT_NE(BuildAssetThumbnailCacheKey(*active), BuildAssetThumbnailCacheKey(*adjusted));
+    EXPECT_NE(BuildAssetThumbnailPresentationKey(*active), BuildAssetThumbnailPresentationKey(*adjusted));
+    effect.enabled = false;
+    registration.Update(effect);
+    auto disabled = build("v1", "other");
+    ASSERT_TRUE(disabled);
+    EXPECT_EQ(BuildAssetThumbnailCacheKey(*original), BuildAssetThumbnailCacheKey(*disabled));
     std::filesystem::remove_all(root);
 }
 

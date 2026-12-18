@@ -1897,6 +1897,7 @@ void InitializeThumbnailResultIdentity(
     result.presentationKey = BuildAssetThumbnailPresentationKey(request);
     result.requestRevision = request.requestRevision;
     result.requestSessionId = request.requestSessionId;
+    result.previewEffectsFingerprint = request.previewEffects ? request.previewEffects->fingerprint : 0u;
     result.residentPreviewRequest = HasLiveResidentThumbnailSnapshot(request);
     result.residentPreviewRevision = request.residentPreviewRevision;
     result.residentPreviewPartial = request.residentPreviewPartial;
@@ -6472,9 +6473,8 @@ std::string BuildPrefabThumbnailDependencyStamp(
 
 namespace
 {
-std::string PreviewShaderFingerprint(const AssetThumbnailRequest& request)
+std::string PreviewShaderFingerprint(const AssetThumbnailRequest& request, const std::shared_ptr<const AssetDatabasePublishedState>& snapshot)
 {
-    const auto& snapshot = request.assetDatabaseSnapshot;
     if (!snapshot || !snapshot->importedAssets)
         return {};
 
@@ -6781,9 +6781,13 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     const auto preview = ResolveThumbnailScenePreview(request.kind);
     if (preview.purpose != Engine::ScenePreviewKind::None)
     {
-        request.settingsFingerprint += preview.Fingerprint();
+        request.previewEffects = Engine::ResolveScenePreviewEffects(preview.purpose, preview.renderer);
+        request.settingsFingerprint += preview.Fingerprint(request.previewEffects);
         if (preview.purpose != Engine::ScenePreviewKind::Mesh)
-            request.settingsFingerprint += PreviewShaderFingerprint(request);
+        {
+            request.previewShaderFingerprint = PreviewShaderFingerprint(request, request.assetDatabaseSnapshot);
+            request.settingsFingerprint += request.previewShaderFingerprint;
+        }
     }
 
     ThumbnailArtifactFile artifact;
@@ -13320,9 +13324,23 @@ bool AssetThumbnailService::ObserveLatestPresentationRevision(
     return true;
 }
 
+void AssetThumbnailService::SetPreviewAssetSnapshot(const std::shared_ptr<const AssetDatabasePublishedState>& snapshot)
+{
+    m_previewAssetSnapshot = snapshot;
+}
+
 bool AssetThumbnailService::IsPresentationRevisionSuperseded(
     const AssetThumbnailRequest& request) const
 {
+    if (request.previewEffects)
+    {
+        const auto view = ResolveThumbnailScenePreview(request.kind);
+        if (!view.IsCurrent(request.previewEffects->fingerprint))
+            return true;
+        if (const auto snapshot = m_previewAssetSnapshot.lock();
+            snapshot && snapshot != request.assetDatabaseSnapshot && view.purpose != Engine::ScenePreviewKind::Mesh && PreviewShaderFingerprint(request, snapshot) != request.previewShaderFingerprint)
+            return true;
+    }
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
     const auto found = m_latestPresentationRevisions.find(presentationKey);
     return found != m_latestPresentationRevisions.end() &&

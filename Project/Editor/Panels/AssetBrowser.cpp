@@ -112,6 +112,7 @@
 #include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/EditorThumbnailPreviewRenderer.h"
 #include "Assets/ThumbnailRendererRegistry.h"
+#include "Assets/ThumbnailScenePreview.h"
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetDragPayload.h"
 #include "Assets/EditorAssetPath.h"
@@ -2686,6 +2687,7 @@ AssetBrowser::~AssetBrowser()
 
 	AbandonAssetBrowserFuture(m_watcherStartup);
 	AbandonAssetBrowserFuture(m_standardPbrShaderPassPrewarm);
+    AbandonAssetBrowserFuture(m_previewShaderRefresh);
 
 	std::erase(g_assetBrowserInstances, this);
 	if (g_activeAssetBrowser == this)
@@ -2899,6 +2901,7 @@ void AssetBrowser::PumpPresentation()
 				InvalidateObjectReferencePickerEntriesRefresh();
 				RetireCurrentProjectAssetDatabase();
                 m_projectAssetDatabaseSnapshot = std::move(result.snapshot);
+                m_thumbnailService.SetPreviewAssetSnapshot(m_projectAssetDatabaseSnapshot);
                 ReleasePickerIcons(m_pickerIcons.Clear());
                 PumpSearchTextures(true);
                 m_searchDeliveries.clear();
@@ -2977,6 +2980,31 @@ void AssetBrowser::PumpPresentation()
 
 void AssetBrowser::PumpFileWatchers()
 {
+    const auto effectsRevision = Engine::ScenePreviewEffectsRevision();
+    if (effectsRevision != m_previewEffectsRevision)
+    {
+        m_previewEffectsRevision = effectsRevision;
+        m_thumbnailGenerationScopeDirty = true;
+        MarkContentDirty();
+    }
+    const auto now = BrowserSeconds();
+    const bool checkSources = !m_thumbnailPipelineShutdown && now >= m_nextPreviewShaderRefresh;
+    if (checkSources && (!m_previewShaderRefresh.valid() || m_previewShaderRefresh.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+    {
+        m_nextPreviewShaderRefresh = now + 1.0;
+        try
+        {
+            if (m_previewShaderRefresh.valid())
+                (void)m_previewShaderRefresh.get();
+            m_previewShaderRefresh = ScheduleAssetBrowserJobFuture("AssetBrowser.RefreshPreviewShaders", []
+                                                                   { return Engine::RefreshScenePreviewShaders(); });
+        }
+        catch (const std::exception& error)
+        {
+            NLS_LOG_WARNING(std::string("Preview shader refresh failed: ") + error.what());
+        }
+    }
+
 	if (!m_watchersStartupQueued)
 		StartWatchersAsync();
 
@@ -7877,6 +7905,8 @@ void AssetBrowser::ApplyThumbnailServiceResult(
 	const NLS::Editor::AssetThumbnailServiceResult& generated)
 {
     // The visible recovery pump separately probes the presentation index for late completions.
+    if (!ResolveThumbnailScenePreview(static_cast<AssetThumbnailKind>(generated.requestKind)).IsCurrent(generated.previewEffectsFingerprint))
+        return;
     if (generated.status == AssetThumbnailServiceStatus::Pending && TryApplyAssetBrowserThumbnailProgress(m_thumbnailItemKeyByCacheKey, m_thumbnailItemKeyByPresentationKey, m_thumbnailResultsByItemKey, generated))
     {
         RecordAssetBrowserThumbnailResultTelemetry(generated);

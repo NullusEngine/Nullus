@@ -368,6 +368,7 @@ struct AssetThumbnailServiceResult
     AssetThumbnailGpuTexture gpuTexture;
     uint64_t gpuTextureGeneration = 0u;
     bool revokeGpuTexture = false;
+    uint64_t previewEffectsFingerprint = 0u;
 
     /**
      * @brief Identifies repeated resource progress that leaves a loading tile unchanged.
@@ -503,6 +504,10 @@ public:
     // mode as the editor-frame scheduler. This is scheduling state only and
     // never participates in a thumbnail cache identity.
     void SetThumbnailPreviewResourcePumpBudgetMicroseconds(uint32_t budgetMicroseconds);
+    /// @brief Uses the current publication to reject stale Shader results from older requests.
+    /// @param snapshot Latest asset publication for this browser.
+    void SetPreviewAssetSnapshot(const std::shared_ptr<const AssetDatabasePublishedState>& snapshot);
+
     void InvalidateThumbnail(const AssetThumbnailRequest& request);
     void ClearQueuedRequests();
     void SupersedeQueuedRequestsForGeneration(const std::string& generationFingerprint);
@@ -840,6 +845,7 @@ private:
     // revision in memory so late results cannot be surfaced as the current UI
     // image. Submitted GPU work is retired through the normal renderer path.
     std::unordered_map<std::string, uint64_t> m_latestPresentationRevisions;
+    std::weak_ptr<const AssetDatabasePublishedState> m_previewAssetSnapshot;
     std::string m_generationFingerprint;
     uint64_t m_generationSerial = 0u;
     uint64_t m_requestSessionId = 0u;

@@ -962,6 +962,9 @@ private:
     bool m_objectReferencePickerRefreshRequested = false;
     std::string m_lastThumbnailGenerationScopeKey;
     bool m_thumbnailGenerationScopeDirty = true;
+    uint64_t m_previewEffectsRevision = 0u;
+    std::future<bool> m_previewShaderRefresh;
+    double m_nextPreviewShaderRefresh = 0.0;
     std::shared_ptr<const NLS::Editor::AssetDatabasePublishedState> m_projectAssetDatabaseSnapshot;
     std::filesystem::path m_projectAssetDatabaseRoot;
     bool m_projectAssetDatabaseReady = false;

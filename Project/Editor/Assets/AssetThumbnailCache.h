@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+namespace NLS::Engine
+{
+struct ScenePreviewEffects;
+}
+
 namespace NLS::Render
 {
 class Material;
@@ -99,6 +104,8 @@ struct AssetThumbnailRequest
     float previewPixelsPerPoint = 1.0f;
     std::string previewRendererVersion;
     std::string settingsFingerprint;
+    std::shared_ptr<const Engine::ScenePreviewEffects> previewEffects;
+    std::string previewShaderFingerprint;
     std::string dependencyStamp;
     std::string colorSpaceMode;
     std::string hdrMode;

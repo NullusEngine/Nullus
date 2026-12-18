@@ -20,12 +20,23 @@ struct ThumbnailScenePreview
             material.SetSurfaceMode(Render::MaterialSurfaceMode::Transparent);
     }
 
+    /// @brief Checks a submitted thumbnail against the active effects for this view.
+    /// @param fingerprint Captured effect fingerprint. Zero denotes other preview types.
+    /// @return True if the result still applies.
+    [[nodiscard]] bool IsCurrent(uint64_t fingerprint) const
+    {
+        return fingerprint == 0u || Engine::ResolveScenePreviewEffects(purpose, renderer)->fingerprint == fingerprint;
+    }
+
     /// @brief Identifies the effective path and the version of the preview lighting and output policy.
+    /// @param effects Snapshot used for drawing this request.
     /// @return Stable settings suffix for disk and presentation keys.
-    [[nodiscard]] std::string Fingerprint() const
+    [[nodiscard]] std::string Fingerprint(std::shared_ptr<const Engine::ScenePreviewEffects> effects = {}) const
     {
         const auto path = renderer == Engine::SceneRendererKind::Deferred ? "deferred" : "forward";
-        return std::string("|scene-preview-v2:") + path + ":transparent:isolated-lights";
+        if (!effects)
+            effects = Engine::ResolveScenePreviewEffects(purpose, renderer);
+        return std::string("|scene-preview-v3:") + path + ":transparent:isolated-lights:" + std::to_string(effects->fingerprint);
     }
 };
 

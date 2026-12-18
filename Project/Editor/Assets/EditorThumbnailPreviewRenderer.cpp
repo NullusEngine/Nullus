@@ -73,6 +73,25 @@ namespace NLS::Editor
 {
 namespace
 {
+std::string MeshPreviewShaderPath()
+{
+    auto engineRoot = std::filesystem::path(NLS::Core::ShaderManager::EngineAssetsRoot()).lexically_normal();
+    if (!engineRoot.has_filename())
+        engineRoot = engineRoot.parent_path();
+    if (engineRoot.empty())
+        return {};
+    return (engineRoot.parent_path() / "Editor" / "Shaders" / "MeshPreview.hlsl").lexically_normal().generic_string();
+}
+
+const Engine::ScenePreviewEffectRegistration meshOverlay("Editor.MeshOverlay", {.views = {Engine::ScenePreviewKind::Mesh},
+                                                                                .renderer = Engine::SceneRendererKind::Forward,
+                                                                                .shaderSources = []
+                                                                                {
+        const auto path = MeshPreviewShaderPath();
+        return path.empty() ? std::vector<std::string>{} : std::vector<std::string>{path}; },
+                                                                                .configure = [](Engine::SceneRenderOptions& options)
+                                                                                { options.forwardCullFace = NLS::Render::ECullFace::FRONT; }});
+
 bool IsCompletePreviewSceneDraw(const EditorThumbnailPreviewResult& result);
 
 constexpr size_t kThumbnailPreviewReadbackRingCapacity = 3u;
@@ -3977,6 +3996,12 @@ public:
         result.width = std::max(1u, request.requestedSize);
         result.height = result.width;
         m_lastSubmittedReadbackTicket.reset();
+        if (!m_retiredRenderers.empty())
+        {
+            const auto frames = NLS::Render::DriverRendererAccess::TryGetThreadedFrameTelemetry(m_driver);
+            if (!frames || frames->inFlightFrameCount == 0u)
+                m_retiredRenderers.clear();
+        }
         PruneGlobalRetiredPreviewReadbacks();
         const auto readbackRequestKey = BuildPreviewReadbackRequestKey(request);
         if (!request.enableReadbackRing && m_pendingReadback.active && m_pendingReadback.requestKey != readbackRequestKey)
@@ -4194,7 +4219,7 @@ public:
                 auto* renderer = object->GetComponent<NLS::Engine::MeshRenderer>();
                 filter->SetMesh(mesh);
                 renderer->SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::DISABLED);
-                renderer->FillEmptySlotsWithMaterial(m_meshMaterial);
+                renderer->FillEmptySlotsWithMaterial(m_meshResources->surface);
                 IncludeBounds(combinedBounds, mesh->GetBounds());
             }
             NLS::Core::RecordArtifactLoadTelemetry({
@@ -4503,8 +4528,17 @@ public:
     }
 
 private:
+    struct MeshPreviewResources
+    {
+        std::shared_ptr<NLS::Render::Shader> shader;
+        NLS::Render::Material surface;
+        std::shared_ptr<NLS::Render::Material> wire;
+        std::unique_ptr<TexturePreviewBlitter> blitter;
+    };
+
     struct PreviewRenderInputsKeepAlive
     {
+        std::shared_ptr<MeshPreviewResources> mesh;
         std::shared_ptr<void> sceneTargetLease;
         std::vector<ThumbnailPreviewProxyPool::Lease> proxies;
         // The lease owns the proxy lifetime; this list keeps the captured object
@@ -6835,6 +6869,24 @@ private:
 
         const auto preview = ResolveThumbnailScenePreview(request.kind);
         auto& renderer = preview.renderer == Engine::SceneRendererKind::Deferred ? m_deferredRenderer : m_forwardRenderer;
+        if (preview.renderer == Engine::SceneRendererKind::Deferred)
+        {
+            const auto effects = request.previewEffects ? request.previewEffects : Engine::ResolveScenePreviewEffects(preview.purpose, preview.renderer);
+            // Material and Prefab share this renderer. A Prefab-only shader must not trigger a rebuild on each switch.
+            const bool changed = std::any_of(effects->shaders.begin(), effects->shaders.end(), [&](const auto& source)
+                                             {
+                const auto previous = m_deferredSources.find(source.first);
+                return previous != m_deferredSources.end() && previous->second != source.second; });
+            if (renderer && changed)
+                m_retiredRenderers.push_back(std::move(renderer));
+            if (!renderer)
+            {
+                m_deferredSources = Engine::ResolveScenePreviewEffects(Engine::ScenePreviewKind::Prefab, preview.renderer)->shaders;
+                m_deferredSources.insert(effects->shaders.begin(), effects->shaders.end());
+            }
+            for (const auto& [path, version] : effects->shaders)
+                m_deferredSources.insert_or_assign(path, version);
+        }
         if (!renderer)
         {
             Engine::DeferredSceneRenderer::ConstructionOptions options;
@@ -6846,7 +6898,7 @@ private:
         {
             if (renderer->HasDescriptor<PreviewSceneDescriptor>())
                 renderer->RemoveDescriptor<PreviewSceneDescriptor>();
-            auto descriptor = Engine::CreatePreviewSceneDescriptor(m_scene, preview.purpose);
+            auto descriptor = Engine::CreatePreviewSceneDescriptor(m_scene, preview.purpose, request.previewEffects);
             // Keep canonical prefab geometry while imported material textures
             // are still resolving. Requiring explicit textures here silently
             // removes the entire primitive from the preview scene.
@@ -6854,8 +6906,7 @@ private:
             descriptor.allowDefaultMaterialForUnresolvedExplicitMaterials = true;
             if (preview.purpose == Engine::ScenePreviewKind::Mesh)
             {
-                descriptor.viewOptions.forwardCullFace = NLS::Render::ECullFace::FRONT;
-                descriptor.viewOptions.forwardWireMaterial = m_meshWireMaterial;
+                descriptor.viewOptions.forwardWireMaterial = m_meshResources->wire;
             }
             renderer->AddDescriptor<PreviewSceneDescriptor>(std::move(descriptor));
         };
@@ -6968,7 +7019,7 @@ private:
             if (resolveMesh)
             {
                 const auto cache = request.projectRoot / "Library" / "ShaderCache";
-                resolved = m_sceneBlitter->RecordSceneResolve(readbackTexture, result.width, result.height, cache, result.diagnostic);
+                resolved = m_meshResources->blitter->RecordSceneResolve(readbackTexture, result.width, result.height, cache, result.diagnostic);
                 if (!resolved.commands)
                     return;
                 readbackRequest.resolveCommands = resolved.commands;
@@ -7524,6 +7575,7 @@ private:
 
         auto keepAlive = std::make_shared<PreviewRenderInputsKeepAlive>();
         keepAlive->sceneTargetLease = std::move(sceneTargetLease);
+        keepAlive->mesh = m_meshResources;
         keepAlive->proxies = std::move(m_previewObjects);
         m_previewObjects.clear();
         if (m_materialPreviewLease.has_value())
@@ -7828,7 +7880,6 @@ private:
 
     struct MeshPipeline
     {
-        std::string path;
         std::unique_ptr<NLS::Render::Shader, ShaderDeleter> shader;
         std::unique_ptr<TexturePreviewBlitter> blitter;
         std::string diagnostic;
@@ -7836,38 +7887,40 @@ private:
 
     void BeginMeshPipelinePreparation()
     {
-        if (m_meshPipeline.valid() || m_meshMaterial.HasShader() || !m_meshPipelineFailure.empty())
+        const auto effects = Engine::ResolveScenePreviewEffects(Engine::ScenePreviewKind::Mesh, Engine::SceneRendererKind::Forward);
+        if (m_meshEffects != effects)
+        {
+            if (m_meshEffects && m_meshEffects->shaders != effects->shaders)
+            {
+                m_meshPipeline = {};
+                m_meshResources.reset();
+                m_meshPipelineFailure.clear();
+            }
+            m_meshEffects = effects;
+        }
+        if (m_meshPipeline.valid() || m_meshResources || !m_meshPipelineFailure.empty())
             return;
         if (!NLS::Base::IsJobSystemInitialized() || !NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
             return;
         const auto device = TexturePreviewBlitter::ActiveDevice();
         if (!device)
             return;
-        auto engineRoot = std::filesystem::path(NLS::Core::ShaderManager::EngineAssetsRoot()).lexically_normal();
-        if (!engineRoot.has_filename())
-            engineRoot = engineRoot.parent_path();
-        if (engineRoot.empty())
+        const auto path = MeshPreviewShaderPath();
+        if (path.empty())
             return;
-
-        const auto path = ToGenericPath(engineRoot.parent_path() / "Editor" / "Shaders" / "MeshPreview.hlsl");
         const auto assets = NLS::Core::ShaderManager::ProjectAssetsRoot();
-        const bool cached = NLS_SERVICE(NLS::Core::ShaderManager).GetResource(path, false) != nullptr;
         try
         {
             m_meshPipeline = ScheduleThumbnailJobFuture(
                 "EditorThumbnailPreviewRenderer.PrepareMeshPipeline",
-                [path, assets, cached, device]
+                [path, assets, device]
                 {
                     MeshPipeline pipeline;
-                    pipeline.path = path;
-                    if (!cached)
+                    pipeline.shader.reset(NLS::Render::ShaderLoader::CreateBuiltInHlsl(path, assets));
+                    if (!pipeline.shader)
                     {
-                        pipeline.shader.reset(NLS::Render::ShaderLoader::CreateBuiltInHlsl(path, assets));
-                        if (!pipeline.shader)
-                        {
-                            pipeline.diagnostic = "thumbnail-gpu-preview-mesh-shader-unavailable";
-                            return pipeline;
-                        }
+                        pipeline.diagnostic = "thumbnail-gpu-preview-mesh-shader-unavailable";
+                        return pipeline;
                     }
                     auto project = std::filesystem::path(assets).lexically_normal();
                     if (!project.has_filename())
@@ -7886,9 +7939,9 @@ private:
 
     bool PrepareMeshMaterial(std::string& diagnostic)
     {
-        if (m_meshMaterial.HasShader() && m_sceneBlitter)
-            return true;
         BeginMeshPipelinePreparation();
+        if (m_meshResources)
+            return true;
         if (!m_meshPipelineFailure.empty())
         {
             diagnostic = m_meshPipelineFailure;
@@ -7916,14 +7969,11 @@ private:
         if (!pipeline.blitter->UsesDevice(TexturePreviewBlitter::ActiveDevice()) || !NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
             return false;
 
-        auto& manager = NLS_SERVICE(NLS::Core::ShaderManager);
-        auto* candidate = pipeline.shader.release();
-        auto* shader = candidate ? manager.RegisterResourceIfAbsent(pipeline.path, candidate) : manager.GetResource(pipeline.path, false);
-        pipeline.shader.reset(candidate);
-        if (!shader)
-            return false;
+        m_meshResources = std::make_shared<MeshPreviewResources>();
+        m_meshResources->shader = std::move(pipeline.shader);
+        auto* shader = m_meshResources->shader.get();
         diagnostic.clear();
-        m_sceneBlitter = std::move(pipeline.blitter);
+        m_meshResources->blitter = std::move(pipeline.blitter);
 
         const auto rotation = Maths::Quaternion::LookAt(PreviewDirection(-MeshYawDegrees, MeshPitchDegrees), Maths::Vector3::Up);
         const auto lighting = BuildPreviewLighting(AssetThumbnailKind::ModelPreview, rotation);
@@ -7931,19 +7981,19 @@ private:
         {
             return Maths::Vector4(-ray.x, -ray.y, -ray.z, intensity);
         };
-        m_meshMaterial.SetShader(shader);
-        m_meshMaterial.SetRawParameter("u_PreviewKey", incident(lighting.key, lighting.keyIntensity));
-        m_meshMaterial.SetRawParameter("u_PreviewFill", incident(lighting.fill, lighting.fillIntensity));
-        m_meshMaterial.SetRawParameter("u_KeyColor", Maths::Vector4(kPreviewKeyColor.x, kPreviewKeyColor.y, kPreviewKeyColor.z, 1.0f));
-        m_meshMaterial.SetRawParameter("u_FillColor", Maths::Vector4(kPreviewFillColor.x, kPreviewFillColor.y, kPreviewFillColor.z, 1.0f));
-        m_meshMaterial.SetRawParameter("u_PreviewAmbient", lighting.ambient);
-        m_meshMaterial.SetRawParameter("u_PreviewAlbedo", Maths::Vector4(1.0f, 1.0f, 1.0f, 1.0f));
-        m_meshMaterial.SetRawParameter("u_WireOpacity", 0.0f);
-        m_meshWireMaterial = std::make_shared<NLS::Render::Material>(shader);
-        m_meshWireMaterial->SetBlendable(true);
-        m_meshWireMaterial->SetDepthWriting(false);
-        m_meshWireMaterial->SetBackfaceCulling(false);
-        m_meshWireMaterial->SetRawParameter("u_WireOpacity", 0.3f);
+        m_meshResources->surface.SetShader(shader);
+        m_meshResources->surface.SetRawParameter("u_PreviewKey", incident(lighting.key, lighting.keyIntensity));
+        m_meshResources->surface.SetRawParameter("u_PreviewFill", incident(lighting.fill, lighting.fillIntensity));
+        m_meshResources->surface.SetRawParameter("u_KeyColor", Maths::Vector4(kPreviewKeyColor.x, kPreviewKeyColor.y, kPreviewKeyColor.z, 1.0f));
+        m_meshResources->surface.SetRawParameter("u_FillColor", Maths::Vector4(kPreviewFillColor.x, kPreviewFillColor.y, kPreviewFillColor.z, 1.0f));
+        m_meshResources->surface.SetRawParameter("u_PreviewAmbient", lighting.ambient);
+        m_meshResources->surface.SetRawParameter("u_PreviewAlbedo", Maths::Vector4(1.0f, 1.0f, 1.0f, 1.0f));
+        m_meshResources->surface.SetRawParameter("u_WireOpacity", 0.0f);
+        m_meshResources->wire = std::make_shared<NLS::Render::Material>(shader);
+        m_meshResources->wire->SetBlendable(true);
+        m_meshResources->wire->SetDepthWriting(false);
+        m_meshResources->wire->SetBackfaceCulling(false);
+        m_meshResources->wire->SetRawParameter("u_WireOpacity", 0.3f);
         return true;
     }
 
@@ -8021,6 +8071,8 @@ private:
     NLS::Render::Driver& m_driver;
     std::unique_ptr<NLS::Engine::BaseSceneRenderer> m_forwardRenderer;
     std::unique_ptr<NLS::Engine::BaseSceneRenderer> m_deferredRenderer;
+    std::map<std::string, uint64_t> m_deferredSources;
+    std::vector<std::unique_ptr<NLS::Engine::BaseSceneRenderer>> m_retiredRenderers;
     NLS::Engine::Scene m_scene;
     ThumbnailPreviewProxyPool m_previewProxyPool;
     NLS::Engine::CameraComponent* m_camera = nullptr;
@@ -8029,10 +8081,9 @@ private:
     std::vector<PreviewFramebufferEntry> m_previewFramebufferPool;
     std::future<MeshPipeline> m_meshPipeline;
     std::string m_meshPipelineFailure;
-    std::unique_ptr<TexturePreviewBlitter> m_sceneBlitter;
+    std::shared_ptr<MeshPreviewResources> m_meshResources;
+    std::shared_ptr<const Engine::ScenePreviewEffects> m_meshEffects;
     NLS::Render::Material m_defaultMaterial;
-    NLS::Render::Material m_meshMaterial;
-    std::shared_ptr<NLS::Render::Material> m_meshWireMaterial;
     std::shared_ptr<NLS::Render::Material> m_materialPreviewMaterial;
     std::optional<ThumbnailPreviewProxyPool::Lease> m_materialPreviewLease;
     NLS::Engine::GameObject* m_materialPreviewObject = nullptr;

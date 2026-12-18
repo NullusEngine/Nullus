@@ -1,6 +1,7 @@
 #include "Serialize/PersistentManager.h"
 #include "Assets/GUIDPersistentManager.h"
 #include "Assets/NpakArchive.h"
+#include "Threading/AtomicSharedPtr.h"
 #include <filesystem>
 
 #include <algorithm>
@@ -34,18 +35,12 @@ struct PersistentManager::ObjectBindings
 
 namespace
 {
-// libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the active manager is
-// guarded by a mutex. Acquire, Activate and Deactivate run on manager lifetime changes
+// libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the active manager goes
+// through the engine wrapper. Acquire, Activate and Deactivate run on manager lifetime changes
 // rather than per frame, where the lock is not measurable.
-struct ActiveManagerSlot
+NLS::Base::AtomicSharedPtr<PersistentManager>& ActiveManager()
 {
-    std::mutex mutex;
-    std::shared_ptr<PersistentManager> value;
-};
-
-ActiveManagerSlot& ActiveManager()
-{
-    static ActiveManagerSlot active;
+    static NLS::Base::AtomicSharedPtr<PersistentManager> active;
     return active;
 }
 } // namespace
@@ -63,11 +58,8 @@ PersistentManager::~PersistentManager() = default;
 
 std::shared_ptr<PersistentManager> PersistentManager::Acquire()
 {
-    {
-        const std::lock_guard lock(ActiveManager().mutex);
-        if (auto active = ActiveManager().value)
-            return active;
-    }
+    if (auto active = ActiveManager().Load())
+        return active;
     static const auto initial = std::make_shared<GUIDPersistentManager>(RuntimeAssetManifest{});
     return initial;
 }
@@ -81,15 +73,13 @@ PersistentManager& PersistentManager::Instance()
 
 void PersistentManager::Activate(const std::shared_ptr<PersistentManager>& manager)
 {
-    const std::lock_guard lock(ActiveManager().mutex);
-    ActiveManager().value = manager;
+    ActiveManager().Store(manager);
 }
 
 void PersistentManager::Deactivate(const std::shared_ptr<PersistentManager>& manager)
 {
-    const std::lock_guard lock(ActiveManager().mutex);
-    if (ActiveManager().value == manager)
-        ActiveManager().value.reset();
+    auto expected = manager;
+    ActiveManager().CompareExchange(expected, nullptr);
 }
 
 const RuntimeAssetManifest& PersistentManager::GetManifest() const

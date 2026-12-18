@@ -25,6 +25,7 @@
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
+#include "Threading/AtomicSharedPtr.h"
 
 namespace NLS::Engine
 {
@@ -516,11 +517,9 @@ struct SpriteSceneRenderer::State
         std::shared_ptr<rhi::RHIGraphicsPipeline> pipeline;
     };
     std::vector<Pipeline> pipelines;
-    // libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the
-    // published snapshot is guarded by a mutex. Loads and stores happen a few
-    // times per frame, where the lock is not measurable.
-    mutable std::mutex publishedMutex;
-    std::shared_ptr<const Statistics> published {std::make_shared<const Statistics>()};
+    // Loads and stores happen a few times per frame; the engine wrapper carries the lock
+    // that libc++ forces on us, because it has no std::atomic<std::shared_ptr<T>>.
+    mutable NLS::Base::AtomicSharedPtr<const Statistics> published {std::make_shared<const Statistics>()};
     Render::SpriteBatchResult stats;
     bool hadVisibleSprites = false;
 };
@@ -528,8 +527,7 @@ SpriteSceneRenderer::SpriteSceneRenderer() : m_state(std::make_unique<State>()) 
 SpriteSceneRenderer::~SpriteSceneRenderer() = default;
 SpriteSceneRenderer::Statistics SpriteSceneRenderer::GetStatistics() const
 {
-    std::lock_guard lock(m_state->publishedMutex);
-    return *m_state->published;
+    return *m_state->published.Load();
 }
 
 bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, context::RenderScenePackage& package,
@@ -552,8 +550,7 @@ bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, con
             value->cpuExpanded=cpuExpanded;value->prepared=prepared;
             state.hadVisibleSprites=prepared && !source.sorted.empty();
             {
-                std::lock_guard lock(state.publishedMutex);
-                state.published=std::move(value);
+                state.published.Store(std::move(value));
             }
         }
     } publication{*m_state,cpuExpanded};

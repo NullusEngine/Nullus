@@ -49,6 +49,9 @@ jobs:
       - name: Check for deep namespace declarations
         run: python Tools/Verify/namespaces.py --baseline --list
 
+      - name: Check for libc++ gaps
+        run: python Tools/Verify/no_libcxx_gaps.py
+
       - name: Report migration status
         if: always()
         run: |
@@ -60,6 +63,14 @@ jobs:
             echo "- New violations: see the check above"
             echo ""
             echo "Rule: \`Docs/en/architecture/modules.md#namespaces\`"
+            echo ""
+            echo "### Portable standard library"
+            echo ""
+            echo "- Rule: use the engine replacements under \`Runtime/Base\` for facilities libc++ lacks"
+            echo "- Replacements: \`AtomicSharedPtr\`, \`JoinableThread\`, \`FileTime\`, \`ParseFloatingPoint\`"
+            echo "- Gaps found: see the check above"
+            echo ""
+            echo "Rule: \`Docs/en/architecture/portability.md\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   icons:

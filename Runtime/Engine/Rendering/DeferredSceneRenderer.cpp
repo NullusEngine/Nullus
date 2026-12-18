@@ -1685,15 +1685,13 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 	std::shared_ptr<NLS::Render::RHITextureView>
 	DeferredSceneRenderer::LoadPublishedGBufferDepthView() const
 	{
-		std::lock_guard lock(m_publishedGBufferDepthViewMutex);
-		return m_publishedGBufferDepthView;
+		return m_publishedGBufferDepthView.Load();
 	}
 
 	void DeferredSceneRenderer::StorePublishedGBufferDepthView(
 		std::shared_ptr<NLS::Render::RHITextureView> view)
 	{
-		std::lock_guard lock(m_publishedGBufferDepthViewMutex);
-		m_publishedGBufferDepthView = std::move(view);
+		m_publishedGBufferDepthView.Store(std::move(view));
 	}
 
 	std::shared_ptr<NLS::Render::RHITextureView>
@@ -1799,7 +1797,8 @@ BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult DeferredSceneRenderer::Pre
     const Render::FrameDescriptor& frameDescriptor,
     size_t firstDrawIndex,
     size_t maxDraws,
-    std::chrono::microseconds timeBudget)
+    std::chrono::microseconds timeBudget,
+    BackgroundPreviewDrawCache* cache)
 {
     BackgroundPreviewDrawPrewarmResult result;
     result.supported = true;
@@ -1817,7 +1816,8 @@ BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult DeferredSceneRenderer::Pre
             renderer.AbortFrameForBackgroundPreview();
         }
     } frame{*this};
-    const auto drawables = ParseScene(Render::FreezeFrameDescriptor(GetFrameDescriptor()));
+    const auto batch = ResolveBackgroundPreviewDraws(cache);
+    const auto& drawables = *batch;
     result.totalDrawCount = drawables.opaques.size() + drawables.decals.size() + drawables.transparents.size();
     const auto start = (std::min)(firstDrawIndex, result.totalDrawCount);
     result.nextDrawIndex = start;

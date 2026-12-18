@@ -1,6 +1,7 @@
 #pragma once
 
-#include <mutex>
+#include "Threading/AtomicSharedPtr.h"
+
 #include <memory>
 
 #include "Serialization/SerializedObject.h"
@@ -50,11 +51,9 @@ private:
     }
 
     struct FieldLayout;
-    // libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the cached layout is
-    // guarded by a mutex. It is read once per serialization pass, where the lock is not
-    // measurable.
-    mutable std::mutex m_layoutMutex;
-    mutable std::shared_ptr<const FieldLayout> m_layout;
+    // The cached layout is read once per serialization pass. The engine wrapper carries the
+    // lock that libc++ forces on us, because it has no std::atomic<std::shared_ptr<T>>.
+    mutable NLS::Base::AtomicSharedPtr<const FieldLayout> m_layout;
     bool m_componentHeaderOnly = false;
 };
 } // namespace NLS::Editor

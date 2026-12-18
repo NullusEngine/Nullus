@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Threading/AtomicSharedPtr.h"
+
 #include <array>
 #include <atomic>
 #include <functional>
@@ -275,11 +277,9 @@ namespace NLS::Engine
 		std::unique_ptr<NLS::Render::Texture2D> m_gBufferNormalTexture;
 		std::unique_ptr<NLS::Render::Texture2D> m_gBufferMaterialTexture;
 		std::unique_ptr<NLS::Render::Texture2D> m_gBufferDepthTexture;
-			// libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the
-			// published view is guarded by a mutex. Loads/stores happen a few times per
-			// frame, where the lock is not measurable.
-			mutable std::mutex m_publishedGBufferDepthViewMutex;
-			std::shared_ptr<NLS::Render::RHITextureView> m_publishedGBufferDepthView;
+			// Loads and stores happen a few times per frame; the engine wrapper carries the
+			// lock that libc++ forces on us, because it has no std::atomic<std::shared_ptr<T>>.
+			mutable NLS::Base::AtomicSharedPtr<NLS::Render::RHITextureView> m_publishedGBufferDepthView;
 		std::shared_ptr<NLS::Render::RHITexture> m_hzbTexture;
 		std::shared_ptr<NLS::Render::RHIBuffer> m_hzbOcclusionPrimitiveInputBuffer;
 		std::shared_ptr<NLS::Render::RHIBuffer> m_hzbOcclusionPrimitiveResultBuffer;
@@ -382,13 +382,15 @@ namespace NLS::Engine
              * @param firstDrawIndex First unprepared drawable.
              * @param maxDraws Maximum number of drawables to prepare.
              * @param timeBudget CPU time available after scene capture.
+             * @param cache Optional draw list owned by the live preview assembly.
              * @return Next drawable and whether the full scene can be submitted.
              */
             BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
                 const Render::FrameDescriptor& frameDescriptor,
                 size_t firstDrawIndex,
                 size_t maxDraws,
-                std::chrono::microseconds timeBudget = std::chrono::milliseconds(1)) override;
+                std::chrono::microseconds timeBudget = std::chrono::milliseconds(1),
+                BackgroundPreviewDrawCache* cache = nullptr) override;
 
         private:
 #if defined(NLS_ENABLE_TEST_HOOKS)

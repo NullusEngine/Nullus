@@ -15,6 +15,7 @@
 #include <UI/Controls/DisclosureArrow.h>
 #include <UI/Core/IdentityScope.h>
 #include <UI/Documents/UITreeReconciler.h>
+#include "Time/FileTime.h"
 
 #include <algorithm>
 #include <array>
@@ -22,10 +23,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -3619,10 +3622,9 @@ std::unique_ptr<UI::UIElement> ProfilerPanel::BuildDetails(const Presentation& d
                 ++shown;
                 std::error_code sizeError;
                 const auto bytes = std::filesystem::file_size(path, sizeError);
-                const auto when = std::chrono::clock_cast<std::chrono::system_clock>(time);
                 std::string label = path.filename().string() + " · " +
                     std::to_string(sizeError ? 0u : static_cast<unsigned>(bytes / 1024u)) + " KB · " +
-                    std::format("{:%Y-%m-%d %H:%M}", when);
+                    NLS::Base::FormatFileTime(time);
                 form.Label("screenshot/" + path.filename().string(), label);
             }
         }

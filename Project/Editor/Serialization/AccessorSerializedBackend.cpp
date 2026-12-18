@@ -776,11 +776,7 @@ Engine::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
     const bool fixedLayout = m_componentHeaderOnly || !dynamic_cast<const NLS::Scripting::ScriptComponent*>(object);
     if (fixedLayout)
     {
-        std::shared_ptr<const FieldLayout> cached;
-        {
-            const std::lock_guard lock(m_layoutMutex);
-            cached = m_layout;
-        }
+        const auto cached = m_layout.Load();
         if (cached && cached->Matches(*object))
             return {cached->schema, {}};
     }
@@ -792,10 +788,7 @@ Engine::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
     if (!layout->schema)
         return {nullptr, "Failed to build accessor TypeTree."};
     if (fixedLayout)
-    {
-        const std::lock_guard lock(m_layoutMutex);
-        m_layout = layout;
-    }
+        m_layout.Store(layout);
     return {layout->schema, {}};
 }
 
@@ -806,11 +799,7 @@ Engine::StreamResult AccessorSerializedBackend::SerializeTarget(const Serialized
     if (object == nullptr || schema == nullptr) return {nullptr, "Accessor serialized target is no longer valid."};
     std::vector<uint8_t> bytes;
     std::string error;
-    std::shared_ptr<const FieldLayout> layout;
-    {
-        const std::lock_guard lock(m_layoutMutex);
-        layout = m_layout;
-    }
+    const auto layout = m_layout.Load();
     const bool useLayout = layout && layout->schema == schema && layout->Matches(*object);
     std::vector<Descriptor> currentFields;
     if (!useLayout)
@@ -935,11 +924,7 @@ SerializedVersionStamp AccessorSerializedBackend::GetVersion(const SerializedTar
         data = combine(data, transform->GetRenderRevision());
 
     // The raw transform and canvas accessors also permit updates outside the component setters.
-    std::shared_ptr<const FieldLayout> layout;
-    {
-        const std::lock_guard lock(m_layoutMutex);
-        layout = m_layout;
-    }
+    const auto layout = m_layout.Load();
     const bool useLayout = layout && layout->Matches(*object);
     std::vector<Descriptor> fields;
     if (!useLayout)

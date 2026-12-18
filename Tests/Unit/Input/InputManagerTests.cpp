@@ -201,6 +201,8 @@ TEST(WindowNativeMessageTests, NonZeroNativeMessageHandlerResultShortCircuitsDef
 // TrackMouseEvent on entry and clears the flag on WM_MOUSELEAVE -- the pair The reference uses
 // (PlatformDependent/Win/Input/Input.cpp:336-343, :348-351).
 
+// The test drives the real Win32 window procedure with SendMessageW, so it only exists there.
+#ifdef _WIN32
 TEST(InputManagerTests, AMoveInsideTheClientAreaReportsThePointerInside)
 {
     if (!CanCreateHeadlessPlatformWindow())
@@ -248,3 +250,4 @@ TEST(InputManagerTests, AMoveInsideTheClientAreaReportsThePointerInside)
     EXPECT_FALSE(window.IsCursorInsideWindow())
         << "focus loss must clear the state, or a departure while unfocused is swallowed";
 }
+#endif

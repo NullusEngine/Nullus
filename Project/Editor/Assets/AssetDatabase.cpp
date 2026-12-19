@@ -11,6 +11,7 @@
 #include "Assets/EditorAssetResolver.h"
 #include "Assets/AssetImportManager.h"
 #include "Assets/AssetDatabase.h"
+#include "Assets/AssetDatabaseInternal.h"
 #include "Assets/AssetThumbnailService.h"
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/SourceAssetScanner.h"
@@ -226,24 +227,6 @@ void LogTargetedRefreshTiming(
     if (itemCount != 0u)
         message << " for " << itemCount << " items";
     NLS_LOG_INFO(message.str());
-}
-
-std::string ToLower(std::string value)
-{
-    std::transform(
-        value.begin(),
-        value.end(),
-        value.begin(),
-        [](const unsigned char character)
-        {
-            return static_cast<char>(std::tolower(character));
-        });
-    return value;
-}
-
-bool CaseInsensitiveMatch(const std::string& lhs, const std::string& rhs)
-{
-    return ToLower(lhs) == ToLower(rhs);
 }
 
 std::vector<std::string> SplitList(const std::string& text)
@@ -729,44 +712,6 @@ std::vector<uint8_t> ReadBinaryFile(const std::filesystem::path& path)
     return bytes;
 }
 
-NLS::Cook::CookOptions EditorCookOptions(
-    const EditorAssetRoot& root,
-    const NLS::Core::AssetMeta& meta,
-    const std::filesystem::path& artifactRoot,
-    const std::filesystem::path& stagingRoot,
-    const std::filesystem::path& databasePath,
-    const bool force = false)
-{
-    NLS::Cook::CookOptions options;
-    options.projectRoot = root.path.parent_path();
-    options.assetsRoot = root.path;
-    if (root.readOnly && root.identityNamespace.starts_with("nullus-engine-asset:") && !root.libraryPath.empty())
-    {
-        options.projectRoot = root.libraryPath.parent_path();
-        options.assetsRoot = options.projectRoot / "Assets";
-    }
-    options.artifactRoot = artifactRoot;
-    options.stagingRoot = stagingRoot;
-    options.artifactDatabasePath = databasePath;
-    options.force = force;
-    options.target.artifactPlatform = NLS::Core::ResolveArtifactTargetPlatform(meta.assetType);
-#if defined(__APPLE__)
-    options.target.platform = "macos";
-#elif !defined(_WIN32)
-    options.target.platform = "linux";
-#endif
-#if defined(_M_ARM64) || defined(__aarch64__)
-    options.target.architecture = "arm64";
-#endif
-    options.target.graphicsBackend = "editor";
-    options.target.shaderTarget = "editor";
-    return options;
-}
-
-// Standalone texture assets carry no material-channel metadata, so the
-// intended usage has to come from the conventional file-name suffix that model
-// exporters emit. Without this every standalone texture is treated as default
-// color, which silently encodes normal maps as sRGB BC1 instead of BC5.
 bool IsSingleEditorAssetName(const std::string& name)
 {
     if (name.empty())
@@ -782,60 +727,6 @@ bool IsSingleEditorAssetName(const std::string& name)
             return false;
     }
     return true;
-}
-
-struct SearchFilter
-{
-    std::string name;
-    std::string type;
-    std::string label;
-};
-
-SearchFilter ParseSearchFilter(const std::string& filter)
-{
-    SearchFilter parsed;
-    std::stringstream stream(filter);
-    std::string token;
-    while (stream >> token)
-    {
-        const auto colon = token.find(':');
-        if (colon == std::string::npos)
-        {
-            parsed.name = ToLower(token);
-            continue;
-        }
-
-        const auto key = ToLower(token.substr(0u, colon));
-        const auto value = ToLower(token.substr(colon + 1u));
-        if (key == "name")
-            parsed.name = value;
-        else if (key == "type")
-            parsed.type = value;
-        else if (key == "label")
-            parsed.label = value;
-    }
-    return parsed;
-}
-
-bool IsPathInSearchFolders(
-    const std::string& assetPath,
-    const std::vector<std::string>& searchInFolders)
-{
-    if (searchInFolders.empty())
-        return true;
-
-    for (const auto& folder : searchInFolders)
-    {
-        const auto normalizedFolder = NormalizeEditorAssetPath(folder);
-        if (assetPath == normalizedFolder || assetPath.find(normalizedFolder + "/") == 0u)
-            return true;
-    }
-    return false;
-}
-
-bool ContainsLower(std::string value, const std::string& needle)
-{
-    return ToLower(std::move(value)).find(needle) != std::string::npos;
 }
 
 std::string ToArtifactTypeKey(const NLS::Core::ArtifactType type)
@@ -865,118 +756,6 @@ NLS::Core::ArtifactManifest FilterContentStorageArtifacts(
 }
 
 } // namespace
-
-NLS::Core::ArtifactWriteResult WriteTransientArtifacts(
-    const std::filesystem::path& projectRoot, const NLS::Core::ArtifactWriteRequest& request)
-{
-    const auto artifactRoot = std::filesystem::absolute(projectRoot / "Library" / "Artifacts").lexically_normal();
-    const auto stagingRoot = std::filesystem::absolute(projectRoot / "Library" / "Staging" / ("transient-" + NLS::Guid::New().ToString())).lexically_normal();
-    std::lock_guard publishLock(NLS::Core::ArtifactDatabasePathMutex(artifactRoot));
-    return NLS::Core::ArtifactWriter(stagingRoot, artifactRoot).WriteAndCommit(request, nullptr);
-}
-
-std::shared_ptr<const EditorAssetSnapshotIndex> BuildValidatedEditorAssetSnapshotIndex(
-    std::vector<EditorAssetSnapshot> assets)
-{
-    auto snapshotIndex = std::make_shared<EditorAssetSnapshotIndex>();
-    snapshotIndex->assets.reserve(assets.size());
-    snapshotIndex->assetIndexByCanonicalSourcePath.reserve(assets.size());
-
-    std::vector<std::string> canonicalPaths;
-    canonicalPaths.reserve(assets.size());
-    std::unordered_map<std::string, size_t> canonicalPathCounts;
-    canonicalPathCounts.reserve(assets.size());
-    for (const auto& snapshot : assets)
-    {
-        const auto canonicalPath = NormalizeEditorProjectAssetPath(snapshot.sourceAssetPath);
-        canonicalPaths.push_back(canonicalPath);
-        if (!canonicalPath.empty())
-            ++canonicalPathCounts[canonicalPath];
-    }
-
-    bool rejectedSource = false;
-    const auto rejectSource = [&](std::string code, std::string context, std::string message)
-    {
-        rejectedSource = true;
-        if (snapshotIndex->diagnostic.code.empty())
-        {
-            snapshotIndex->diagnostic = {
-                std::move(code),
-                std::move(context),
-                std::move(message)};
-        }
-    };
-
-    for (size_t inputIndex = 0u; inputIndex < assets.size(); ++inputIndex)
-    {
-        auto& snapshot = assets[inputIndex];
-        const auto& canonicalPath = canonicalPaths[inputIndex];
-        if (canonicalPath.empty())
-        {
-            rejectSource(
-                "asset-snapshot-invalid-source-path",
-                snapshot.sourceAssetPath,
-                "Snapshot source path is not a canonical Assets path.");
-            continue;
-        }
-
-        if (!snapshot.assetId.IsValid())
-        {
-            rejectSource(
-                "asset-snapshot-invalid-asset-id",
-                canonicalPath,
-                "Snapshot source asset has an invalid authoritative AssetId.");
-            continue;
-        }
-
-        std::unordered_set<std::string> subAssetKeys;
-        subAssetKeys.reserve(snapshot.subAssets.size());
-        bool invalidSubAsset = false;
-        for (const auto& subAsset : snapshot.subAssets)
-        {
-            if (subAsset.subAssetKey.empty())
-            {
-                rejectSource(
-                    "asset-snapshot-empty-sub-asset-key",
-                    canonicalPath,
-                    "Snapshot source contains a sub-asset with an empty key.");
-                invalidSubAsset = true;
-                break;
-            }
-            if (!subAssetKeys.emplace(subAsset.subAssetKey).second)
-            {
-                rejectSource(
-                    "asset-snapshot-duplicate-sub-asset-key",
-                    canonicalPath + "#" + subAsset.subAssetKey,
-                    "Snapshot source contains a duplicate sub-asset key.");
-                invalidSubAsset = true;
-                break;
-            }
-        }
-        if (invalidSubAsset)
-            continue;
-
-        if (canonicalPathCounts[canonicalPath] > 1u)
-        {
-            rejectSource(
-                "asset-snapshot-duplicate-source-path",
-                canonicalPath,
-                "Snapshot index contains a duplicate canonical source path.");
-            continue;
-        }
-
-        snapshot.sourceAssetPath = canonicalPath;
-        snapshotIndex->assetIndexByCanonicalSourcePath.emplace(
-            canonicalPath,
-            snapshotIndex->assets.size());
-        snapshotIndex->assets.push_back(std::move(snapshot));
-    }
-
-    if (rejectedSource && snapshotIndex->assets.empty())
-        snapshotIndex->status = EditorAssetSnapshotStatus::Error;
-
-    return snapshotIndex;
-}
 
 namespace AssetDatabase
 {
@@ -2330,13 +2109,13 @@ std::optional<std::string> ComputeModelTextureMappingDependencyFingerprint(auto&
 
         if (mode == "source-path")
         {
-            if (!CaseInsensitiveMatch(editorPath, query))
+            if (!EditorAssetNamesMatch(editorPath, query))
                 continue;
         }
         else if (mode == "name-search")
         {
             const auto path = std::filesystem::path(editorPath);
-            if (!CaseInsensitiveMatch(path.filename().generic_string(), query) && !CaseInsensitiveMatch(path.stem().generic_string(), query))
+            if (!EditorAssetNamesMatch(path.filename().generic_string(), query) && !EditorAssetNamesMatch(path.stem().generic_string(), query))
             {
                 continue;
             }
@@ -2463,7 +2242,7 @@ NLS::Core::AssetStateContext EditorStateContext(auto& dbState, const NLS::Core::
         const auto meta = LoadMetaForPath(dbState, inputs.assetName);
         if (root && meta)
         {
-            const auto options = EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record.absolutePath), GetArtifactStagingRootForAssetPath(dbState, record.absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record.absolutePath));
+            const auto options = MakeEditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record.absolutePath), GetArtifactStagingRootForAssetPath(dbState, record.absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record.absolutePath));
             inputs.expectedImporterVersion = (std::max)(*inputs.expectedImporterVersion, meta->importerVersion);
             if (entry->usesShaderTarget)
                 inputs.expectedPostprocessorVersions["nullus-cook-shader-target"] = options.target.shaderTarget;
@@ -2526,7 +2305,7 @@ bool IsArtifactManifestCurrentForAssetPathUncachedImpl(auto& dbState, const std:
             if (dependency.kind == NLS::Core::AssetDependencyKind::ImportedArtifact)
                 if (const auto imported = GetArtifactManifestForAssetPath(dbState, GUIDToAssetPathImpl(dbState, dependency.value)))
                     snapshot.UpsertManifest(*imported, GUIDToAssetPathImpl(dbState, dependency.value), NLS::Core::ArtifactRecordStatus::UpToDate);
-        const auto options = EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record->absolutePath), GetArtifactStagingRootForAssetPath(dbState, record->absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record->absolutePath));
+        const auto options = MakeEditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record->absolutePath), GetArtifactStagingRootForAssetPath(dbState, record->absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record->absolutePath));
         const auto current = NLS::Cook::TryCookPluginAsset(options, record->absolutePath, *meta, snapshot, true);
         return current && current->succeeded && current->skipped;
     }
@@ -2534,7 +2313,7 @@ bool IsArtifactManifestCurrentForAssetPathUncachedImpl(auto& dbState, const std:
     const auto expectedTargetPlatform = NLS::Core::ResolveArtifactTargetPlatform(meta->assetType);
     if (const auto* root = FindEditorAssetRootForAbsolutePath(dbState.roots, record->absolutePath))
     {
-        const auto options = EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record->absolutePath), GetArtifactStagingRootForAssetPath(dbState, record->absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record->absolutePath));
+        const auto options = MakeEditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record->absolutePath), GetArtifactStagingRootForAssetPath(dbState, record->absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record->absolutePath));
         const NLS::Core::ImportedAssetDB* catalog = nullptr;
         if (refreshInputs && !persisted)
         {
@@ -2859,45 +2638,10 @@ std::vector<std::string> GetDependencies(State& dbState, const std::string& asse
 
 std::vector<std::string> FindAssets(State& dbState, const std::string& filter, const std::vector<std::string>& searchInFolders)
 {
-    const auto parsed = ParseSearchFilter(filter);
-    std::vector<std::string> results;
     if (!IsEditorMode(dbState))
-        return results;
-
-    for (const auto& sourceEntry : dbState.sources->records)
-    {
-        const auto& record = sourceEntry.record;
-        const auto editorAssetPath = ToEditorAssetPath(dbState, record.absolutePath);
-        if (!IsPathInSearchFolders(editorAssetPath, searchInFolders))
-            continue;
-
-        if (!parsed.name.empty() && !ContainsLower(std::filesystem::path(editorAssetPath).stem().string(), parsed.name))
-        {
-            continue;
-        }
-
-        if (!parsed.type.empty() && record.assetTypeId.View() != parsed.type)
-            continue;
-
-        if (!parsed.label.empty())
-        {
-            const auto labels = GetLabels(dbState, editorAssetPath);
-            const auto hasLabel = std::any_of(
-                labels.begin(),
-                labels.end(),
-                [&parsed](const std::string& label)
-                {
-                    return ToLower(label) == parsed.label;
-                });
-            if (!hasLabel)
-                continue;
-        }
-
-        results.push_back(editorAssetPath);
-    }
-
-    std::sort(results.begin(), results.end());
-    return results;
+        return {};
+    return SearchEditorAssets(dbState.roots, *dbState.sources, filter, searchInFolders, [&](const std::string& path)
+                              { return GetLabels(dbState, path); });
 }
 
 bool SetLabels(State& dbState, const std::string& assetPath, std::vector<std::string> labels)
@@ -3797,7 +3541,7 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
         ~DependencyStackGuard() { stack.erase(id); }
     } dependencyGuard{dependencyStack, meta->id};
 
-    auto options = EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, absolutePath), GetArtifactStagingRootForAssetPath(dbState, absolutePath), GetArtifactDatabasePathForAssetPath(dbState, absolutePath), force);
+    auto options = MakeEditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, absolutePath), GetArtifactStagingRootForAssetPath(dbState, absolutePath), GetArtifactDatabasePathForAssetPath(dbState, absolutePath), force);
     if (cancellation)
         options.cancel = cancellation->get().CancellationFlag();
     const auto databaseKey = options.artifactDatabasePath.lexically_normal().generic_string();
@@ -3915,7 +3659,7 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
                 const auto* dependencyRoot = FindEditorAssetRootForAbsolutePath(dbState.roots, dependencyAbsolutePath);
                 if (dependencyRoot)
                 {
-                    dependencyOptions = EditorCookOptions(
+                    dependencyOptions = MakeEditorCookOptions(
                         *dependencyRoot, *dependencyMeta, GetArtifactRootForAssetPath(dbState, dependencyAbsolutePath), GetArtifactStagingRootForAssetPath(dbState, dependencyAbsolutePath), GetArtifactDatabasePathForAssetPath(dbState, dependencyAbsolutePath), false);
                     dependencyOptions.cancel = options.cancel;
                     dependencyOptions.progress = options.progress;
@@ -4185,23 +3929,6 @@ std::filesystem::path GetArtifactRootForAssetPath(auto& dbState, const std::file
     return GetEditorAssetRootLibraryPath(*root) / "Artifacts";
 }
 
-// Staging only needs a directory that is unique per asset and stable across runs: everything
-// written under it is temporary, and the committed path is assembled separately. The full
-// 36-character guid spent path budget that the content-addressed artifact name (a 64-character
-// SHA-256) needs -- a deep project root then pushed the staged write past Win32 MAX_PATH, where
-// std::ofstream cannot open it and the only symptom was a bare open failure. Dropping the
-// dashes and truncating keeps the same per-asset identity in 16 characters.
-namespace
-{
-std::string ShortArtifactStagingKey(std::string guidText)
-{
-    guidText.erase(std::remove(guidText.begin(), guidText.end(), '-'), guidText.end());
-    if (guidText.size() > 16u)
-        guidText.resize(16u);
-    return guidText;
-}
-} // namespace
-
 std::filesystem::path GetArtifactStagingRootForAssetPath(auto& dbState, const std::filesystem::path& absolutePath)
 {
     const auto* root = FindEditorAssetRootForAbsolutePath(dbState.roots, absolutePath);
@@ -4211,13 +3938,7 @@ std::filesystem::path GetArtifactStagingRootForAssetPath(auto& dbState, const st
     const auto* record = FindRecordByEditorAssetPath(dbState, assetPath);
     if (!record || !record->id.IsValid())
         return {};
-    // Staging only needs a directory that is unique per asset and stable across runs, because
-    // everything written under it is temporary and the committed path is built separately.
-    // The full 36-character guid spent path budget that the content-addressed artifact name
-    // (a 64-character SHA-256) needs: a deep project root then pushes the staged write past
-    // Win32 MAX_PATH and std::ofstream cannot open it. The guid hash keeps the same identity
-    // in 16 characters.
-    return GetEditorAssetRootLibraryPath(*root) / "ArtifactStaging" / ShortArtifactStagingKey(record->id.ToString());
+    return EditorArtifactStagingRoot(*root, record->id);
 }
 
 std::filesystem::path GetArtifactDatabasePathForAssetPath(auto& dbState, const std::filesystem::path& absolutePath)
@@ -4494,88 +4215,9 @@ bool CommitPublications(State& dbState,
                         const std::pair<uint64_t, std::string>* expectedRevision,
                         const std::function<bool()>& cancelled)
 {
-    using Status = NLS::Core::ArtifactDatabaseSaveStatus;
-    std::unique_lock databaseLock(NLS::Core::ArtifactDatabasePathMutex(path));
-    NLS::Core::ImportedAssetDB database;
-    auto status = Status::Succeeded;
-    std::string error;
-    if (NLS::Core::FilesystemQuery::Exists(path / "data.mdb").value && !database.Load(path))
+    if (auto failure = CommitEditorArtifactBatch(dbState.roots, path, sources, expectedRevision, cancelled))
     {
-        status = Status::StorageError;
-        error = database.GetLastError();
-    }
-    else if (expectedRevision && database.SnapshotRevision() != *expectedRevision)
-    {
-        status = Status::Conflict;
-        error = "ArtifactDB changed during the batch.";
-    }
-
-    std::vector<NLS::Core::ArtifactManifest> writes;
-    for (const auto& input : sources)
-    {
-        if (input.write)
-        {
-            database.UpsertManifest(input.manifest, input.manifest.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
-            writes.push_back(input.manifest);
-            for (const auto& generated : input.generated)
-            {
-                database.UpsertManifest(generated, generated.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
-                writes.push_back(generated);
-            }
-        }
-    }
-    const auto validate = [&](std::string& reason)
-    {
-        if (cancelled && cancelled())
-        {
-            reason = "Asset import was cancelled before ArtifactDB commit.";
-            return false;
-        }
-        for (const auto& input : sources)
-        {
-            const auto* root = FindEditorAssetRootForAbsolutePath(dbState.roots, input.source);
-            const auto meta = input.outcome.metaIsFile ? NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(input.source)) :
-                                                         std::optional<NLS::Core::AssetMeta>(input.outcome.inputMeta);
-            if (!root || !meta || (!input.outcome.metaIsFile && !root->readOnly))
-            {
-                reason = "Asset source or metadata is unavailable before ArtifactDB commit: " + input.source.generic_string();
-                return false;
-            }
-            auto options = input.validationOptions ? *input.validationOptions :
-                                                     EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, input.source), GetArtifactStagingRootForAssetPath(dbState, input.source), path);
-            if (!input.validationOptions)
-                options.target.artifactPlatform = input.manifest.targetPlatform;
-            if (options.target.artifactPlatform != input.manifest.targetPlatform || !NLS::Cook::AssetCompiler::ValidatePublicationInputs(options, input.source, input.outcome, database, reason))
-                return false;
-        }
-        return true;
-    };
-    if (status == Status::Succeeded)
-    {
-        if (!writes.empty())
-        {
-            if (!database.SaveSourcesIfUnchanged(path, writes, validate))
-            {
-                status = database.GetLastSaveStatus();
-                error = database.GetLastError();
-            }
-        }
-        else if (!validate(error))
-            status = Status::ValidationFailed;
-        else if (!database.IsSnapshotCurrent(path))
-        {
-            status = Status::Conflict;
-            error = "ArtifactDB changed during input validation.";
-        }
-    }
-    databaseLock.unlock();
-    if (status != Status::Succeeded)
-    {
-        const auto code = cancelled && cancelled()           ? "assetdatabase-import-cancelled" :
-                          status == Status::Conflict         ? "assetdatabase-artifactdb-conflict" :
-                          status == Status::ValidationFailed ? "assetdatabase-import-stale" :
-                                                               "assetdatabase-artifactdb-save-failed";
-        AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, code, path, "ArtifactDB could not be saved. " + error);
+        AddDiagnostic(dbState, failure->severity, std::move(failure->code), std::move(failure->path), std::move(failure->message));
         return false;
     }
     for (auto& item : sources)
@@ -4767,17 +4409,6 @@ ImportedSources& MutablePublishedSources(State& dbState)
 
 } // namespace
 
-NLS::Cook::CookOptions MakeEditorCookOptions(
-    const EditorAssetRoot& root,
-    const NLS::Core::AssetMeta& meta,
-    const std::filesystem::path& artifactRoot,
-    const std::filesystem::path& stagingRoot,
-    const std::filesystem::path& databasePath,
-    const bool force)
-{
-    return EditorCookOptions(root, meta, artifactRoot, stagingRoot, databasePath, force);
-}
-
 bool IsSourceVersionCurrent(std::span<const EditorAssetRoot> roots, uint64_t version)
 {
     if (roots.empty())
@@ -4916,45 +4547,6 @@ bool IsInitialized(AssetRoots roots, AssetDatabaseAccessMode mode)
         return false;
     const std::lock_guard lock(project->operationMutex);
     return project->sources->ok;
-}
-
-const NLS::Core::ArtifactManifest* FindPublishedManifest(
-    const AssetDatabasePublishedState& state,
-    const std::string& assetPath,
-    NLS::Core::AssetId assetId)
-{
-    if (!state.importedAssets)
-        return nullptr;
-    if (state.sourceAliases && state.sources)
-    {
-        const auto alias = state.sourceAliases->find(NormalizeEditorAssetPath(assetPath));
-        if (alias != state.sourceAliases->end())
-        {
-            if (const auto* source = state.sources->FindByPath(alias->second))
-                assetId = source->id;
-        }
-    }
-    if (state.snapshotIndex)
-    {
-        const auto& index = *state.snapshotIndex;
-        const auto found = index.assetIndexByCanonicalSourcePath.find(NormalizeEditorProjectAssetPath(assetPath));
-        if (found != index.assetIndexByCanonicalSourcePath.end() && found->second < index.assets.size())
-            assetId = index.assets[found->second].assetId;
-    }
-    const auto manifest = state.importedAssets->find(assetId);
-    if (manifest == state.importedAssets->end())
-        return nullptr;
-    return &manifest->second.manifest;
-}
-
-std::optional<NLS::Core::ArtifactManifest> GetPublishedManifest(
-    const AssetDatabasePublishedState& state,
-    const std::string& assetPath,
-    NLS::Core::AssetId assetId)
-{
-    if (const auto* manifest = FindPublishedManifest(state, assetPath, assetId))
-        return *manifest;
-    return std::nullopt;
 }
 
 std::optional<NLS::Engine::PrefabArtifact> LoadPrefabArtifactByAssetId(

@@ -400,15 +400,15 @@ TEST_F(AnimationFixture,AnimatedFbxRetainsMeshWeightsAndTake)
     ASSERT_TRUE(scene.animationData);
     std::string error;ASSERT_TRUE(scene.animationData->Validate(error))<<error;EXPECT_FALSE(scene.animationData->clips.empty());EXPECT_FALSE(scene.animationData->meshes.empty());EXPECT_FALSE(scene.animationData->skins.empty());
 }
-TEST_F(AnimationFixture,ExplicitUnavailableFbxReaderFailsWithoutSilentFallback)
-{
 #if !NLS_HAS_AUTODESK_FBX_SDK
+TEST_F(AnimationFixture, ExplicitUnavailableFbxReaderFailsWithoutSilentFallback)
+{
     auto meta=NLS::Core::AssetMeta::CreateForAsset("hero.fbx");meta.settings["MODEL_FBX_READER"]="autodesk";
     const auto result = NLS::Render::ReadModelSource({"hero.fbx", meta.id, "hero", NLS::Render::ReadSceneImportSettings(meta.settings)});
     EXPECT_FALSE(result.document);
     EXPECT_NE(result.error.find("Autodesk"), std::string::npos);
-#endif
 }
+#endif
 TEST_F(AnimationFixture,AsciiFbxSupportsMultipleTakesSelectionAndSampleRate)
 {
     const auto path=std::filesystem::path(NLS_ROOT_DIR)/"Templates/Animation/LinearSkinTwoTakes.fbx";

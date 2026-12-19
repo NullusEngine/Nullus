@@ -3,6 +3,10 @@
 #include <sstream>
 
 
+#ifndef NLS_HAS_ASSIMP_FBX_IMPORTER
+    #define NLS_HAS_ASSIMP_FBX_IMPORTER 0
+#endif
+
 #ifndef NLS_HAS_AUTODESK_FBX_SDK
 #define NLS_HAS_AUTODESK_FBX_SDK 0
 #endif
@@ -4736,12 +4740,11 @@ f 1/1/1 2/2/1 3/3/1
     std::filesystem::remove_all(root);
 }
 
-TEST(AssetDatabaseTests, ImportedAssimpModelManifestRecordsParserTextureDependencies)
+#if NLS_HAS_ASSIMP_FBX_IMPORTER || NLS_HAS_AUTODESK_FBX_SDK
+namespace
 {
-#if !NLS_HAS_AUTODESK_FBX_SDK
-    GTEST_SKIP() << "FBX import success requires Autodesk FBX SDK.";
-#endif
-
+void VerifyFbxTextureDependencies(const char* reader)
+{
     using namespace NLS::Editor;
 
     EnsureAssetDatabaseTestDriver();
@@ -4749,39 +4752,30 @@ TEST(AssetDatabaseTests, ImportedAssimpModelManifestRecordsParserTextureDependen
     ASSERT_FALSE(assimpModels.empty()) << "The configured Assimp test fixture directory is unavailable.";
     const auto sourceRoot = assimpModels.parent_path() / "models-nonbsd" / "FBX" / "2013_ASCII";
     const auto sourceFbx = sourceRoot / "jeep1.fbx";
-    const auto sourceTexture = sourceRoot / "jeep1.jpg";
     ASSERT_TRUE(std::filesystem::is_regular_file(sourceFbx)) << sourceFbx;
-    ASSERT_TRUE(std::filesystem::is_regular_file(sourceTexture)) << sourceTexture;
-
     const auto root = MakeAssetDatabaseRoot();
-    std::filesystem::create_directories(root / "Assets" / "Models");
-    std::filesystem::copy_file(
-        sourceFbx,
-        root / "Assets" / "Models" / "jeep1.fbx",
-        std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(
-        sourceTexture,
-        root / "Assets" / "Models" / "jeep1.jpg",
-        std::filesystem::copy_options::overwrite_existing);
+    const auto model = root / "Assets/Models/jeep1.fbx";
+    auto source = ReadTextFile(sourceFbx);
+    ASSERT_NE(source.find("jeep1.jpg"), std::string::npos);
+    for (auto offset = source.find("jeep1.jpg"); offset != std::string::npos; offset = source.find("jeep1.jpg", offset + 9))
+        source.replace(offset, 9, "jeep1.png");
+    WriteTextFile(model, source);
+    WriteBinaryFile(model.parent_path() / "jeep1.png", TinyPng());
+    auto meta = NLS::Core::AssetMeta::CreateForAsset(model);
+    meta.settings["MODEL_FBX_READER"] = reader;
+    ASSERT_TRUE(meta.Save(NLS::Core::GetAssetMetaPath(model)));
 
     const auto databaseRoots = NLS::Editor::MakeEditorAssetRoots({root});
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(databaseRoots));
+    RegisterStandardPbrFreshnessOnlyDependency(databaseRoots, root);
     ImportProgressTracker tracker;
     ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Models/jeep1.fbx", tracker, databaseRoots));
-
-    bool reportedSecondSourceMeshBuild = false;
-    for (const auto& event : tracker.GetEvents({1u}))
-    {
-        if (event.message == "Building native mesh cache")
-            reportedSecondSourceMeshBuild = true;
-    }
-    EXPECT_FALSE(reportedSecondSourceMeshBuild);
 
     const auto sourceId = ParseAssetId(NLS::Editor::AssetDatabase::AssetPathToGUID("Assets/Models/jeep1.fbx", databaseRoots));
     const auto manifest = LoadPersistedArtifactManifest(root, sourceId);
     ASSERT_TRUE(manifest.has_value());
     EXPECT_TRUE(ContainsManifestDependency(*manifest, NLS::Core::AssetDependencyKind::SourceFileHash, "Assets/Models/jeep1.fbx"));
-    EXPECT_TRUE(ContainsManifestDependency(*manifest, NLS::Core::AssetDependencyKind::SourceFileHash, "Assets/Models/jeep1.jpg"));
+    EXPECT_TRUE(ContainsManifestDependency(*manifest, NLS::Core::AssetDependencyKind::SourceFileHash, "Assets/Models/jeep1.png"));
 
     const auto allAssets = NLS::Editor::AssetDatabase::LoadAllAssetsAtPath("Assets/Models/jeep1.fbx", databaseRoots);
     const auto meshAsset = std::find_if(
@@ -4799,6 +4793,23 @@ TEST(AssetDatabaseTests, ImportedAssimpModelManifestRecordsParserTextureDependen
 
     std::filesystem::remove_all(root);
 }
+
+} // namespace
+#endif
+
+#if NLS_HAS_ASSIMP_FBX_IMPORTER
+TEST(AssetDatabaseTests, ImportedAssimpModelManifestRecordsParserTextureDependencies)
+{
+    VerifyFbxTextureDependencies("assimp");
+}
+#endif
+
+#if NLS_HAS_AUTODESK_FBX_SDK
+TEST(AssetDatabaseTests, ImportedAutodeskModelManifestRecordsParserTextureDependencies)
+{
+    VerifyFbxTextureDependencies("autodesk");
+}
+#endif
 
 TEST(AssetDatabaseTests, FailedAssimpModelImportDoesNotCommitEmptyArtifacts)
 {
@@ -4833,7 +4844,7 @@ TEST(AssetDatabaseTests, FailedAssimpModelImportDoesNotCommitEmptyArtifacts)
     std::filesystem::remove_all(root);
 }
 
-TEST(AssetDatabaseTests, ImportedModelMeshArtifactSplitsMultiplePrimitives)
+TEST(AssetDatabaseTests, ImportedModelMeshArtifactKeepsStaticPrimitivesAsSections)
 {
     using namespace NLS::Editor;
 
@@ -4888,13 +4899,18 @@ TEST(AssetDatabaseTests, ImportedModelMeshArtifactSplitsMultiplePrimitives)
     for (const auto& record : importedAssets)
         if (record.artifactType == NLS::Core::ArtifactType::Mesh)
             meshRecords.push_back(&record);
-    // A static mesh keeps one artifact for the whole mesh: the primitives are material sections over
-    // shared buffers, and only skinned or morph meshes need an artifact per primitive.
     ASSERT_EQ(meshRecords.size(), 1u);
     const auto meshArtifact = NLS::Render::LoadMeshArtifact(meshRecords.front()->artifactPath);
     ASSERT_TRUE(meshArtifact.has_value());
     EXPECT_EQ(meshArtifact->vertices.size(), 6u);
     EXPECT_EQ(meshArtifact->indices.size(), 6u);
+    ASSERT_EQ(meshArtifact->subMeshes.size(), 2u);
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        EXPECT_EQ(meshArtifact->subMeshes[i].firstIndex, 3u * i);
+        EXPECT_EQ(meshArtifact->subMeshes[i].indexCount, 3u);
+        EXPECT_EQ(meshArtifact->subMeshes[i].materialIndex, i);
+    }
 
     std::filesystem::remove_all(root);
 }

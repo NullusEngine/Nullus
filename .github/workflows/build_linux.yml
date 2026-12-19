@@ -171,6 +171,13 @@ jobs:
           # tree or a stale notices bundle would otherwise slip through unnoticed.
           # -j 2: the remaining executables are independent processes. The GPU suites
           # carry RUN_SERIAL, so they still run alone.
+          #
+          # -E drops the executables this runner cannot satisfy. GTEST_FILTER above
+          # only reaches NullusUnitTests, so these need their own exclusion:
+          #  - the plugin host loads real native DLLs, and NativeLibrary refuses to do
+          #    that when LD_LIBRARY_PATH is set, which this workflow exports for DXC;
+          #  - NullusRdgParityTests asks for a DX12 device and this runner has none.
           ctest --test-dir build/linux -C Debug -j 2 --output-on-failure \
-            --no-tests=error -LE performance -E '^NullusUnitTests$'
+            --no-tests=error -LE performance \
+            -E '^(NullusUnitTests|NullusPluginTestsShared|NullusPluginTestsStatic|NullusRdgParityTests)$'
           run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

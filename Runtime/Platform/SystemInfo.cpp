@@ -824,19 +824,19 @@ BatteryStatus GetBatteryStatus()
     if (GetSystemPowerStatus(&power) == 0)
         return BatteryStatus::Unknown;
 
-    // 255 means unknown for both fields. They are checked separately so a machine
-    // that reports AC but not charge still gets a truthful answer (SystemInfo.cpp:83-117).
+    // 255 means unknown for both fields. A machine without a battery reports AC power with an unknown
+    // charge level, so the level has to gate the answer too: reporting Charging there would contradict
+    // GetBatteryLevel(), which returns -1 for the same machine.
     const bool pluggedInKnown = power.ACLineStatus != 255u;
-    const bool pluggedIn = pluggedInKnown && power.ACLineStatus != 0u;
     const bool levelKnown = power.BatteryLifePercent != 255u;
-    const float level = levelKnown
-        ? static_cast<float>(power.BatteryLifePercent) / 100.0f : 0.0f;
-
-    if (!pluggedInKnown)
+    if (!pluggedInKnown || !levelKnown)
         return BatteryStatus::Unknown;
+    const bool pluggedIn = power.ACLineStatus != 0u;
+    const float level = static_cast<float>(power.BatteryLifePercent) / 100.0f;
+
     // this order: full-on-mains wins over generic plugged-in, so a charged battery reports Full
     // rather than Charging. Reversing these two would make a finished charge look perpetually active.
-    if (pluggedIn && levelKnown && level >= 1.0f)
+    if (pluggedIn && level >= 1.0f)
         return BatteryStatus::Full;
     if (pluggedIn)
         return BatteryStatus::Charging;

@@ -649,6 +649,29 @@ TEST(DX12ReadbackUtilsTests, InitialBufferUploadBatchPreservesEveryGpuBuffer)
     const auto nextStatus = nextResult.completion->Wait(5'000'000'000ull);
     ASSERT_EQ(nextStatus.code, NLS::Render::RHICompletionStatusCode::Success) << nextStatus.message;
     EXPECT_EQ(nextReceived, nextData);
+
+    // The readbacks completed on the upload queue, so both earlier submissions are retired.
+    const auto priorBytes = NLS::Render::GetPendingDX12InitialUploadStagingBytes(resources.device.Get());
+    const std::array<uint32_t, 8u> replacement{1u, 3u, 5u, 7u, 9u, 11u, 13u, 15u};
+    nextDesc.size = sizeof(replacement);
+    nextUpload.data = replacement.data();
+    nextUpload.dataSize = sizeof(replacement);
+    ASSERT_TRUE(device->BeginInitialBufferUploadBatch({sizeof(replacement)}));
+    auto replacementBuffer = device->CreateBuffer(nextDesc, nextUpload);
+    ASSERT_NE(replacementBuffer, nullptr);
+    ASSERT_TRUE(device->EndInitialBufferUploadBatch());
+    EXPECT_GE(priorBytes, sizeof(sourceData));
+    EXPECT_EQ(NLS::Render::GetPendingDX12InitialUploadStagingBytes(resources.device.Get()), priorBytes);
+
+    std::array<uint32_t, 8u> resultBytes{};
+    nextReadback.source = replacementBuffer;
+    nextReadback.size = sizeof(resultBytes);
+    nextReadback.data = resultBytes.data();
+    auto result = readback.BeginBuffer(resources.device.Get(), resources.graphicsQueue.Get(), nextReadback);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    ASSERT_NE(result.completion, nullptr);
+    ASSERT_EQ(result.completion->Wait(5'000'000'000ull).code, NLS::Render::RHICompletionStatusCode::Success);
+    EXPECT_EQ(resultBytes, replacement);
 }
 
 TEST(DX12ReadbackUtilsTests, InitialBufferUploadBatchRejectsOverflowWithoutSubmitting)

@@ -375,6 +375,36 @@ namespace NLS::Render
                 size_t stagingCapacity = 0u;
                 bool failed = false;
 
+                Microsoft::WRL::ComPtr<ID3D12Resource> TakeCompletedStaging() const
+                {
+                    for (const auto& state : FindPendingDeviceUploads(device))
+                    {
+                        std::unique_lock lock(state->mutex);
+                        auto best = state->uploads.end();
+                        for (auto it = state->uploads.begin(); it != state->uploads.end(); ++it)
+                        {
+                            // Only placed buffer batches have a heap and a single staging resource for all targets.
+                            if (!it->heap || it->stagingBytes < stagingCapacity)
+                                continue;
+                            if (best != state->uploads.end() && it->stagingBytes >= best->stagingBytes)
+                                continue;
+
+                            // Each submission signals a fresh fence once. Device removal returns UINT64_MAX.
+                            if (it->fence->GetCompletedValue() == 1u)
+                                best = it;
+                        }
+                        if (best != state->uploads.end())
+                        {
+                            state->stagingBytes -= best->stagingBytes;
+                            auto completed = std::move(*best);
+                            state->uploads.erase(best);
+                            lock.unlock();
+                            return std::move(completed.staging.front());
+                        }
+                    }
+                    return {};
+                }
+
                 bool Record(ID3D12Resource* target, const Microsoft::WRL::ComPtr<ID3D12Resource>& upload,
                             const size_t uploadOffset, const NLS::Render::DX12InitialUploadRequest& request)
                 {
@@ -1216,12 +1246,12 @@ namespace NLS::Render
             }
 
             Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuffer;
-            if (sharedStaging && !batch->staging.empty())
+            if (sharedStaging)
             {
                 // Keep a reference per target so a failed submission can quarantine each pair.
-                uploadBuffer = batch->staging.front();
+                uploadBuffer = batch->staging.empty() ? batch->TakeCompletedStaging() : batch->staging.front();
             }
-            else
+            if (!uploadBuffer)
             {
                 D3D12_HEAP_PROPERTIES uploadHeapProps{};
                 uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -1511,7 +1541,7 @@ namespace NLS::Render
 		pending.staging = std::move(batch->staging);
 		pending.targets = std::move(batch->targets);
 		pending.fence = std::move(fence);
-        pending.stagingBytes = batch->stagingCapacity != 0u ? batch->stagingCapacity : batch->stagingBytes;
+        pending.stagingBytes = pending.heap ? pending.staging.front()->GetDesc().Width : batch->stagingBytes;
         pending.debugName = "StartupMeshBufferBatch";
 		QueuePendingInitialUpload(std::move(pending));
 		return true;

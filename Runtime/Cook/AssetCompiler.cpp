@@ -2226,8 +2226,8 @@ void CookSource(
         return;
     }
 
-    const auto sourceRelative = NormalizeCookInputPath(options.projectRoot, source).generic_string();
-    const auto metaRelative = NormalizeCookInputPath(options.projectRoot, metaPath).generic_string();
+    const auto sourceRelative = NormalizeCookInputPath(options.projectRoot, source, options.engineAssetsRoot).generic_string();
+    const auto metaRelative = NormalizeCookInputPath(options.projectRoot, metaPath, options.engineAssetsRoot).generic_string();
     if(assetType==AssetType::CollisionMesh && !Engine::IsPhysicsCookingTargetSupported(options.target.artifactPlatform,options.target.architecture))
     {
         const std::string message="Collision cooking requires the requested native platform and CPU architecture; cook on the matching host.";
@@ -2620,9 +2620,9 @@ std::optional<bool> AssetCompiler::AreCookedInputsCurrent(
     return CheckCookInputs(
                manifest,
                resolved,
-               NormalizeCookInputPath(resolved.projectRoot, source).generic_string(),
+               NormalizeCookInputPath(resolved.projectRoot, source, resolved.engineAssetsRoot).generic_string(),
                ValidationHash(source, scannedHashes),
-               NormalizeCookInputPath(resolved.projectRoot, metaPath).generic_string(),
+               NormalizeCookInputPath(resolved.projectRoot, metaPath, resolved.engineAssetsRoot).generic_string(),
                HashMeta(metaPath, meta, metaIsFile),
                importerVersion,
                *descriptor,
@@ -2714,8 +2714,8 @@ bool AssetCompiler::ValidatePublicationInputs(
             // Native editor writes predate the shared compiler. They still
             // carry source and build dependencies in the same manifest.
             const auto resolved = ResolveCookRoots(options);
-            const auto sourceRelative = NormalizeCookInputPath(resolved.projectRoot, source).lexically_normal().generic_string();
-            const auto metaRelative = NormalizeCookInputPath(resolved.projectRoot, metaPath).lexically_normal().generic_string();
+            const auto sourceRelative = NormalizeCookInputPath(resolved.projectRoot, source, resolved.engineAssetsRoot).lexically_normal().generic_string();
+            const auto metaRelative = NormalizeCookInputPath(resolved.projectRoot, metaPath, resolved.engineAssetsRoot).lexically_normal().generic_string();
             for (const auto* record : CollectManifestDependencies(*manifest))
             {
                 const auto& dependency = *record;

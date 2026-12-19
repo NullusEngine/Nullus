@@ -174,7 +174,7 @@ bool CookShaderPasses(
         return false;
     }
 
-    const auto sourceRelative = NormalizeCookInputPath(options.projectRoot, source).generic_string();
+    const auto sourceRelative = NormalizeCookInputPath(options.projectRoot, source, options.engineAssetsRoot).generic_string();
     const auto stem = source.stem().generic_string();
     const auto baseSubAssetKey = "shader:" + stem;
 
@@ -263,11 +263,7 @@ bool CookShaderPasses(
                 (void)key;
                 if (dependency.path.empty() || dependency.path == std::filesystem::absolute(generatedPath).lexically_normal())
                     continue;
-                auto relative = NormalizeCookInputPath(options.projectRoot, dependency.path).generic_string();
-                const auto engineRelative = NormalizeCookInputPath(options.engineAssetsRoot, dependency.path).generic_string();
-                if (!engineRelative.empty() && !std::filesystem::path(engineRelative).is_absolute() &&
-                    engineRelative != ".." && !engineRelative.starts_with("../"))
-                    relative = "Assets/Engine/" + engineRelative;
+                const auto relative = NormalizeCookInputPath(options.projectRoot, dependency.path, options.engineAssetsRoot).generic_string();
                 const auto hash = NLS::Core::ComputeSha256(
                     reinterpret_cast<const uint8_t*>(dependency.content.data()), dependency.content.size());
                 output.dependencies.push_back({NLS::Core::AssetDependencyKind::SourceFileHash,
@@ -377,7 +373,7 @@ bool CookShaderGraphAsset(
 
                 const auto hash = Core::ToHexString(Core::ComputeSha256(
                     reinterpret_cast<const uint8_t*>(text.data()), text.size()));
-                const auto dependencyPath = NormalizeCookInputPath(options.projectRoot, path).generic_string();
+                const auto dependencyPath = NormalizeCookInputPath(options.projectRoot, path, options.engineAssetsRoot).generic_string();
                 output.dependencies.push_back({Core::AssetDependencyKind::SourceFileHash, dependencyPath, hash});
                 if (meta && meta->id.IsValid())
                     output.dependencies.push_back({Core::AssetDependencyKind::SourceAssetGuid, meta->id.ToString(), {}});

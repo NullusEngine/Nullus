@@ -1642,6 +1642,132 @@ TEST(ShaderCompilerTests, ShaderLoaderCreateRoutesConfiguredEngineShaderCacheToP
     std::filesystem::remove_all(root);
 }
 
+namespace
+{
+class BuiltInShaderReuseTests : public testing::Test
+{
+protected:
+    using Loader = NLS::Render::ShaderLoader;
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / ("nullus_shader_reuse_" + NLS::Guid::New().ToString());
+    const std::filesystem::path engine = root / "App" / "Assets" / "Engine";
+    const std::filesystem::path source = engine / "Shaders" / "Shared.hlsl";
+    const std::filesystem::path nested = source.parent_path() / "Value.hlsli";
+    const std::string assets = (root / "Project" / "Assets").string();
+    const ScopedTrustedBuiltInShaderAssetsRoot trustedRoot{engine.string()};
+    std::shared_ptr<NLS::Render::Shader> first;
+
+    void SetUp() override
+    {
+        NLS::Core::ServiceLocator::Remove<NLS::Render::Driver>();
+        std::filesystem::create_directories(source.parent_path());
+        std::filesystem::create_directories(assets);
+        std::ofstream(source) << "#include \"Position.hlsli\"\n"
+                                 "float4 VSMain() : SV_Position { return Position(); }\n";
+        std::ofstream(source.parent_path() / "Position.hlsli")
+            << "#include \"Value.hlsli\"\n"
+               "float4 Position() { return float4(VALUE, 0, 0, 1); }\n";
+        std::ofstream(nested) << "#define VALUE 1\n";
+        first = Load(assets);
+        ASSERT_TRUE(first);
+        if (first->GetCompiledArtifacts().empty() && IsNativeDxcUnavailableForShader(source))
+            GTEST_SKIP() << "DXC is unavailable for built-in shader reuse coverage.";
+        ASSERT_EQ(first->GetCompiledArtifacts().size(), 2u);
+    }
+
+    void TearDown() override
+    {
+        first.reset();
+        std::filesystem::remove_all(root);
+    }
+
+    std::shared_ptr<NLS::Render::Shader> Load(const std::string& project) const
+    {
+        return {Loader::CreateBuiltInHlsl(source.string(), project), [](NLS::Render::Shader* shader)
+                {
+                    Loader::Destroy(shader);
+                }};
+    }
+};
+
+TEST_F(BuiltInShaderReuseTests, SharesLiveDataWithoutRetainingTheLastInstance)
+{
+    auto second = Load(assets);
+    ASSERT_TRUE(second);
+    EXPECT_NE(first->GetInstanceId(), second->GetInstanceId());
+    EXPECT_EQ(first->GetReflectionSnapshot(), second->GetReflectionSnapshot());
+    std::weak_ptr<const NLS::Render::ShaderReflection> data = first->GetReflectionSnapshot();
+    first.reset();
+    EXPECT_EQ(data.lock(), second->GetReflectionSnapshot());
+    second.reset();
+    EXPECT_TRUE(data.expired());
+}
+
+TEST_F(BuiltInShaderReuseTests, ReloadChecksNestedIncludeContentsAndLeavesOtherInstancesIntact)
+{
+    auto second = Load(assets);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(first->GetReflectionSnapshot(), second->GetReflectionSnapshot());
+    const auto generation = first->GetGeneration();
+    const auto original = first->GetCompiledArtifacts();
+    ASSERT_EQ(original.size(), 2u);
+
+    const auto timestamp = std::filesystem::last_write_time(nested);
+    std::ofstream(nested) << "#define VALUE 2\n";
+    std::filesystem::last_write_time(nested, timestamp);
+    Loader::RecompileBuiltInHlsl(*second, source.string(), assets);
+
+    EXPECT_EQ(first->GetGeneration(), generation);
+    EXPECT_EQ(second->GetGeneration(), generation + 1u);
+    const auto refreshed = second->GetCompiledArtifacts();
+    ASSERT_EQ(refreshed.size(), original.size());
+    const auto retained = first->GetCompiledArtifacts();
+    ASSERT_EQ(retained.size(), original.size());
+    for (size_t i = 0; i < original.size(); ++i)
+    {
+        EXPECT_NE(refreshed[i].output.cacheKey, original[i].output.cacheKey);
+        EXPECT_NE(refreshed[i].output.bytecode, original[i].output.bytecode);
+        EXPECT_EQ(retained[i].output.bytecode, original[i].output.bytecode);
+    }
+}
+
+TEST_F(BuiltInShaderReuseTests, RestoresMissingProjectIndexBeforeSharingAgain)
+{
+    const auto database = root / "Project" / "Library" / "ShaderCache" / "ShaderCache.tsv";
+    ASSERT_TRUE(std::filesystem::remove(database));
+    auto recovered = Load(assets);
+    ASSERT_TRUE(recovered);
+    EXPECT_TRUE(std::filesystem::exists(database));
+    EXPECT_NE(first->GetReflectionSnapshot(), recovered->GetReflectionSnapshot());
+    auto next = Load(assets);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->GetReflectionSnapshot(), recovered->GetReflectionSnapshot());
+}
+
+TEST_F(BuiltInShaderReuseTests, RestoresMissingArtifactsAndUsesEachProjectCache)
+{
+    const auto original = first->GetCompiledArtifacts();
+    ASSERT_EQ(original.size(), 2u);
+    const auto& file = original.front().output.artifactPath;
+    ASSERT_EQ(NormalizeComparablePath(std::filesystem::path(file).parent_path()),
+              NormalizeComparablePath(root / "Project" / "Library" / "ShaderCache"));
+    ASSERT_TRUE(std::filesystem::remove(file));
+    auto recovered = Load(assets);
+    ASSERT_TRUE(recovered);
+    EXPECT_TRUE(std::filesystem::exists(file));
+    EXPECT_NE(recovered->GetReflectionSnapshot(), first->GetReflectionSnapshot());
+
+    const auto otherAssets = (root / "Other" / "Assets").string();
+    std::filesystem::create_directories(otherAssets);
+    auto other = Load(otherAssets);
+    ASSERT_TRUE(other);
+    EXPECT_NE(other->GetReflectionSnapshot(), recovered->GetReflectionSnapshot());
+    const auto artifacts = other->GetCompiledArtifacts();
+    ASSERT_EQ(artifacts.size(), original.size());
+    EXPECT_NE(artifacts.front().output.artifactPath, file);
+    EXPECT_TRUE(std::filesystem::exists(Loader::GetCacheDatabasePath(source.string(), otherAssets)));
+}
+} // namespace
+
 TEST(ShaderCompilerTests, ShaderLoaderBuiltInHlslWithoutActiveDriverDoesNotGenerateOpenGLFallback)
 {
     NLS::Core::ServiceLocator::Remove<NLS::Render::Driver>();

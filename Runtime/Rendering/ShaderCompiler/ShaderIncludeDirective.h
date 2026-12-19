@@ -2,10 +2,22 @@
 
 #include <cctype>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace NLS::Render
 {
+/**
+ * @brief Reconstructs the compiler cache input for the current source and its transitive includes.
+ * @param path Source file used by the compilation stages.
+ * @param includeDirectories Search paths in compiler order.
+ * @return Source fingerprint input, or no value when an include cannot be tracked.
+ */
+std::optional<std::string> ReadShaderSourceDependencyFingerprint(
+    const std::string& path,
+    std::vector<std::string> includeDirectories);
+
 // No value means this is not an include. An empty value means an include
 // directive has no literal path; otherwise the view refers to the input line.
 inline std::optional<std::string_view> ParseShaderIncludeDirective(std::string_view line)

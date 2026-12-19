@@ -938,23 +938,28 @@ namespace NLS::Render
 			hashInput += source;
 			hashInput += '\n';
 
-			std::istringstream stream(source);
-			std::string line;
-			while (std::getline(stream, line))
-			{
-					const auto include = ParseShaderIncludeDirective(line);
-					if (!include || include->empty())
-					continue;
+            bool complete = true;
+            std::istringstream stream(source);
+            std::string line;
+            while (std::getline(stream, line))
+            {
+                const auto include = ParseShaderIncludeDirective(line);
+                if (!include)
+                    continue;
+                if (include->empty())
+                {
+                    complete = false;
+                    continue;
+                }
+                const std::string includeName(*include);
+                std::optional<std::filesystem::path> resolvedInclude;
 
-					const std::string includeName(*include);
-				std::optional<std::filesystem::path> resolvedInclude;
-
-				const auto localCandidate = absolutePath.parent_path() / includeName;
+                const auto localCandidate = absolutePath.parent_path() / includeName;
 				if (NLS::Core::FilesystemQuery::Exists(localCandidate).value)
 					resolvedInclude = localCandidate;
 
 				if (!resolvedInclude.has_value())
-				{
+                {
 					for (const auto& includeDirectory : includeDirectories)
 					{
 						const auto candidate = std::filesystem::path(includeDirectory) / includeName;
@@ -968,15 +973,17 @@ namespace NLS::Render
 
 				if (!resolvedInclude.has_value())
 				{
-					diagnostics += "Failed to resolve include '" + includeName + "' from '" + absolutePath.string() + "'.\n";
-					continue;
-				}
+                    complete = false;
+                    diagnostics += "Failed to resolve include '" + includeName + "' from '" + absolutePath.string() + "'.\n";
+                    continue;
+                }
 
-				ResolveSourceDependencies(*resolvedInclude, includeDirectories, visited, dependencies, hashInput, diagnostics);
-			}
+                if (!ResolveSourceDependencies(*resolvedInclude, includeDirectories, visited, dependencies, hashInput, diagnostics))
+                    complete = false;
+            }
 
-			return true;
-		}
+            return complete;
+        }
 
 		UniformType ParseUniformType(const std::string& typeToken)
 		{
@@ -2309,6 +2316,21 @@ namespace NLS::Render
 			reflections[index] = futures[index].get();
 		return reflections;
 	}
+
+    std::optional<std::string> ReadShaderSourceDependencyFingerprint(
+        const std::string& path,
+        std::vector<std::string> includeDirectories)
+    {
+        const auto source = std::filesystem::weakly_canonical(path);
+        includeDirectories.push_back(source.parent_path().string());
+        std::set<std::filesystem::path> visited;
+        std::vector<std::string> dependencies;
+        std::string hashInput;
+        std::string diagnostics;
+        if (!ResolveSourceDependencies(source, includeDirectories, visited, dependencies, hashInput, diagnostics) || !diagnostics.empty())
+            return std::nullopt;
+        return hashInput;
+    }
 
     uint64_t HashShaderSourceDependencies(const std::string& path)
     {

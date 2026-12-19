@@ -42,7 +42,7 @@
           "fileID": 1447315818300937752,
           "guid": "700d33f8-f9a6-5e0d-bdee-e88264ab6095",
           "type": 2,
-          "filePath": "animation:parser/animation/Move"
+          "filePath": "animation:id/4ad40995-e915-4feb-9b1c-b033a65e244d"
         },
         "playOnAwake": true,
         "playbackSpeed": 1,
@@ -125,7 +125,7 @@
             "fileID": 6410553193099157166,
             "guid": "70078927-e8d3-58ce-be94-00e6a5171559",
             "type": 2,
-            "filePath": "material:material/0"
+            "filePath": "material:id/68667881-e107-4cec-a5a4-04caa59ef90a"
           }
         ],
         "affectDistanceField": false
@@ -143,7 +143,7 @@
           "fileID": 7056276139105193872,
           "guid": "700d33f8-f9a6-5e0d-bdee-e88264ab6095",
           "type": 2,
-          "filePath": "skinned-mesh:parser/mesh/0/node/2"
+          "filePath": "skinned-mesh:id/d2b69e87-c1a1-47e8-a776-1e67482cd846"
         },
         "animator": {
           "fileID": 12,

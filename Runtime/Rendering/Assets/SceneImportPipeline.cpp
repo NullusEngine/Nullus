@@ -147,32 +147,6 @@ std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, const size_t
     return meshKey + "/primitive/" + std::to_string(primitiveIndex);
 }
 
-std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(const std::string& meshKey)
-{
-    constexpr std::string_view marker = "/primitive/";
-    const auto markerOffset = meshKey.rfind(marker);
-    if (markerOffset == std::string::npos)
-        return std::nullopt;
-
-    const auto parentKey = meshKey.substr(0u, markerOffset);
-    const auto indexText = meshKey.substr(markerOffset + marker.size());
-    if (parentKey.empty() || indexText.empty())
-        return std::nullopt;
-
-    size_t primitiveIndex = 0u;
-    for (const char character : indexText)
-    {
-        if (character < '0' || character > '9')
-            return std::nullopt;
-        const auto digit = static_cast<size_t>(character - '0');
-        if (primitiveIndex > (std::numeric_limits<size_t>::max() - digit) / 10u)
-            return std::nullopt;
-        primitiveIndex = primitiveIndex * 10u + digit;
-    }
-
-    return std::make_pair(parentKey, primitiveIndex);
-}
-
 std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(
     const ImportedScene& scene,
     const std::vector<HlodProxyClusterPlan>& hlodProxyPlans)

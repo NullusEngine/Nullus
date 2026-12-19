@@ -2,11 +2,11 @@
   "version": 1,
   "id": "c124ff53-5145-5aae-8760-d7a2a46e89e8",
   "name": "Locomotion",
-  "skeleton": "70078927-e8d3-58ce-be94-00e6a5171559#skeleton:node/0",
+  "skeleton": "70078927-e8d3-58ce-be94-00e6a5171559#skeleton:id/7654a049-5010-4152-a065-0cc3fd0e0cb0",
   "dimensions": 1,
   "samples": [
     {
-      "clip": "70078927-e8d3-58ce-be94-00e6a5171559#animation:animation/0",
+      "clip": "70078927-e8d3-58ce-be94-00e6a5171559#animation:id/c197665e-c75c-4cad-a570-15dd0c16bf7f",
       "x": 0,
       "y": 0
     },
@@ -16,7 +16,7 @@
       "y": 0
     },
     {
-      "clip": "70078927-e8d3-58ce-be94-00e6a5171559#animation:animation/2",
+      "clip": "70078927-e8d3-58ce-be94-00e6a5171559#animation:id/553e8f3e-2ed8-42ac-a0d5-a00fe7f40c62",
       "x": 3,
       "y": 0
     }

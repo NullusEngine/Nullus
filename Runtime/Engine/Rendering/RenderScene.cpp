@@ -1960,6 +1960,7 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		primitive.parentInstanceId = static_cast<NLS::InstanceID>(payload.parentInstanceId);
 		primitive.hlodScopeRootInstanceId = payload.hlodScopeRootInstanceId;
 		primitive.sourceObjectKey = payload.sourceObjectKey;
+        primitive.distanceFieldNode = payload.distanceFieldNode;
         primitive.sortingGroups=payload.sortingGroups;
 		primitive.hlodScopeMetadata = payload.hlodScopeMetadata;
 		primitive.mesh = payload.resources.mesh;
@@ -3254,8 +3255,19 @@ RenderScene::DistanceFieldObjectSnapshot RenderScene::GetDistanceFieldObjectSnap
             !primitive.mesh || !primitive.affectDistanceField || primitive.maximumWorldDisplacement > 0)
             return;
         auto path = primitive.mesh->GetSourceArtifactPath();
-        if (path.empty() || !df::ReadMeshDistanceFieldSource(path,
-            [](const df::MeshDistanceFieldSource* source) { return source != nullptr; })) return;
+        if (path.empty())
+            return;
+        const auto field = df::FindMeshDistanceFieldSourceSnapshot(path);
+        if (!field)
+            return;
+        if (const auto variant = field->instancePaths.find(primitive.distanceFieldNode); variant != field->instancePaths.end())
+        {
+            if (variant->second.empty())
+                return;
+            path = variant->second;
+        }
+        else if (field->mainPath.empty() && field->groupMainPath.empty())
+            return;
         df::DistanceFieldObjectInput object;
         object.sceneId = primitive.handle.sceneId;
         object.index = primitive.handle.index;
@@ -3610,6 +3622,7 @@ void RenderScene::TombstonePrimitive(const size_t primitiveIndex, RenderSceneSyn
 	primitive.parentInstanceId = NLS::InstanceID_None;
 	primitive.hlodScopeRootInstanceId = 0u;
 	primitive.sourceObjectKey.clear();
+    primitive.distanceFieldNode.clear();
     primitive.sortingGroups.reset();
 	primitive.hlodScopeMetadata.clear();
 	primitive.meshRenderer = nullptr;

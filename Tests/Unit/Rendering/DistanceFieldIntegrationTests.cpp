@@ -194,11 +194,74 @@ TEST(DistanceFieldIntegrationTests, RestoresOpaqueSectionsAndSkinnedExclusionsFr
     records.pop_back();
     for (const auto* invalid : {"[true,[1,1]]", "[true,[2]]", "[false,[1]]", "[true,[0.5]]", "[true,[4294967296]]", "invalid"})
     {
-        records.front().hashOrVersion = invalid;
+        auto selection = std::string(invalid);
+        if (selection.ends_with(']'))
+            selection.replace(selection.size() - 1, 1, R"(,"mesh:mixed",[]])");
+        records.front().hashOrVersion = selection;
         EXPECT_FALSE(df::RecoverDistanceFieldSource(manifest, meshes)) << invalid;
     }
     records.clear();
     EXPECT_FALSE(df::RecoverDistanceFieldSource(manifest, meshes));
+}
+
+TEST(DistanceFieldIntegrationTests, SharedMeshMasksSurviveReconstructionAndRuntimeRegistration)
+{
+    Fixture fixture("instance-mask");
+    df::ImportedScene scene;
+    scene.materials.push_back({"solid", "Opaque"});
+    scene.materials.push_back({"glass", "Glass"});
+    scene.materials.back().alphaMode = "BLEND";
+    const std::string name = "frame/primitive/7";
+    for (const auto* id : {"left", "right", "hidden"})
+    {
+        auto& node = scene.nodes.emplace_back();
+        node.meshKey = name;
+        node.sourceKey = id;
+        node.materialBindings = {"glass", id == std::string("hidden") ? "glass" : "solid"};
+    }
+    const auto key = "mesh:" + name;
+    std::map<std::string, df::MeshArtifactData> meshes;
+    auto& mesh = meshes[key];
+    mesh.vertices.resize(4);
+    mesh.vertices[1].position[0] = 1;
+    mesh.vertices[2].position[1] = 1;
+    mesh.vertices[3].position[2] = 1;
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.subMeshes = {{0, 3, 0, 0}, {3, 3, 1, 1}};
+    const auto input = df::DescribeDistanceFieldSource(scene, meshes);
+    EXPECT_TRUE(input.groups.empty());
+    ASSERT_EQ(input.meshes.size(), 3u);
+    const auto& variant = input.meshes.back();
+    EXPECT_EQ(variant.nodes, (std::vector<std::string>{"left", "right"}));
+    EXPECT_EQ(variant.sections, (std::vector<uint32_t>{1}));
+    EXPECT_NE(variant.geometryIdentity, input.meshes.front().geometryIdentity);
+    std::vector<assets::ArtifactPayload> payloads(1);
+    payloads[0].artifactType = assets::ArtifactType::Mesh;
+    payloads[0].subAssetKey = key;
+    df::RecordDistanceFieldSections(input, payloads);
+    assets::ArtifactManifest manifest;
+    manifest.sourceAssetId = fixture.meta.id;
+    const auto path = (fixture.root / "mesh").generic_string();
+    manifest.subAssets.push_back({fixture.meta.id, key, assets::ArtifactType::Mesh, "mesh", "editor", path});
+    manifest.subAssets.front().dependencies.emplace(payloads.front().dependencies.begin(), payloads.front().dependencies.end());
+    const auto restored = df::RecoverDistanceFieldSource(manifest, meshes);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->identity, input.identity);
+    const auto bytes = df::SerializeDistanceFieldSource(*restored);
+    const auto file = fixture.root / "source";
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    manifest.subAssets.push_back({fixture.meta.id, df::DistanceFieldSourceKey, assets::ArtifactType::MeshDistanceFieldSource, "mesh-distance-field-source", "editor", file.generic_string()});
+    const auto field = (fixture.root / "right-field").generic_string();
+    manifest.subAssets.push_back({fixture.meta.id, df::DistanceFieldSubAssetKey(variant.key), assets::ArtifactType::MeshDistanceField, "mesh-distance-field", "editor", field});
+    df::RegisterDistanceFieldManifest(manifest);
+    const auto runtime = df::FindMeshDistanceFieldSource(path);
+    ASSERT_TRUE(runtime);
+    EXPECT_EQ(runtime->instancePaths.at("left"), field);
+    EXPECT_EQ(runtime->instancePaths.at("right"), field);
+    EXPECT_TRUE(runtime->instancePaths.at("hidden").empty());
+    manifest.subAssets.clear();
+    df::RegisterDistanceFieldManifest(manifest);
+    EXPECT_FALSE(df::FindMeshDistanceFieldSource(field));
 }
 
 TEST(DistanceFieldIntegrationTests, ProjectSettingInvalidatesCookAndFailedBakePreservesPublishedData)

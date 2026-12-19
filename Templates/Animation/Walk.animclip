@@ -2,7 +2,7 @@
   "version": 1,
   "id": "f9a4c8f0-6dd3-5cd0-818d-54d94b60a34e",
   "name": "Walk",
-  "source": "70078927-e8d3-58ce-be94-00e6a5171559#animation:animation/1",
+  "source": "70078927-e8d3-58ce-be94-00e6a5171559#animation:id/c9326dc6-64c9-479e-8a0a-fa2f8a47befc",
   "start": 0,
   "end": 1,
   "loop": true,

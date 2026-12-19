@@ -32,12 +32,10 @@ NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateHlodProxySubAssets(
     const std::vector<HlodProxyClusterPlan>& plans);
 NLS_RENDER_API const char* ToSubAssetPrefix(ImportedSceneSubAssetType type);
 NLS_RENDER_API std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, size_t primitiveIndex);
-NLS_RENDER_API std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(const std::string& meshKey);
 NLS_RENDER_API void RecordModelGeometryFingerprints(ImportedScene& scene, const std::vector<ParsedMeshData>& meshes);
 NLS_RENDER_API bool StabilizeModelSubAssetIdentities(
     ImportedScene& scene,
     const NLS::Core::ArtifactManifest* previous,
     std::string& error,
-    std::unordered_map<std::string, std::string>* parserMeshKeys = nullptr,
-    uint32_t sourceImporterVersion = UINT32_MAX);
+    std::unordered_map<std::string, std::string>* parserMeshKeys = nullptr);
 }

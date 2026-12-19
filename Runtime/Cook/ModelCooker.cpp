@@ -1118,8 +1118,7 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             scene,
             previousManifest ? &*previousManifest : nullptr,
             error,
-            &parserMeshKeys,
-            meta.importerVersion))
+            &parserMeshKeys))
         return false;
     for (size_t i = priorDiagnosticCount; i < scene.diagnostics.size(); ++i)
         output.diagnostics.push_back({CookSeverity::Warning, scene.diagnostics[i].code, scene.diagnostics[i].message, source.string()});

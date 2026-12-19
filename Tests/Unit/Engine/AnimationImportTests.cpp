@@ -534,8 +534,10 @@ TEST_F(AnimationFixture,ReimportPreservesClipReferencesWhenTakesAreInsertedAndRe
     R::ImportedScene scene;scene.sourceAssetId=C::AssetId::New();scene.animationData=std::make_shared<NLS::Animation::Model>();
     for(const auto& [id,name]:std::vector<std::pair<std::string,std::string>>{{"animation/0","Run"},{"animation/1","Walk"},{"animation/2","Idle"}})
     {NLS::Animation::Clip clip;clip.id=id;clip.name=name;scene.animationData->clips.push_back(clip);}
-    C::ArtifactManifest previous;previous.subAssets={{scene.sourceAssetId,"animation:animation/0",C::ArtifactType::AnimationClip,"animation","editor","","","Idle"},
-        {scene.sourceAssetId,"animation:animation/1",C::ArtifactType::AnimationClip,"animation","editor","","","Walk"}};
+    C::ArtifactManifest previous;
+    previous.objectIdentities = {
+        {"animation", "animation/0", {}, {}, "Idle"},
+        {"animation", "animation/1", {}, {}, "Walk"}};
     std::string error;ASSERT_TRUE(R::StabilizeModelSubAssetIdentities(scene,&previous,error))<<error;
     EXPECT_EQ(scene.animationData->clips[1].id,"animation/1");EXPECT_EQ(scene.animationData->clips[2].id,"animation/0");EXPECT_NE(scene.animationData->clips[0].id,"animation/0");
 }

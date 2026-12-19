@@ -85,31 +85,16 @@ TEST(AnimationImport, ReimportKeepsNamedMeshAndMaterialSubAssetKeys)
     NLS::Core::ArtifactManifest previous;
     const auto source = NLS::Core::AssetId(NLS::Guid::New());
     previous.sourceAssetId = source;
-    previous.subAssets.push_back({
-        source,
-        "mesh:legacy-body",
-        NLS::Core::ArtifactType::Mesh,
-        "mesh",
-        "editor",
-        "",
-        "",
-        "Body"});
-    previous.subAssets.push_back({
-        source,
-        "material:legacy-body",
-        NLS::Core::ArtifactType::Material,
-        "material",
-        "editor",
-        "",
-        "",
-        "BodyMaterial"});
+    previous.objectIdentities = {
+        {"mesh", "mesh-stable", {}, {}, "Body"},
+        {"material", "paint-stable", {}, {}, "BodyMaterial"}};
 
     std::string error;
     ASSERT_TRUE(NLS::Render::StabilizeModelSubAssetIdentities(scene, &previous, error)) << error;
-    EXPECT_EQ(scene.meshes.front().sourceKey, "legacy-body");
-    EXPECT_EQ(scene.materials.front().sourceKey, "legacy-body");
-    EXPECT_EQ(scene.meshes.front().primitives.front().materialKey, "legacy-body");
-    EXPECT_EQ(scene.nodes.front().meshKey, "legacy-body");
+    EXPECT_EQ(scene.meshes.front().sourceKey, "mesh-stable");
+    EXPECT_EQ(scene.materials.front().sourceKey, "paint-stable");
+    EXPECT_EQ(scene.meshes.front().primitives.front().materialKey, "paint-stable");
+    EXPECT_EQ(scene.nodes.front().meshKey, "mesh-stable");
 }
 TEST(AnimationSourceCompiler,AuthoredClipAndGraphResolveFrozenNativeDependencies)
 {

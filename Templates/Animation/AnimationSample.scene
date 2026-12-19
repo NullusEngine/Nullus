@@ -125,7 +125,7 @@
             "fileID": 6410553193099157166,
             "guid": "70078927-e8d3-58ce-be94-00e6a5171559",
             "type": 2,
-            "filePath": "material:material/0"
+            "filePath": "material:id/8e224b3a-dff6-4273-8dd6-b8f73dc30135"
           }
         ],
         "affectDistanceField": false
@@ -143,7 +143,7 @@
           "fileID": 193753861510123870,
           "guid": "70078927-e8d3-58ce-be94-00e6a5171559",
           "type": 2,
-          "filePath": "skinned-mesh:mesh/0/primitive/0/node/2"
+          "filePath": "skinned-mesh:id/bb5f1dd6-ba64-483e-bbbb-42238ff019b4"
         },
         "animator": {
           "fileID": 12,

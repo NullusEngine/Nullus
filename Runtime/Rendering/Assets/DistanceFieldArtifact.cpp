@@ -4,12 +4,12 @@
 #include <bit>
 #include <cmath>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
 #include "Assets/SerializedFile.h"
 #include "Rendering/Assets/ArtifactFileReader.h"
-#include "Rendering/Assets/SceneImportPipeline.h"
 #include "Json/json.hpp"
 
 namespace NLS::Render
@@ -70,7 +70,8 @@ namespace NLS::Render
         struct GroupDescription
         {
             std::string hash;
-            std::unordered_map<std::string,std::vector<std::string>> members;
+            std::unordered_map<std::string, std::vector<std::string>> members;
+            std::unordered_map<std::string, std::map<std::string, std::string>> variants;
         };
         std::unordered_map<std::string,GroupDescription> sourceGroups;
         std::atomic_uint64_t sourceRevision{1};
@@ -190,83 +191,115 @@ namespace NLS::Render
         const auto owner=manifest.sourceAssetId.ToString()+"/"+manifest.targetPlatform+"/"+Normalize(root);
         std::vector<std::string> currentKeys;
         std::unordered_map<std::string,std::vector<std::string>> groupMembers;
-        std::unordered_set<std::string> describedGroups;
-        if(const auto* description=manifest.FindSubAsset("distancefield-source"))
+        std::unordered_map<std::string, std::string> groupByMesh;
+        auto& cached = sourceGroups[owner];
+        const auto* description = manifest.FindSubAsset("distancefield-source");
+        if (!description)
+            cached = {};
+        else if (cached.hash != description->contentHash || cached.hash.empty())
         {
-            auto& cached=sourceGroups[owner];
-            if(cached.hash!=description->contentHash)
+            cached = {};
+            std::vector<uint8_t> bytes;
+            if (ReadArtifactFileBytes(Path(root, description->artifactPath), bytes, nullptr))
             {
-                cached={};cached.hash=description->contentHash;
-                std::vector<uint8_t> bytes;
-                if(ReadArtifactFileBytes(Path(root,description->artifactPath),bytes,nullptr))
-                    if(const auto data=NLS::Core::ReadSerializedFileView(bytes,NLS::Core::ArtifactType::MeshDistanceFieldSource,1))
-                    {
-                        const auto json=nlohmann::json::parse(data->payloadData,data->payloadData+data->payloadSize,nullptr,false);
-                        if(json.is_object() && json.contains("groups") && json["groups"].is_array())
-                            for(const auto& group:json["groups"])
-                            {
-                                if(!group.is_object() || !group.contains("key") || !group["key"].is_string() ||
-                                    !group.contains("members") || !group["members"].is_array())continue;
-                                const auto key=group["key"].get<std::string>();if(!key.starts_with("mesh:"))continue;
-                                std::vector<std::string> members;
-                                for(const auto& name:group["members"])
-                                {
-                                    if(!name.is_string()){members.clear();break;}
-                                    const auto meshKey=name.get<std::string>();const auto* mesh=manifest.FindSubAsset(meshKey);
-                                    const auto primitive=meshKey.starts_with("mesh:")?ParsePrimitiveMeshSourceKey(meshKey.substr(5)):std::nullopt;
-                                    if(!mesh || mesh->artifactType!=NLS::Core::ArtifactType::Mesh || !primitive || "mesh:"+primitive->first!=key)
-                                    {members.clear();break;}
-                                    members.push_back(meshKey);
-                                }
-                                if(!members.empty())cached.members[key.substr(5)]=std::move(members);
-                            }
-                    }
-            }
-            for(const auto& [key,members]:cached.members)
-            {
-                describedGroups.insert(key);
-                for(const auto& member:members)if(const auto* mesh=manifest.FindSubAsset(member))groupMembers[key].push_back(Path(root,mesh->artifactPath));
-            }
-        }
-        for(const auto& mesh:manifest.subAssets)
-            if(mesh.artifactType==NLS::Core::ArtifactType::Mesh && mesh.subAssetKey.starts_with("mesh:") &&
-                manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey)))
-                if(auto primitive=ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
-                    if(!describedGroups.contains(primitive->first))groupMembers[primitive->first].push_back(Path(root,mesh.artifactPath));
-        for(const auto& mesh:manifest.subAssets)
-        {
-            if(mesh.artifactType!=NLS::Core::ArtifactType::Mesh) continue;
-            const auto key=Path(root,mesh.artifactPath);
-            const auto* main=manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey));
-            const auto primitive=mesh.subAssetKey.starts_with("mesh:")?ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)):std::nullopt;
-            const auto members=primitive?groupMembers.find(primitive->first):groupMembers.end();
-            const bool hasGroup=primitive && members!=groupMembers.end() &&
-                std::find(members->second.begin(),members->second.end(),key)!=members->second.end() &&
-                manifest.FindSubAsset(DistanceFieldSubAssetKey("mesh:"+primitive->first));
-            if(!main && !hasGroup) { changed=sources.erase(key)!=0 || changed; continue; }
-            currentKeys.push_back(key);
-            MeshDistanceFieldSource source;
-            if(main){source.mainPath=Path(root,main->artifactPath); source.contentHash=main->contentHash;}
-            for(uint32_t mip=0;mip<2;++mip)
-                if(const auto* entry=manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey,mip))) source.mipPaths[mip]=Path(root,entry->artifactPath);
-            if(mesh.subAssetKey.starts_with("mesh:"))
-                if(auto primitive=ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
+                const auto data = NLS::Core::ReadSerializedFileView(bytes, NLS::Core::ArtifactType::MeshDistanceFieldSource, 1, NLS::Core::SerializedFilePayloadValidation::VerifyHash);
+                if (data)
                 {
-                    const auto groupKey=DistanceFieldSubAssetKey("mesh:"+primitive->first);
-                    if(const auto* group=manifest.FindSubAsset(groupKey);group && hasGroup)
+                    try
                     {
-                        source.groupMainPath=Path(root,group->artifactPath);
-                        source.groupMembers=groupMembers[primitive->first];
-                        for(uint32_t mip=0;mip<2;++mip)
-                            if(const auto* entry=manifest.FindSubAsset(groupKey+":mip"+std::to_string(mip))) source.groupMipPaths[mip]=Path(root,entry->artifactPath);
-                        MeshDistanceFieldSource joint;
-                        joint.mainPath=source.groupMainPath; joint.mipPaths=source.groupMipPaths; joint.contentHash=group->contentHash;
-                        const auto existing=sources.find(joint.mainPath);
-                        if(existing==sources.end() || *existing->second!=joint)
-                        { sources[joint.mainPath]=std::make_shared<const MeshDistanceFieldSource>(joint); changed=true; }
-                        currentKeys.push_back(joint.mainPath);
+                        const auto json = nlohmann::json::parse(data->payloadData, data->payloadData + data->payloadSize);
+                        for (const auto& group : json.at("groups"))
+                            cached.members.emplace(group.at("key").get<std::string>(), group.at("members").get<std::vector<std::string>>());
+                        for (const auto& variant : json.at("meshes"))
+                        {
+                            if (!variant.contains("base"))
+                                continue;
+                            auto& nodes = cached.variants[variant.at("base").get<std::string>()];
+                            const auto field = variant.at("participates").get<bool>() ? variant.at("key").get<std::string>() : std::string{};
+                            for (const auto& node : variant.at("nodes"))
+                                nodes.emplace(node.get<std::string>(), field);
+                        }
+                        cached.hash = description->contentHash;
+                    }
+                    catch (const nlohmann::json::exception&)
+                    {
+                        cached = {};
                     }
                 }
+            }
+        }
+        for (const auto& [group, members] : cached.members)
+        {
+            if (!manifest.FindSubAsset(DistanceFieldSubAssetKey(group)))
+                continue;
+            std::vector<std::string> paths;
+            for (const auto& member : members)
+            {
+                const auto* mesh = manifest.FindSubAsset(member);
+                if (!mesh || mesh->artifactType != NLS::Core::ArtifactType::Mesh)
+                    break;
+                paths.push_back(Path(root, mesh->artifactPath));
+            }
+            if (paths.size() != members.size())
+                continue;
+            groupMembers[group] = std::move(paths);
+            for (const auto& member : members)
+                groupByMesh.emplace(member, group);
+        }
+        const auto fieldFor = [&](const std::string& meshKey)
+        {
+            MeshDistanceFieldSource field;
+            if (const auto* main = manifest.FindSubAsset(DistanceFieldSubAssetKey(meshKey)))
+            {
+                field.mainPath = Path(root, main->artifactPath);
+                field.contentHash = main->contentHash;
+                for (uint32_t mip = 0; mip < 2; ++mip)
+                    if (const auto* entry = manifest.FindSubAsset(DistanceFieldSubAssetKey(meshKey, mip)))
+                        field.mipPaths[mip] = Path(root, entry->artifactPath);
+            }
+            return field;
+        };
+        const auto registerField = [&](const MeshDistanceFieldSource& field)
+        {
+            if (field.mainPath.empty())
+                return;
+            const auto existing = sources.find(field.mainPath);
+            if (existing == sources.end() || *existing->second != field)
+            {
+                sources[field.mainPath] = std::make_shared<const MeshDistanceFieldSource>(field);
+                changed = true;
+            }
+            currentKeys.push_back(field.mainPath);
+        };
+        for (const auto& mesh : manifest.subAssets)
+        {
+            if (mesh.artifactType != NLS::Core::ArtifactType::Mesh)
+                continue;
+            const auto key = Path(root, mesh.artifactPath);
+            auto source = fieldFor(mesh.subAssetKey);
+            if (const auto members = groupByMesh.find(mesh.subAssetKey); members != groupByMesh.end())
+            {
+                const auto joint = fieldFor(members->second);
+                source.groupMainPath = joint.mainPath;
+                source.groupMipPaths = joint.mipPaths;
+                source.groupMembers = groupMembers.at(members->second);
+                registerField(joint);
+            }
+            if (const auto variants = cached.variants.find(mesh.subAssetKey); variants != cached.variants.end())
+            {
+                for (const auto& [node, variant] : variants->second)
+                {
+                    auto field = variant.empty() ? MeshDistanceFieldSource{} : fieldFor(variant);
+                    source.instancePaths[node] = field.mainPath;
+                    registerField(field);
+                }
+            }
+            if (source.mainPath.empty() && source.groupMainPath.empty() && source.instancePaths.empty())
+            {
+                changed = sources.erase(key) != 0 || changed;
+                continue;
+            }
+            currentKeys.push_back(key);
             const auto found=sources.find(key);
             if(found==sources.end() || *found->second!=source)
             { sources[key]=std::make_shared<const MeshDistanceFieldSource>(std::move(source)); changed=true; }

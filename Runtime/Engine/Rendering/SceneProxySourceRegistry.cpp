@@ -325,12 +325,14 @@ namespace NLS::Engine
             const MeshRenderer& meshRenderer,
             const MeshFilter* meshFilter,
             const std::shared_ptr<NLS::Render::Mesh>& sectionView,
+            size_t section,
             const std::string& ownerToken)
         {
             payload.kind = SceneProxyKind::Primitive;
             payload.ownerInstanceId = stamp.ownerInstanceId;
             payload.parentInstanceId = stamp.parentInstanceId;
             payload.sourceObjectKey = stamp.sourceObjectKey;
+            payload.distanceFieldNode = meshRenderer.gameobject()->GetSourceObjectKey();
             payload.sortingGroups=stamp.sortingGroups;
             payload.hlodScopeRootInstanceId = stamp.hlodScopeRootInstanceId;
             payload.hlodScopeMetadata = stamp.hlodScopeMetadata;
@@ -355,7 +357,7 @@ namespace NLS::Engine
                 ? stamp.mesh->GetBounds()
                 : NLS::Render::Bounds {};
             payload.userMatrix = meshRenderer.GetUserMatrix();
-            payload.affectDistanceField = meshRenderer.GetAffectDistanceField();
+            payload.affectDistanceField = meshRenderer.GetAffectDistanceField() && section == 0;
             payload.distanceFieldMostlyStatic = meshRenderer.GetDistanceFieldMostlyStatic();
             payload.layer = stamp.layer;
             payload.ownerRenderRevision = stamp.ownerRenderRevision;
@@ -642,6 +644,7 @@ namespace NLS::Engine
                         *meshRenderer,
                         meshFilter,
                         sectionView,
+                        section,
                         ownerToken);
 
                     const auto transform = BuildTransformStamp(*owner);
@@ -669,6 +672,7 @@ namespace NLS::Engine
                     *meshRenderer,
                     meshFilter,
                     sectionView,
+                    section,
                     ownerToken);
                 batch.commands.push_back({SceneProxyCommandKind::UpdatePayload, found->second.handle, std::move(payload), ToProxyTransform(transform)});
                 found->second.stamp = stamp;

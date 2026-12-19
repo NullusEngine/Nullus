@@ -11,6 +11,9 @@ struct DistanceFieldSourceMesh
     bool participates = true;
     /// Opaque section ordinals for mixed-material meshes. Empty selects the entire mesh.
     std::vector<uint32_t> sections;
+    /// A variant references the base mesh and the nodes using this selection.
+    std::string baseMesh;
+    std::vector<std::string> nodes;
 };
 struct DistanceFieldSourceGroup
 {

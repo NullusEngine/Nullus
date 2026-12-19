@@ -8971,25 +8971,6 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, MissingMes
     std::filesystem::remove_all(root);
 }
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, PrimitiveMeshSourceKeyParserRejectsMalformedKeys)
-{
-    constexpr uint32_t primitiveIndex = 7u;
-    const auto key = NLS::Render::BuildPrimitiveMeshSourceKey("mesh/Body", primitiveIndex);
-    EXPECT_EQ(key, "mesh/Body/primitive/7");
-
-    const auto parsed = NLS::Render::ParsePrimitiveMeshSourceKey(key);
-    ASSERT_TRUE(parsed.has_value());
-    EXPECT_EQ(parsed->first, "mesh/Body");
-    EXPECT_EQ(parsed->second, primitiveIndex);
-
-    EXPECT_FALSE(NLS::Render::ParsePrimitiveMeshSourceKey("mesh/Body").has_value());
-    EXPECT_FALSE(NLS::Render::ParsePrimitiveMeshSourceKey("/primitive/1").has_value());
-    EXPECT_FALSE(NLS::Render::ParsePrimitiveMeshSourceKey("mesh/Body/primitive/").has_value());
-    EXPECT_FALSE(NLS::Render::ParsePrimitiveMeshSourceKey("mesh/Body/primitive/not-a-number").has_value());
-    EXPECT_FALSE(NLS::Render::ParsePrimitiveMeshSourceKey(
-        "mesh/Body/primitive/999999999999999999999999999999999999999").has_value());
-}
-
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalModelImportDecodesPercentEncodedBufferUris)
 {
     const auto root = MakeImportTestRoot();

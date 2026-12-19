@@ -183,6 +183,8 @@ TEST(DistanceFieldBuildOptimizationTests, CoarseJointFieldWorksBeforeFallbackArt
     std::filesystem::create_directories(root);
     const std::string a="mesh:mesh/0/primitive/0",b="mesh:mesh/0/primitive/1";
     NLS::Render::ImportedScene scene;
+    scene.meshes.emplace_back().sourceKey = "mesh/0";
+    scene.meshes.front().primitives.resize(2);
     const auto input=DescribeDistanceFieldSource(scene,{{a,Box()},{b,Box()}});
     ASSERT_EQ(input.groups.size(),1u);
     const auto sourceBytes=SerializeDistanceFieldSource(input);
@@ -505,6 +507,8 @@ TEST(DistanceFieldSceneTests, MaterialSectionsShareAClosedFieldAndSplitWhenTheir
     second.indices.erase(second.indices.begin(),second.indices.begin()+18); second.materialIndex=1;
     std::map<std::string,assets::MeshArtifactData> parts{{firstKey,first},{secondKey,second}};
     assets::ImportedScene scene; scene.materials.resize(2);
+    scene.meshes.emplace_back().sourceKey = logical;
+    scene.meshes.front().primitives.resize(2);
     std::vector<NLS::Core::ArtifactPayload> payloads; std::vector<std::string> diagnostics;
     ASSERT_TRUE(AppendDistanceFieldModelPayloads(scene,parts,Settings(),payloads,diagnostics));
     EXPECT_EQ(std::count_if(payloads.begin(),payloads.end(),[](const auto& p)
@@ -512,7 +516,7 @@ TEST(DistanceFieldSceneTests, MaterialSectionsShareAClosedFieldAndSplitWhenTheir
     const auto source=std::find_if(payloads.begin(),payloads.end(),[](const auto& p){return p.subAssetKey==DistanceFieldSourceKey;});
     ASSERT_NE(source,payloads.end());EXPECT_TRUE(DeserializeDistanceFieldSourcePayload(source->payload));
     NLS::Core::ArtifactManifest manifest;
-    const auto root=std::filesystem::current_path()/"build/tmp/distance-field-sections";
+    const auto root = std::filesystem::temp_directory_path() / NLS::Guid::New().ToString();
     for(const auto& [key,part]:parts)
     {
         NLS::Core::ImportedArtifact mesh;
@@ -527,7 +531,14 @@ TEST(DistanceFieldSceneTests, MaterialSectionsShareAClosedFieldAndSplitWhenTheir
         artifact.loaderId=payload.loaderId; artifact.artifactPath=(root/payload.relativePath).generic_string();
         manifest.subAssets.push_back(artifact);
     }
+    const auto* description = manifest.FindSubAsset(DistanceFieldSourceKey);
+    ASSERT_NE(description, nullptr);
+    const std::filesystem::path descriptionPath = description->artifactPath;
+    std::filesystem::create_directories(descriptionPath.parent_path());
+    const auto bytes = SerializeDistanceFieldSource(*DeserializeDistanceFieldSourcePayload(source->payload));
+    std::ofstream(descriptionPath, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     RegisterDistanceFieldManifest(manifest);
+    std::filesystem::remove(descriptionPath);
     std::vector<DistanceFieldObjectInput> objects(2);
     for(uint32_t i=0;i<2;++i)
     { objects[i].sceneId=1; objects[i].index=i; objects[i].generation=1; objects[i].meshArtifactPath=manifest.subAssets[i].artifactPath; }
@@ -569,11 +580,26 @@ TEST(DistanceFieldSceneTests, LargeMaterialGroupMatchesPortablePathsAndKeepsScen
         object.mostlyStatic=index!=count-1;
         objects.push_back(std::move(object));
     }
+    DistanceFieldSourceDescription description;
+    auto& group = description.groups.emplace_back();
+    group.key = "mesh:mesh/large-group";
+    for (const auto& entry : manifest.subAssets)
+    {
+        if (entry.artifactType != ca::ArtifactType::Mesh)
+            continue;
+        group.members.push_back(entry.subAssetKey);
+        description.meshes.push_back({entry.subAssetKey, group.key, entry.contentHash, true});
+    }
+    const auto descriptor = SerializeDistanceFieldSource(description);
+    const auto source = std::filesystem::temp_directory_path() / (NLS::Guid::New().ToString() + ".ndfi");
+    std::ofstream(source, std::ios::binary).write(reinterpret_cast<const char*>(descriptor.data()), descriptor.size());
+    manifest.subAssets.push_back({manifest.sourceAssetId, DistanceFieldSourceKey, ca::ArtifactType::MeshDistanceFieldSource, "mesh-distance-field-source", "editor", source.generic_string(), "source", "Source"});
     const auto joint="Artifacts/bb/"+std::string(64,'b');
     manifest.subAssets.push_back({manifest.sourceAssetId,DistanceFieldSubAssetKey("mesh:mesh/large-group"),
         ca::ArtifactType::MeshDistanceField,"mesh-distance-field","editor",joint,"joint","Joint"});
     RegisterDistanceFieldManifest(manifest);
     std::reverse(objects.begin(),objects.end());
+    std::filesystem::remove(source);
     const auto originalSource=FindMeshDistanceFieldSourceSnapshot(objects.front().meshArtifactPath);
     ASSERT_TRUE(originalSource); ASSERT_EQ(originalSource->groupMembers.size(),count);
     auto grouped=GroupDistanceFieldObjects(objects);

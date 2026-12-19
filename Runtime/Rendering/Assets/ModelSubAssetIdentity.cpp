@@ -46,43 +46,12 @@ std::string ClipFingerprint(const Animation::Clip& clip)
     return Core::BuildArtifactStorageFileName(nlohmann::json({clip.duration, tracks}).dump());
 }
 
-std::vector<Identity> ReadHistory(const Core::ArtifactManifest* previous)
-{
-    if (!previous) return {};
-    if (!previous->objectIdentities.empty()) return previous->objectIdentities;
-    std::map<std::pair<std::string, std::string>, Identity> rows;
-    const auto add = [&](const std::string& key, std::string name, bool retired)
-    {
-        const auto colon = key.find(':');
-        if (colon == std::string::npos) return;
-        auto kind = key.substr(0, colon);
-        if (kind != "mesh" && kind != "material" && kind != "texture" && kind != "skeleton" &&
-            kind != "skin" && kind != "skinned-mesh" && kind != "morph-target" && kind != "animation") return;
-        auto source = key.substr(colon + 1);
-        if (kind == "mesh")
-        {
-            if (const auto primitive = ParsePrimitiveMeshSourceKey(source))
-            {
-                source = primitive->first;
-                const auto suffix = " Primitive " + std::to_string(primitive->second);
-                if (name.ends_with(suffix)) name.resize(name.size() - suffix.size());
-            }
-        }
-        rows.try_emplace({kind, source}, Identity{kind, source, {}, {}, std::move(name), {}, retired});
-    };
-    for (const auto& asset : previous->subAssets) add(asset.subAssetKey, asset.displayName, false);
-    for (const auto& key : previous->removedSubAssets) add(key, {}, true);
-    std::vector<Identity> result;
-    for (auto& [key, row] : rows) result.push_back(std::move(row));
-    return result;
-}
-
 // Only one-to-one evidence may transfer an existing key. Match an entire group
 // before assigning any new keys, so visiting an inserted record first cannot
 // take an old key that belongs to a later record.
 bool MatchGroup(const std::string& kind, std::vector<Candidate>& candidates,
-    const std::vector<Identity>& history, bool seedLegacyKeys, ImportedScene& scene,
-    KeyMap& replacements, std::string& error)
+                const std::vector<Identity>& history, ImportedScene& scene,
+                KeyMap& replacements, std::string& error)
 {
     std::set<std::string> reserved, used, original;
     std::vector<const Identity*> live;
@@ -145,11 +114,6 @@ bool MatchGroup(const std::string& kind, std::vector<Candidate>& candidates,
     {
         auto& c = candidates[i];
         const auto source = *c.sourceKey;
-        if (c.match.empty() && seedLegacyKeys && !reserved.contains(source) && !used.contains(source))
-        {
-            c.match = source;
-            used.insert(source);
-        }
         if (c.match.empty())
         {
             // No unique matching evidence (e.g. duplicate names and identical
@@ -216,12 +180,10 @@ void RecordModelGeometryFingerprints(ImportedScene& scene, const std::vector<Par
 }
 
 bool StabilizeModelSubAssetIdentities(ImportedScene& scene, const Core::ArtifactManifest* previous,
-    std::string& error, std::unordered_map<std::string, std::string>* parserMeshKeys, uint32_t sourceImporterVersion)
+                                      std::string& error, std::unordered_map<std::string, std::string>* parserMeshKeys)
 {
-    const auto history = ReadHistory(previous);
-    // v23 and earlier published the parser key verbatim. Seed exactly that key
-    // on a cold migration so references saved in source scenes and graphs survive.
-    const bool seedLegacyKeys = sourceImporterVersion <= 23 && (!previous || previous->objectIdentities.empty());
+    const std::vector<Identity> emptyHistory;
+    const auto& history = previous ? previous->objectIdentities : emptyHistory;
     std::map<std::string, std::vector<Candidate>> groups;
     std::map<std::string, KeyMap> keys;
     scene.objectIdentities.clear();
@@ -382,7 +344,8 @@ bool StabilizeModelSubAssetIdentities(ImportedScene& scene, const Core::Artifact
     collect("animation", scene.animations);
     collect("skinned-mesh", skinned);
     for (auto& [kind, group] : groups)
-        if (!MatchGroup(kind, group, history, seedLegacyKeys, scene, keys[kind], error)) return false;
+        if (!MatchGroup(kind, group, history, scene, keys[kind], error))
+            return false;
     for (auto& node : scene.nodes)
     {
         Remap(node.parentKey, keys["node"]);

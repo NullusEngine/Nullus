@@ -675,6 +675,7 @@ namespace NLS::Engine
                 float maximumWorldDisplacement = 0;
 			Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 			Maths::Matrix4 userMatrix = Maths::Matrix4::Identity;
+            std::string distanceFieldNode;
             bool affectDistanceField = true;
             bool distanceFieldMostlyStatic = true;
 			Maths::Vector3 worldPosition{};

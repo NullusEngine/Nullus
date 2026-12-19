@@ -2,7 +2,7 @@
 #include "Assets/GUIDPersistentManager.h"
 #include "Serialize/PathNamePersistentManager.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
-#include "Rendering/Assets/SceneImportPipeline.h"
+#include "Json/json.hpp"
 
 #include "Serialize/ObjectGraphDocument.h"
 
@@ -237,24 +237,38 @@ void AddDistanceFieldRuntimeDependencies(const NLS::Core::ArtifactManifest& mani
     if (artifact.artifactType == NLS::Core::ArtifactType::Mesh)
     {
         keys.push_back(NLS::Render::DistanceFieldSubAssetKey(artifact.subAssetKey));
-        if (artifact.subAssetKey.starts_with("mesh:"))
-            if (const auto primitive=NLS::Render::ParsePrimitiveMeshSourceKey(artifact.subAssetKey.substr(5)))
+        const auto bindings = [](const auto& mesh)
+        {
+            if (mesh.dependencies)
+                for (const auto& input : *mesh.dependencies)
+                    if (input.kind == NLS::Core::AssetDependencyKind::RuntimeComponentCapability && input.value == NLS::Render::DistanceFieldSectionsDependency)
+                        return nlohmann::json::parse(input.hashOrVersion, nullptr, false);
+            return nlohmann::json{};
+        };
+        const auto binding = bindings(artifact);
+        if (binding.is_array() && binding.size() == 4 && binding[2].is_string() && binding[3].is_array())
+        {
+            const auto group = binding[2].get<std::string>();
+            const auto groupKey = NLS::Render::DistanceFieldSubAssetKey(group);
+            if (group != artifact.subAssetKey && manifest.FindSubAsset(groupKey))
             {
-                const auto groupKey=NLS::Render::DistanceFieldSubAssetKey("mesh:"+primitive->first);
-                if (manifest.FindSubAsset(groupKey))
+                keys.push_back(groupKey);
+                keys.emplace_back("distancefield-source");
+                for (const auto& member : manifest.subAssets)
                 {
-                    keys.push_back(groupKey);
-                    // Keep the membership complete even for a mesh-only pack. A
-                    // renderer containing just one part must use its own field.
-                    for (const auto& member:manifest.subAssets)
-                        if (member.artifactType==NLS::Core::ArtifactType::Mesh && member.subAssetKey!=artifact.subAssetKey && member.subAssetKey.starts_with("mesh:"))
-                            if (const auto other=NLS::Render::ParsePrimitiveMeshSourceKey(member.subAssetKey.substr(5));other && other->first==primitive->first)
-                            {
-                                RuntimeAssetRef reference{manifest.sourceAssetId,member.subAssetKey};
-                                AddUniqueDependency(dependencies,reference); pending.push(std::move(reference));
-                            }
+                    if (member.artifactType != NLS::Core::ArtifactType::Mesh || member.subAssetKey == artifact.subAssetKey)
+                        continue;
+                    const auto other = bindings(member);
+                    if (other.is_array() && other.size() == 4 && other[2] == group)
+                        keys.push_back(member.subAssetKey);
                 }
             }
+            if (!binding[3].empty())
+                keys.emplace_back("distancefield-source");
+            for (const auto& variant : binding[3])
+                if (variant.is_array() && variant.size() == 4 && variant[3].is_string())
+                    keys.push_back(NLS::Render::DistanceFieldSubAssetKey(variant[3].get<std::string>()));
+        }
     }
     else if (artifact.artifactType == NLS::Core::ArtifactType::MeshDistanceField && artifact.loaderId == "mesh-distance-field")
         for (uint32_t mip = 0; mip < 2; ++mip) keys.push_back(artifact.subAssetKey + ":mip" + std::to_string(mip));

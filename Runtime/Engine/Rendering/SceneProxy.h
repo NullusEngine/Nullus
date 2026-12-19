@@ -116,6 +116,7 @@ namespace NLS::Engine
         uint64_t ownerInstanceId = 0u;
         uint64_t parentInstanceId = 0u;
         std::string sourceObjectKey;
+        std::string distanceFieldNode;
         Render::SpriteSortingScopesPtr sortingGroups;
         std::string largeSceneHLODMetadata;
         SceneProxyResourceBinding resources;

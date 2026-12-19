@@ -21,6 +21,8 @@ Keep the model and its external dependencies in the project with their relative 
 
 For FBX, choose Autodesk or Assimp. An explicitly selected reader reports an error when unavailable. Automatic selection tries Assimp when the Autodesk backend is unavailable. OBJ imports track material files and relative texture paths.
 
+The editor prepares external textures before building the model. Reimport if the model or import settings change during that step. The project stores model indices and shared data chunks in `Library/ModelCache` with an 8 GiB default budget. The least recently used indices are evicted first. Distance fields exclude blended sections according to each instance’s imported material bindings.
+
 Import the model before opening its animation preview. The animation workbench reads published skeleton, skin, mesh and clip artifacts. Reimport changed sources and reopen the preview to see the updated animation.
 
 ### Static meshes with multiple materials

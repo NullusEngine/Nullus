@@ -108,12 +108,32 @@ struct AssetThreadWait
     std::thread::id producerThread;
     const bool* ready = nullptr;
 };
-std::mutex g_assetWaitMutex;
-std::unordered_map<std::thread::id, AssetThreadWait> g_assetThreadWaits;
+// Function-local statics: wait registrations and the preparation hook can be
+// touched while the process is tearing down, after namespace-scope statics die.
+std::mutex& AssetWaitMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::thread::id, AssetThreadWait>& AssetThreadWaits()
+{
+    static std::unordered_map<std::thread::id, AssetThreadWait> waits;
+    return waits;
+}
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-std::mutex g_texturePreparationHookMutex;
-std::function<void()> g_beforeTexturePreparationForTesting;
+std::mutex& TexturePreparationHookMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::function<void()>& BeforeTexturePreparationForTesting()
+{
+    static std::function<void()> callback;
+    return callback;
+}
 #endif
 
 AssetLoadError MakeError(const AssetLoadErrorCode code, std::string message)
@@ -693,8 +713,8 @@ void AssetLoadService::PrepareTextureState(const std::shared_ptr<AsyncTextureSta
 #if defined(NLS_ENABLE_TEST_HOOKS)
         std::function<void()> beforePreparation;
         {
-            std::lock_guard lock(g_texturePreparationHookMutex);
-            beforePreparation = g_beforeTexturePreparationForTesting;
+            std::lock_guard lock(TexturePreparationHookMutex());
+            beforePreparation = BeforeTexturePreparationForTesting();
         }
         if (beforePreparation)
             beforePreparation();
@@ -995,8 +1015,8 @@ void AssetLoadService::PumpAsyncLoads(const size_t maxCompletions)
 #if defined(NLS_ENABLE_TEST_HOOKS)
 void AssetLoadService::SetBeforeTexturePreparationForTesting(std::function<void()> callback)
 {
-    std::lock_guard lock(g_texturePreparationHookMutex);
-    g_beforeTexturePreparationForTesting = std::move(callback);
+    std::lock_guard lock(TexturePreparationHookMutex());
+    BeforeTexturePreparationForTesting() = std::move(callback);
 }
 #endif
 
@@ -1153,12 +1173,12 @@ std::shared_ptr<void> AssetLoadService::GetOrCreateCachedResource(const Core::As
                 return {};
             }
             {
-                std::lock_guard graphLock(g_assetWaitMutex);
+                std::lock_guard graphLock(AssetWaitMutex());
                 auto producerThread = inFlight->producerThread;
                 while (producerThread != currentThread)
                 {
-                    const auto waiting = g_assetThreadWaits.find(producerThread);
-                    if (waiting == g_assetThreadWaits.end() || *waiting->second.ready)
+                    const auto waiting = AssetThreadWaits().find(producerThread);
+                    if (waiting == AssetThreadWaits().end() || *waiting->second.ready)
                         break;
                     producerThread = waiting->second.producerThread;
                 }
@@ -1167,7 +1187,7 @@ std::shared_ptr<void> AssetLoadService::GetOrCreateCachedResource(const Core::As
                     error = {AssetLoadErrorCode::DependencyCycle, "Runtime asset loaders are waiting on each other."};
                     return {};
                 }
-                g_assetThreadWaits.emplace(currentThread, AssetThreadWait {inFlight->producerThread, &inFlight->ready});
+                AssetThreadWaits().emplace(currentThread, AssetThreadWait {inFlight->producerThread, &inFlight->ready});
             }
             struct WaitRegistration
             {
@@ -1179,7 +1199,7 @@ std::shared_ptr<void> AssetLoadService::GetOrCreateCachedResource(const Core::As
                     std::lock_guard serviceLock(mutex);
                     waitingThreads.erase(thread);
                 }
-            } registration {g_assetWaitMutex, g_assetThreadWaits, currentThread};
+            } registration {AssetWaitMutex(), AssetThreadWaits(), currentThread};
             inFlight->condition.wait(lock, [&inFlight] { return inFlight->ready; });
         }
         error = inFlight->error;
@@ -1208,7 +1228,7 @@ std::shared_ptr<void> AssetLoadService::GetOrCreateCachedResource(const Core::As
         inFlight->error = error;
         // Publish readiness under the graph lock so a thread that has been
         // woken but not yet removed its wait edge cannot look like a cycle.
-        std::lock_guard graphLock(g_assetWaitMutex);
+        std::lock_guard graphLock(AssetWaitMutex());
         inFlight->ready = true;
     }
     inFlight->condition.notify_all();

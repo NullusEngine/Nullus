@@ -31,9 +31,25 @@ std::string NormalizePortableArtifactPath(const std::string& artifactPath)
     return std::filesystem::path(artifactPath).lexically_normal().generic_string();
 }
 
-std::mutex g_runtimeArtifactAuthorizationMutex;
-std::unordered_set<std::string> g_runtimeAuthorizedArtifactPaths;
-bool g_runtimeArtifactAuthorizationEnabled = false;
+// Function-local statics: the runtime authorization registry outlives individual
+// manifest loads, and a caller may still touch it while the process is exiting.
+std::mutex& RuntimeArtifactAuthorizationMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_set<std::string>& RuntimeAuthorizedArtifactPaths()
+{
+    static std::unordered_set<std::string> paths;
+    return paths;
+}
+
+bool& RuntimeArtifactAuthorizationEnabled()
+{
+    static bool enabled = false;
+    return enabled;
+}
 
 uint32_t RotateRight(const uint32_t value, const uint32_t bits)
 {
@@ -567,9 +583,9 @@ std::string BuildArtifactStorageFileNameFromFile(const std::filesystem::path& pa
 
 void ClearRuntimeArtifactAuthorization()
 {
-    std::lock_guard lock(g_runtimeArtifactAuthorizationMutex);
-    g_runtimeAuthorizedArtifactPaths.clear();
-    g_runtimeArtifactAuthorizationEnabled = false;
+    std::lock_guard lock(RuntimeArtifactAuthorizationMutex());
+    RuntimeAuthorizedArtifactPaths().clear();
+    RuntimeArtifactAuthorizationEnabled() = false;
 }
 
 void RegisterRuntimeAuthorizedArtifactPath(const std::string& artifactPath)
@@ -578,29 +594,29 @@ void RegisterRuntimeAuthorizedArtifactPath(const std::string& artifactPath)
     if (!IsContentStorageArtifactPath(normalized))
         return;
 
-    std::lock_guard lock(g_runtimeArtifactAuthorizationMutex);
-    g_runtimeAuthorizedArtifactPaths.insert(normalized);
+    std::lock_guard lock(RuntimeArtifactAuthorizationMutex());
+    RuntimeAuthorizedArtifactPaths().insert(normalized);
 }
 
 void SetRuntimeArtifactAuthorizationEnabled(const bool enabled)
 {
-    std::lock_guard lock(g_runtimeArtifactAuthorizationMutex);
-    g_runtimeArtifactAuthorizationEnabled = enabled;
+    std::lock_guard lock(RuntimeArtifactAuthorizationMutex());
+    RuntimeArtifactAuthorizationEnabled() = enabled;
 }
 
 bool IsRuntimeArtifactAuthorizationEnabled()
 {
-    std::lock_guard lock(g_runtimeArtifactAuthorizationMutex);
-    return g_runtimeArtifactAuthorizationEnabled;
+    std::lock_guard lock(RuntimeArtifactAuthorizationMutex());
+    return RuntimeArtifactAuthorizationEnabled();
 }
 
 bool IsRuntimeArtifactPathAuthorized(const std::string& artifactPath)
 {
     const auto normalized = NormalizePortableArtifactPath(artifactPath);
-    std::lock_guard lock(g_runtimeArtifactAuthorizationMutex);
-    if (!g_runtimeArtifactAuthorizationEnabled)
+    std::lock_guard lock(RuntimeArtifactAuthorizationMutex());
+    if (!RuntimeArtifactAuthorizationEnabled())
         return true;
-    return g_runtimeAuthorizedArtifactPaths.find(normalized) != g_runtimeAuthorizedArtifactPaths.end();
+    return RuntimeAuthorizedArtifactPaths().find(normalized) != RuntimeAuthorizedArtifactPaths().end();
 }
 
 struct Sha256Hasher::Impl

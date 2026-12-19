@@ -43,11 +43,24 @@ size_t Utf8CodepointCount(const std::string_view text)
 namespace
 {
 // Parallel paint jobs publish geometry for the host cursor and IME.
-std::mutex g_fieldGeometryMutex;
+// Function-local statics: a TextField that outlives this translation unit's
+// statics still erases itself in its destructor, and a namespace-scope mutex may
+// already be gone by then.
+std::mutex& FieldGeometryMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<const TextField*, NLS::Maths::Rect>& TextFieldRects()
+{
+    static std::unordered_map<const TextField*, NLS::Maths::Rect> rects;
+    return rects;
+}
+
 const TextField* g_focusedCaretField = nullptr;
 NLS::Maths::Rect g_focusedCaretRect{};
 uint64_t g_textFieldRectFrame = 0u;
-std::unordered_map<const TextField*, NLS::Maths::Rect> g_textFieldRects;
 } // namespace
 
 TextField::TextField(std::string name, const NLS::Guid nodeGuid)
@@ -71,22 +84,22 @@ TextField::TextField(const UIElementType type, std::string name, const NLS::Guid
 
 TextField::~TextField()
 {
-    const std::lock_guard lock(g_fieldGeometryMutex);
-    g_textFieldRects.erase(this);
+    const std::lock_guard lock(FieldGeometryMutex());
+    TextFieldRects().erase(this);
     if (g_focusedCaretField == this)
         g_focusedCaretField = nullptr;
 }
 
 NLS::Maths::Rect TextField::GetFocusedCaretClientRect()
 {
-    const std::lock_guard lock(g_fieldGeometryMutex);
+    const std::lock_guard lock(FieldGeometryMutex());
     return g_focusedCaretField != nullptr ? g_focusedCaretRect : NLS::Maths::Rect{};
 }
 
 bool TextField::IsClientPointOverField(const NLS::Maths::Vector2 point)
 {
-    const std::lock_guard lock(g_fieldGeometryMutex);
-    for (const auto& [field, rect] : g_textFieldRects)
+    const std::lock_guard lock(FieldGeometryMutex());
+    for (const auto& [field, rect] : TextFieldRects())
     {
         if (point.x >= rect.x && point.x <= rect.x + rect.width &&
             point.y >= rect.y && point.y <= rect.y + rect.height)
@@ -369,13 +382,13 @@ void TextField::OnPaint(UiPaintContext& context) const
     const float lineHeight = fontSize > 0.0f ? fontSize * 1.25f : 20.0f;
 
     {
-        const std::lock_guard lock(g_fieldGeometryMutex);
+        const std::lock_guard lock(FieldGeometryMutex());
         if (g_textFieldRectFrame != context.Snapshot().frameId)
         {
             g_textFieldRectFrame = context.Snapshot().frameId;
-            g_textFieldRects.clear();
+            TextFieldRects().clear();
         }
-        g_textFieldRects.insert_or_assign(this, rect);
+        TextFieldRects().insert_or_assign(this, rect);
         if (g_focusedCaretField == this && (!m_editing || !IsFocused()))
             g_focusedCaretField = nullptr;
     }
@@ -490,7 +503,7 @@ void TextField::OnPaint(UiPaintContext& context) const
     // Report the caret for the IME candidate window even while the caret is in its invisible half; a candidate
     // window that jumped only when the caret happened to be drawn would flicker.
     {
-        const std::lock_guard lock(g_fieldGeometryMutex);
+        const std::lock_guard lock(FieldGeometryMutex());
         g_focusedCaretField = this;
         g_focusedCaretRect = {left, caretTop, kCaretWidth, lineHeight};
     }

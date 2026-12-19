@@ -610,18 +610,27 @@ namespace NLS::Render
                 if (nativeSlice > UINT32_MAX)
                     return FailSubmission(submission, "Texture upload staging size overflow");
 
-                // Grouped RGBA8 copies start at a texel boundary and satisfy the backend's placement alignment.
-                const uint64_t placement = std::lcm(sliceAlignment, uint64_t{4});
+                const auto* format = GetTextureFormatDescriptor(request.destination->GetDesc().format);
+                const uint64_t placement = std::lcm(sliceAlignment, std::lcm(uint64_t{4}, uint64_t{format->bytesPerBlock}));
                 const uint64_t bytes = nativeSlice * request.extent.depth;
                 if (bytes > SIZE_MAX)
                     return FailSubmission(submission, "Texture upload staging size overflow");
-                const bool share = request.destination->GetDesc().format == TextureFormat::RGBA8 && bytes <= kMaxSharedTextureBytes;
+                const bool share = bytes <= kMaxSharedTextureBytes && (format->isCompressed || request.destination->GetDesc().format == TextureFormat::RGBA8);
                 uint64_t offset = (packed.size() + placement - 1u) / placement * placement;
                 if (!packed.empty() && (!share || offset > kMaxSharedTextureBytes - bytes))
                 {
                     if (!StageTextureGroup(batchName, groupStart, submission, preparedUploads, packed))
                         return false;
                     offset = 0u;
+                }
+                if (!share && layout.rowBytes == nativeRow && layout.rowPitch == nativeRow && layout.slicePitch == nativeSlice && layout.requiredBytes == bytes)
+                {
+                    auto staging = StageTextureBytes(request, batchName, groupStart, submission, request.data, static_cast<size_t>(bytes));
+                    if (!staging)
+                        return false;
+                    preparedUploads.push_back({&request, std::move(staging), layout.rowPitch, layout.slicePitch, 0u});
+                    groupStart = preparedUploads.size();
+                    return true;
                 }
                 packed.resize(static_cast<size_t>(offset + bytes));
                 const auto* source = static_cast<const uint8_t*>(request.data);
@@ -634,6 +643,23 @@ namespace NLS::Render
                 return share || StageTextureGroup(batchName, groupStart, submission, preparedUploads, packed);
             }
 
+            std::shared_ptr<RHIBuffer> StageTextureBytes(
+                const UploadTextureRequest& request,
+                const std::string& batchName,
+                size_t first,
+                UploadBatchSubmission& submission,
+                const void* data,
+                size_t bytes)
+            {
+                auto staging = m_backend->CreateStagingBuffer(
+                    data,
+                    bytes,
+                    request.debugName.empty() ? batchName + "TextureUpload" + std::to_string(first) : request.debugName);
+                if (!staging)
+                    FailSubmission(submission, "UploadBatch " + batchName + " textureUploads[" + std::to_string(first) + "]: backend failed to create staging buffer");
+                return staging;
+            }
+
             bool StageTextureGroup(
                 const std::string& batchName,
                 size_t& first,
@@ -644,13 +670,9 @@ namespace NLS::Render
                 if (packed.empty())
                     return true;
 
-                const auto& name = uploads[first].request->debugName;
-                auto staging = m_backend->CreateStagingBuffer(
-                    packed.data(),
-                    packed.size(),
-                    name.empty() ? batchName + "TextureUpload" + std::to_string(first) : name);
+                auto staging = StageTextureBytes(*uploads[first].request, batchName, first, submission, packed.data(), packed.size());
                 if (!staging)
-                    return FailSubmission(submission, "UploadBatch " + batchName + " textureUploads[" + std::to_string(first) + "]: backend failed to create staging buffer");
+                    return false;
                 for (size_t index = first; index < uploads.size(); ++index)
                     uploads[index].staging = staging;
                 first = uploads.size();

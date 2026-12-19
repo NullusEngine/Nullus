@@ -1183,6 +1183,74 @@ TEST(UploadContextTests, SmallRgbaTexturesShareAlignedStagingWithoutOverwritingP
     EXPECT_EQ(backend->lastStagingBytes[771], std::byte{8});
 }
 
+TEST(UploadContextTests, CompressedMipCopiesShareStagingAndSkipSourcePadding)
+{
+    using namespace NLS::Render;
+    auto backend = std::make_shared<TestUploadBackend>();
+    backend->rowAlignment = 256u;
+    backend->sliceAlignment = 512u;
+    auto context = CreateBackendUploadContext(backend);
+    TestCommandBuffer commands;
+    RHITextureDesc desc;
+    desc.extent = {4u, 8u, 1u};
+    desc.format = TextureFormat::BC7;
+    desc.usage = TextureUsageFlags::Sampled;
+    auto texture = std::make_shared<TestTexture>(desc);
+    std::array<uint8_t, 48> rows{};
+    rows[0] = 11u;
+    rows[16] = 255u;
+    rows[32] = 29u;
+    std::array<uint8_t, 16> tail{};
+    tail.back() = 71u;
+    UploadBatchRequest batch;
+    batch.textureUploads.push_back({texture, rows.data(), rows.size(), 0u, 0u, 32u, 64u, desc.extent, "padded"});
+    desc.extent = {2u, 2u, 1u};
+    batch.textureUploads.push_back({std::make_shared<TestTexture>(desc), tail.data(), tail.size(), 0u, 0u, 16u, 16u, desc.extent, "tail"});
+
+    const auto submission = context->SubmitUploadBatch(commands, batch);
+    ASSERT_TRUE(submission.accepted) << submission.diagnostic;
+    EXPECT_EQ(backend->createStagingBufferCalls, 1u);
+    EXPECT_EQ(commands.copyBufferToTextureCalls, 2u);
+    EXPECT_EQ(commands.lastTextureCopyDesc.bufferOffset, 512u);
+    EXPECT_EQ(commands.lastTextureCopyDesc.rowPitch, 256u);
+    ASSERT_EQ(backend->lastStagingBytes.size(), 1024u);
+    EXPECT_EQ(backend->lastStagingBytes[0], std::byte{11});
+    EXPECT_EQ(backend->lastStagingBytes[16], std::byte{0});
+    EXPECT_EQ(backend->lastStagingBytes[256], std::byte{29});
+    EXPECT_EQ(backend->lastStagingBytes[527], std::byte{71});
+}
+
+TEST(UploadContextTests, MixedStagingAlignsCompressedDataToABlockAndRestartsAfterStandaloneUploads)
+{
+    using namespace NLS::Render;
+    auto backend = std::make_shared<TestUploadBackend>();
+    auto context = CreateBackendUploadContext(backend);
+    TestCommandBuffer commands;
+    RHITextureDesc desc;
+    desc.extent = {1u, 1u, 1u};
+    desc.usage = TextureUsageFlags::Sampled;
+    const std::array<uint8_t, 16> data{42u};
+    UploadBatchRequest batch;
+    const auto append = [&](TextureFormat format, uint32_t bytes)
+    {
+        desc.format = format;
+        batch.textureUploads.push_back({std::make_shared<TestTexture>(desc), data.data(), data.size(), 0u, 0u, bytes, bytes, desc.extent, "pixel"});
+    };
+    append(TextureFormat::RGBA8, 4u);
+    append(TextureFormat::RGBA16F, 8u);
+    append(TextureFormat::RGBA8, 4u);
+    append(TextureFormat::BC7, 16u);
+    const auto submission = context->SubmitUploadBatch(commands, batch);
+    ASSERT_TRUE(submission.accepted) << submission.diagnostic;
+    EXPECT_EQ(backend->createStagingBufferCalls, 3u);
+    EXPECT_EQ(commands.copyBufferToTextureCalls, 4u);
+    EXPECT_EQ(commands.lastTextureCopyDesc.bufferOffset, 16u);
+    ASSERT_EQ(backend->lastStagingBytes.size(), 32u);
+    EXPECT_EQ(backend->lastStagingBytes[0], std::byte{42});
+    EXPECT_EQ(backend->lastStagingBytes[4], std::byte{0});
+    EXPECT_EQ(backend->lastStagingBytes[16], std::byte{42});
+}
+
 TEST(UploadContextTests, SharedTextureStagingFailureRecordsNoEarlierTextures)
 {
     using namespace NLS::Render;

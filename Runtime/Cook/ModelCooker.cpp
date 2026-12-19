@@ -659,7 +659,8 @@ bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem:
     std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec)
         return false;
-    const auto temp = destination.string() + "." + NLS::Guid::New().ToString() + ".tmp";
+    // Keep the temporary name shorter than the final digest in deep Player staging trees.
+    const auto temp = destination.parent_path() / (NLS::Guid::New().ToString() + ".tmp");
     try
     {
         Platform::WriteDurableFile(temp, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));

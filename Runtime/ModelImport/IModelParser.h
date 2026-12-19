@@ -33,6 +33,10 @@ struct ModelReadRequest
     const std::atomic_bool* cancel = nullptr;
     EModelParserFlags flags = EModelParserFlags::TRIANGULATE;
     std::shared_ptr<const Animation::Skeleton> targetSkeleton;
+    /// Project-local cache for the frozen, pre-identity document. Empty disables storage.
+    std::filesystem::path cacheDirectory;
+    std::string sourceHash;
+    uint32_t importerVersion = 0;
 };
 
 /// @brief A single import attempt owns both hierarchy and primitive streams.
@@ -42,6 +46,8 @@ struct ModelDocument
     std::vector<ParsedMeshData> geometry;
     std::vector<std::string> materials;
     std::vector<std::string> externalFiles;
+    /// Content hashes of decoded sidecars. An empty value denotes a missing candidate.
+    std::map<std::string, std::string> readInputs;
 };
 
 /// @brief Failure classification for explicit backend selection.
@@ -62,6 +68,7 @@ struct ModelReadResult
     std::string reader;
     std::string error;
     std::vector<ImportedSceneDiagnostic> diagnostics;
+    bool reusedDocument = false;
 
     /// @brief Report a failed attempt without publishing a partial document.
     /// @param status Reason for failure.

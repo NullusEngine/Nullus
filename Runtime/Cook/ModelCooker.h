@@ -38,16 +38,15 @@ struct ModelCookOutput
     std::vector<Core::ImportedObjectIdentity> objectIdentities;
 };
 
-// Cooks a model scene (glTF/GLB/FBX/OBJ) into mesh, material, and prefab
-// artifacts. External textures must already be cooked; embedded textures are
-// reported as unsupported in this phase.
-NLS_COOK_API bool CookModelAsset(
-    const CookOptions& options,
-    const std::filesystem::path& source,
-    const NLS::Core::AssetMeta& meta,
-    NLS::Core::ImportedAssetDB& database,
-    ModelCookOutput& output,
-    std::string& error);
+/**
+ * @brief Build model artifacts against the current compiler input snapshot.
+ * @param input Captured source version and working artifact catalog.
+ * @param output Generated payloads and dependency records.
+ * @param error Failure diagnostic.
+ * @return True if the complete model was compiled.
+ */
+NLS_COOK_API bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& output, std::string& error);
+
 NLS_COOK_API bool CookModelDistanceFields(
     const CookOptions& options, const NLS::Core::AssetMeta& meta,
     const NLS::Core::ArtifactManifest& previous, ModelCookOutput& output,

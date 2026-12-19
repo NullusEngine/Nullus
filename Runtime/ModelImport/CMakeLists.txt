@@ -9,6 +9,7 @@ nls_add_runtime_target(
     LIBS
         NLS_ModelData
         NLS_Core
+        NLS_Platform
         NLS_AnimationCompiler
         Autodesk::FbxSdk
         assimp

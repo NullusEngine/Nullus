@@ -824,6 +824,7 @@ void ResolveBuffers(Document& doc, const std::filesystem::path& path, std::span<
                 else
                 {
                     entry->second = ReadFile(key);
+                    output.readInputs.emplace(key, Core::BuildArtifactStorageFileName(entry->second.data(), entry->second.size()));
                     output.externalFiles.push_back(key);
                 }
             }
@@ -1235,6 +1236,8 @@ ModelReadResult GltfParser::Read(const ModelReadRequest& request)
         out.scene.importSettings = request.settings;
         const auto storage = request.bytes ? std::vector<uint8_t>{} : ReadFile(request.source);
         const auto bytes = request.bytes.value_or(std::span<const uint8_t>(storage));
+        if (!request.sourceHash.empty() && Core::BuildArtifactStorageFileName(bytes.data(), bytes.size()) != request.sourceHash)
+            throw GltfReadError("model-source-changed", "Source changed while reading glTF.");
         auto extension = request.source.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c)
                        { return static_cast<char>(std::tolower(c)); });

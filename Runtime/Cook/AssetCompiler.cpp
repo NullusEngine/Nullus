@@ -1983,8 +1983,7 @@ bool CompileModel(const AssetCompileRequest& request, CanonicalAssetResult& resu
                 });
         });
     }
-    else if (!CookModelAsset(
-            request.options, request.source, request.meta, request.database, output, result.error))
+    else if (!CookModelAsset(request, output, result.error))
     {
         result.diagnostics = std::move(output.diagnostics);
         return false;

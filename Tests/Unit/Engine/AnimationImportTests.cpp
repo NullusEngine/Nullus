@@ -84,6 +84,95 @@ struct AnimationFixture:testing::Test
         return path;
     }
 };
+TEST_F(AnimationFixture, ModelDocumentCacheRestoresIndependentGeometryAndAnimation)
+{
+    using namespace NLS::Render;
+    const auto path = Gltf(true);
+    ModelReadRequest request{path, NLS::Core::AssetId::New()};
+    request.cacheDirectory = root / "Library" / "ModelCache";
+    request.sourceHash = NLS::Core::BuildArtifactStorageFileNameFromFile(path);
+    auto cold = ReadModelSource(request);
+    ASSERT_TRUE(cold.document) << cold.error;
+    EXPECT_FALSE(cold.reusedDocument);
+    ASSERT_TRUE(cold.document->scene.animationData);
+    ASSERT_FALSE(cold.document->geometry.empty());
+    const auto indices = cold.document->geometry.front().indices;
+    const auto name = cold.document->scene.animationData->clips.at(0).name;
+    cold.document->geometry.front().indices.clear();
+    cold.document->scene.animationData->clips.front().name = "mutated after reading";
+    request.settings.generateHlodProxies = false;
+    auto warm = ReadModelSource(request);
+    ASSERT_TRUE(warm.document) << warm.error;
+    ASSERT_TRUE(warm.reusedDocument);
+    EXPECT_EQ(warm.document->geometry.at(0).indices, indices);
+    ASSERT_TRUE(warm.document->scene.animationData);
+    EXPECT_EQ(warm.document->scene.animationData->clips.at(0).name, name);
+    EXPECT_FALSE(warm.document->scene.importSettings.generateHlodProxies);
+    request.settings.globalScale = 2;
+    auto scaled = ReadModelSource(request);
+    ASSERT_TRUE(scaled.document) << scaled.error;
+    EXPECT_FALSE(scaled.reusedDocument);
+    EXPECT_EQ(scaled.document->geometry.at(0).vertices.at(1).position[0],
+              warm.document->geometry.at(0).vertices.at(1).position[0] * 2);
+}
+
+TEST_F(AnimationFixture, ModelDocumentCacheChecksExternalGeometryAndRecoversCorruption)
+{
+    using namespace NLS::Render;
+    const auto source = root / "triangle.gltf";
+    const auto buffer = root / "mesh.bin";
+    std::ofstream(source) << R"({"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"count":3,"type":"VEC3","componentType":5126}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}]})";
+    const auto update = [&](float x)
+    {
+        const float positions[] = {0, 0, 0, x, 0, 0, 0, 1, 0};
+        std::ofstream(buffer, std::ios::binary).write(reinterpret_cast<const char*>(positions), sizeof(positions));
+    };
+    update(1);
+    ModelReadRequest request{source, NLS::Core::AssetId::New()};
+    request.cacheDirectory = root / "Library" / "ModelCache";
+    request.sourceHash = NLS::Core::BuildArtifactStorageFileNameFromFile(source);
+    ASSERT_TRUE(ReadModelSource(request).document);
+    ASSERT_TRUE(ReadModelSource(request).reusedDocument);
+    const auto stamp = std::filesystem::last_write_time(buffer);
+    update(3);
+    std::filesystem::last_write_time(buffer, stamp);
+    auto changed = ReadModelSource(request);
+    ASSERT_TRUE(changed.document) << changed.error;
+    EXPECT_FALSE(changed.reusedDocument);
+    EXPECT_FLOAT_EQ(changed.document->geometry.at(0).vertices.at(1).position[0], 3);
+    const auto cache = request.cacheDirectory / (request.assetId.ToString() + ".model");
+    std::ofstream(cache, std::ios::binary | std::ios::trunc) << "truncated";
+    auto recovered = ReadModelSource(request);
+    ASSERT_TRUE(recovered.document) << recovered.error;
+    EXPECT_FALSE(recovered.reusedDocument);
+    EXPECT_TRUE(ReadModelSource(request).reusedDocument);
+    std::filesystem::remove(buffer);
+    EXPECT_FALSE(ReadModelSource(request).document);
+}
+
+TEST_F(AnimationFixture, ObjDocumentTracksMaterialLibraryButDoesNotDecodeTexturePixels)
+{
+    using namespace NLS::Render;
+    const auto source = root / "Triangle.obj";
+    std::ofstream(source) << "mtllib Triangle.mtl\no T\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Base\nf 1 2 3\n";
+    const auto mtl = root / "Triangle.mtl";
+    std::ofstream(mtl) << "newmtl Base\nmap_Kd A.png\n";
+    std::ofstream(root / "A.png") << "old pixels";
+    ModelReadRequest request{source, NLS::Core::AssetId::New()};
+    request.cacheDirectory = root / "Library" / "ModelCache";
+    request.sourceHash = NLS::Core::BuildArtifactStorageFileNameFromFile(source);
+    auto cold = ReadModelSource(request);
+    ASSERT_TRUE(cold.document) << cold.error;
+    EXPECT_EQ(cold.document->scene.textures.at(0).uri, "A.png");
+    std::ofstream(root / "A.png") << "new pixels";
+    EXPECT_TRUE(ReadModelSource(request).reusedDocument);
+    std::ofstream(mtl) << "newmtl Base\nmap_Kd B.png\n";
+    auto changed = ReadModelSource(request);
+    ASSERT_TRUE(changed.document) << changed.error;
+    EXPECT_FALSE(changed.reusedDocument);
+    EXPECT_EQ(changed.document->scene.textures.at(0).uri, "B.png");
+}
+
 TEST_F(AnimationFixture,GltfAndGlbImportSameSkeletonSkinAndAnimation)
 {
     for(bool glb:{false,true})

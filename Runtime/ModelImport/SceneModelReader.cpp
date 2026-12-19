@@ -1,4 +1,5 @@
 #include "IModelParser.h"
+#include "ModelDocumentCache.h"
 #include "GltfParser.h"
 #include "AssimpParser.h"
 #include "FbxSdkParser.h"
@@ -210,7 +211,9 @@ void FilterAttributes(ModelDocument& output)
 }
 } // namespace
 
-ModelReadResult ReadModelSource(const ModelReadRequest& request)
+namespace
+{
+ModelReadResult DecodeSource(const ModelReadRequest& request)
 {
     const auto format = ModelFormatForPath(request.source);
     if (!format)
@@ -253,6 +256,15 @@ ModelReadResult ReadModelSource(const ModelReadRequest& request)
     FilterAttributes(*result.document);
     scene.diagnostics.insert(scene.diagnostics.end(), result.diagnostics.begin(), result.diagnostics.end());
     return result;
+}
+
+} // namespace
+
+ModelReadResult ReadModelSource(const ModelReadRequest& request)
+{
+    if (request.cacheDirectory.empty() || request.sourceHash.empty() || request.purpose != ModelReadPurpose::Scene || request.targetSkeleton || request.bytes || !request.assetId.IsValid())
+        return DecodeSource(request);
+    return ModelImport::ReadThroughCache(request, DecodeSource);
 }
 
 ImportedScene ReadModelMetadata(std::span<const uint8_t> bytes, Core::AssetId id, std::string sceneKey, const SceneImportSettings& settings)

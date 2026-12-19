@@ -694,14 +694,12 @@ void PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::fi
     }
 }
 
-bool CookModelAsset(
-    const CookOptions& options,
-    const std::filesystem::path& source,
-    const AssetMeta& meta,
-    ImportedAssetDB& database,
-    ModelCookOutput& output,
-    std::string& error)
+bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& output, std::string& error)
 {
+    const auto& source = input.source;
+    const auto& meta = input.meta;
+    const auto& options = input.options;
+    auto& database = input.database;
     output = {};
 
     const auto format = NLS::Render::ModelFormatForPath(source);
@@ -714,6 +712,10 @@ bool CookModelAsset(
     NLS::Render::ModelReadRequest request{source, meta.id, source.stem().string(), NLS::Render::ReadSceneImportSettings(meta.settings)};
     request.flags = EModelParserFlags::TRIANGULATE | EModelParserFlags::CALC_TANGENT_SPACE | EModelParserFlags::JOIN_IDENTICAL_VERTICES | EModelParserFlags::GEN_SMOOTH_NORMALS | EModelParserFlags::FIND_INVALID_DATA | EModelParserFlags::IMPROVE_CACHE_LOCALITY;
     request.cancel = options.cancel;
+    request.sourceHash = input.sourceHash;
+    request.importerVersion = input.importerVersion;
+    if (!options.projectRoot.empty())
+        request.cacheDirectory = options.projectRoot / "Library" / "ModelCache";
     auto result = NLS::Render::ReadModelSource(request);
     if (!result.document)
     {
@@ -824,6 +826,10 @@ bool CookModelAsset(
                 (previousManifest->targetPlatform != "editor" && record->targetPlatform < previousManifest->targetPlatform))
                 previousManifest = database.BuildManifestForSource(meta.id, record->targetPlatform);
     }
+    std::vector<std::string> originalTextureKeys;
+    originalTextureKeys.reserve(scene.textures.size());
+    for (const auto& image : scene.textures)
+        originalTextureKeys.push_back(image.sourceKey);
     std::unordered_map<std::string, std::string> parserMeshKeys;
     NLS::Render::RecordModelGeometryFingerprints(scene, meshes);
     const auto priorDiagnosticCount = scene.diagnostics.size();
@@ -1149,14 +1155,7 @@ bool CookModelAsset(
                 if (!relative.empty() && !relative.has_root_path() && *relative.begin() != "..")
                     normalizedUri = relative.generic_string();
             }
-            // Identity stabilization rewrote scene texture keys to stable
-            // ids; remap settings persist the original parser key, which is
-            // recoverable from the texture's position in the scene.
-            const auto originalSourceKey = texture.sourceKey.starts_with("id/")
-                ? std::string(format.has_value() && *format == SceneModelSourceFormat::Gltf
-                        ? "image/"
-                        : "parser/texture/") + std::to_string(textureIndex)
-                : texture.sourceKey;
+            const auto& originalSourceKey = originalTextureKeys.at(textureIndex);
             const auto stableKey = MakeCookTextureStableKey(
                 IsEmbeddedTexture(texture) ? "EmbeddedData" : "ExternalFile",
                 originalSourceKey,

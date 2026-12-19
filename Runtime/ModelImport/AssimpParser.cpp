@@ -82,72 +82,89 @@ std::string DecodeUriPercentEscapesForAssimp(const std::string& uri)
 class DependencyTrackingIOSystem final : public Assimp::IOSystem
 {
 public:
-	DependencyTrackingIOSystem(const std::filesystem::path& source, std::vector<std::string>& dependencies)
-		: m_source(std::filesystem::absolute(source).lexically_normal()), m_dependencies(dependencies) {}
+    DependencyTrackingIOSystem(const std::filesystem::path& source, ModelDocument& document)
+        : m_source(std::filesystem::absolute(source).lexically_normal()), m_dependencies(document.externalFiles), m_inputs(document.readInputs) {}
 
     bool Exists(const char* path) const override
     {
         if (m_default.Exists(path))
             return true;
+        if (path)
+            ObserveMissing(path);
         const auto resolved = ResolveCandidate(path);
         return resolved.has_value();
     }
     char getOsSeparator() const override { return m_default.getOsSeparator(); }
     bool ComparePaths(const char* first, const char* second) const override
-	{
-		return m_default.ComparePaths(first, second);
-	}
-	Assimp::IOStream* Open(const char* path, const char* mode = "rb") override
-	{
+    {
+        return m_default.ComparePaths(first, second);
+    }
+    Assimp::IOStream* Open(const char* path, const char* mode = "rb") override
+    {
         auto* stream = m_default.Open(path, mode);
+        if (!stream && path && mode && mode[0] == 'r')
+            ObserveMissing(path);
         std::filesystem::path openedFile(path);
-		if (!stream && mode && mode[0] == 'r')
-		{
-			if (const auto resolved = ResolveCandidate(path))
-			{
-				stream = m_default.Open(resolved->string().c_str(), mode);
-				if (stream)
-					openedFile = *resolved;
-			}
-		}
-		if (stream && mode && mode[0] == 'r')
-		{
-			const auto file = std::filesystem::absolute(openedFile).lexically_normal();
-			const auto value = file.generic_string();
-			if (file != m_source && std::find(m_dependencies.begin(), m_dependencies.end(), value) == m_dependencies.end())
-				m_dependencies.push_back(value);
-		}
-		return stream;
-	}
-	void Close(Assimp::IOStream* stream) override { m_default.Close(stream); }
+        if (!stream && mode && mode[0] == 'r')
+        {
+            if (const auto resolved = ResolveCandidate(path))
+            {
+                stream = m_default.Open(resolved->string().c_str(), mode);
+                if (stream)
+                    openedFile = *resolved;
+            }
+        }
+        if (stream && mode && mode[0] == 'r')
+        {
+            const auto file = std::filesystem::absolute(openedFile).lexically_normal();
+            const auto value = file.generic_string();
+            if (file != m_source && !m_inputs.contains(value))
+                m_inputs.emplace(value, Core::BuildArtifactStorageFileNameFromFile(file));
+            if (file != m_source && std::find(m_dependencies.begin(), m_dependencies.end(), value) == m_dependencies.end())
+                m_dependencies.push_back(value);
+        }
+        return stream;
+    }
+    void Close(Assimp::IOStream* stream) override { m_default.Close(stream); }
 
 private:
-	// DCC exporters percent-encode spaces and often write project-relative or
-	// Windows-separator URIs for buffers/textures. Assimp probes the literal
-	// path only, so fall back to the decoded URI resolved against the model
-	// directory and its ancestors (the assets root among them).
-	std::optional<std::filesystem::path> ResolveCandidate(const char* path) const
-	{
-		auto decoded = DecodeUriPercentEscapesForAssimp(path ? path : "");
-		std::replace(decoded.begin(), decoded.end(), '\\', '/');
-		const std::filesystem::path candidate(decoded);
-		if (candidate.is_absolute())
-			return std::filesystem::is_regular_file(candidate) ? std::optional(candidate.lexically_normal()) : std::nullopt;
+    // DCC exporters percent-encode spaces and often write project-relative or
+    // Windows-separator URIs for buffers/textures. Assimp probes the literal
+    // path only, so fall back to the decoded URI resolved against the model
+    // directory and its ancestors (the assets root among them).
+    void ObserveMissing(const std::filesystem::path& path) const
+    {
+        if (path.empty())
+            return;
+        const auto absolute = std::filesystem::absolute(path).lexically_normal();
+        if (absolute != m_source)
+            m_inputs.try_emplace(absolute.generic_string(), std::string{});
+    }
 
-		auto directory = m_source.parent_path();
-		for (int depth = 0; depth < 5 && !directory.empty(); ++depth)
-		{
-			const auto probe = (directory / candidate).lexically_normal();
-			if (std::filesystem::is_regular_file(probe))
-				return probe;
-			directory = directory.parent_path();
-		}
-		return std::nullopt;
-	}
+    std::optional<std::filesystem::path> ResolveCandidate(const char* path) const
+    {
+        auto decoded = DecodeUriPercentEscapesForAssimp(path ? path : "");
+        std::replace(decoded.begin(), decoded.end(), '\\', '/');
+        const std::filesystem::path candidate(decoded);
+        if (candidate.is_absolute())
+            return std::filesystem::is_regular_file(candidate) ? std::optional(candidate.lexically_normal()) : std::nullopt;
+
+        auto directory = m_source.parent_path();
+        for (int depth = 0; depth < 5 && !directory.empty(); ++depth)
+        {
+            const auto probe = (directory / candidate).lexically_normal();
+            if (std::filesystem::is_regular_file(probe))
+                return probe;
+            ObserveMissing(probe);
+            directory = directory.parent_path();
+        }
+        return std::nullopt;
+    }
 
     Assimp::DefaultIOSystem m_default;
     std::filesystem::path m_source;
-	std::vector<std::string>& m_dependencies;
+    std::vector<std::string>& m_dependencies;
+    std::map<std::string, std::string>& m_inputs;
 };
 
 struct AssimpTextureSlot
@@ -1838,7 +1855,7 @@ ModelReadResult AssimpParser::Read(const ModelReadRequest& request)
         return ModelReadResult::Failure(ModelReadStatus::Unsupported, "model-unsupported", "Unknown model source extension.");
     const auto sourceFormat = *family;
     Assimp::Importer import;
-    import.SetIOHandler(new DependencyTrackingIOSystem(request.source, output.externalFiles));
+    import.SetIOHandler(new DependencyTrackingIOSystem(request.source, output));
     ConfigureAssimpImporter(import, request.source, &p_animationSettings);
     const auto readStart = std::chrono::steady_clock::now();
     const aiScene* scene = nullptr;

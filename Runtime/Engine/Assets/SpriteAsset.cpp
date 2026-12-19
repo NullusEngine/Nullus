@@ -6,7 +6,22 @@ namespace NLS::Engine
 {
 namespace
 {
-const auto kSpriteDecoder = AssetDecoder::Declare<SpriteAsset, ReloadAsset<SpriteAsset>>(Core::ArtifactType::Sprite);
+void TransferSprite(Core::SerializedFile& file, const PlayerTransferContext& context)
+{
+    std::string error;
+    auto sprite = Core::DeserializeSpriteArtifact(file.payload, error);
+    if (!sprite)
+        throw std::invalid_argument(error);
+    const auto texture = context.reference({sprite->textureAssetId.ToString(), sprite->textureSubAssetKey, {}});
+    sprite->textureAssetId = {};
+    sprite->textureFile = texture.path;
+    file.payload = Core::SerializeSpriteArtifact(*sprite);
+    if (file.payload.empty())
+        throw std::invalid_argument("Invalid packaged sprite.");
+    file.metadata.objects.clear();
+}
+
+const ArtifactCodec kSpriteCodec{{Core::ArtifactType::Sprite}, {AssetDecoder::Declare<SpriteAsset, ReloadAsset<SpriteAsset>>()}, {TransferSprite}};
 } // namespace
 
 bool SpriteAsset::Reload(const LoadedArtifact& artifact, std::string hash, std::string& error)

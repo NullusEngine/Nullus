@@ -13,6 +13,7 @@
 #include "Rendering/Assets/ShaderArtifact.h"
 #include "Rendering/Resources/Loaders/ShaderLoader.h"
 #include "Rendering/Assets/TextureArtifact.h"
+#include "Rendering/Assets/TextureFileIcon.h"
 #include "Rendering/Resources/Loaders/MaterialLoader.h"
 #include "Rendering/Resources/Loaders/TextureLoader.h"
 #include "Rendering/Resources/Material.h"
@@ -121,8 +122,21 @@ std::shared_ptr<Render::Shader> DecodeShaderResource(const LoadedArtifact& artif
             [](Render::Shader* value)
             { Render::ShaderLoader::Destroy(value); }};
 }
-const auto kShaderDecoder = AssetDecoder::Declare<Render::Shader, DecodeShaderResource>(
-    Core::ArtifactType::Shader, AssetDecoder::Lifetime::GenericAsset);
+const ArtifactCodec kShaderCodec{{Core::ArtifactType::Shader}, {AssetDecoder::Declare<Render::Shader, DecodeShaderResource>(AssetDecoder::Lifetime::GenericAsset)}, {.extension = ".shader"}};
+
+void TransferTexture(Core::SerializedFile& file, const PlayerTransferContext&)
+{
+    auto& metadata = file.metadata;
+    if (metadata.FindObject(Render::TextureFileIcon::ObjectId))
+    {
+        const auto size = Render::TexturePayloadSize(metadata, file.payload.size());
+        if (!size)
+            throw std::invalid_argument("Invalid texture icon range.");
+        file.payload.resize(static_cast<size_t>(size));
+        metadata.types.resize(1u);
+    }
+    metadata.objects.clear();
+}
 
 std::shared_ptr<Render::Texture2D> DecodeTexture2DResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -147,8 +161,7 @@ std::shared_ptr<Render::Texture2D> DecodeTexture2DResource(const LoadedArtifact&
     }
     return CreateTextureFromDecodedArtifact(*decoded, artifact.resolvedPath, decodeError);
 }
-const auto kTexture2DDecoder = AssetDecoder::Declare<Render::Texture2D, DecodeTexture2DResource>(
-    Core::ArtifactType::Texture, AssetDecoder::Lifetime::Texture);
+
 
 std::shared_ptr<Render::TextureCube> DecodeTextureCubeResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -166,8 +179,7 @@ std::shared_ptr<Render::TextureCube> DecodeTextureCubeResource(const LoadedArtif
         decodeError = {};
     return texture;
 }
-const auto kTextureCubeDecoder = AssetDecoder::Declare<Render::TextureCube, DecodeTextureCubeResource>(
-    Core::ArtifactType::Texture, AssetDecoder::Lifetime::Texture);
+const ArtifactCodec kTextureCodec{{Core::ArtifactType::Texture}, {AssetDecoder::Declare<Render::Texture2D, DecodeTexture2DResource>(AssetDecoder::Lifetime::Texture), AssetDecoder::Declare<Render::TextureCube, DecodeTextureCubeResource>(AssetDecoder::Lifetime::Texture)}, {TransferTexture}};
 
 std::shared_ptr<Render::Mesh> DecodeMeshResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -180,8 +192,7 @@ std::shared_ptr<Render::Mesh> DecodeMeshResource(const LoadedArtifact& artifact,
     decodeError = {};
     return std::shared_ptr<Render::Mesh>(Render::Mesh::CreateFromArtifact(*bundle));
 }
-const auto kMeshDecoder = AssetDecoder::Declare<Render::Mesh, DecodeMeshResource>(
-    Core::ArtifactType::Mesh, AssetDecoder::Lifetime::Mesh);
+const ArtifactCodec kMeshCodec{{Core::ArtifactType::Mesh}, {AssetDecoder::Declare<Render::Mesh, DecodeMeshResource>(AssetDecoder::Lifetime::Mesh)}};
 
 template<typename Load>
 std::shared_ptr<Render::Material> DecodeMaterialResource(const LoadedArtifact& artifact, AssetLoadError& decodeError, const Load& load)
@@ -383,7 +394,6 @@ std::shared_ptr<Render::Material> DecodeMaterial(const LoadedArtifact& artifact,
             return player->Load<T>(entry->Reference(), {}, error);
         return AssetDecoder::LoadDependency<T>(*service, artifact, entry, error); });
 }
-const auto kMaterialDecoder = AssetDecoder::Declare<Render::Material, DecodeMaterial>(
-    Core::ArtifactType::Material, AssetDecoder::Lifetime::Material);
+const ArtifactCodec kMaterialCodec{{Core::ArtifactType::Material}, {AssetDecoder::Declare<Render::Material, DecodeMaterial>(AssetDecoder::Lifetime::Material)}};
 } // namespace
 } // namespace NLS::Engine

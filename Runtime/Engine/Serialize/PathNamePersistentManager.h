@@ -94,8 +94,8 @@ public:
             const auto& type = file->metadata.types.front();
             auto published = *entry;
             published.artifactType = type.artifactType;
-            published.loaderId = type.schemaName;
-            published.codecId = type.codecId;
+            // The type table can name the binary wire format independently of the asset codec.
+            published.codecId = file->metadata.codecId.empty() ? type.schemaName : file->metadata.codecId;
             const auto snapshot = CurrentManifestSnapshot();
             if (!snapshot)
             {
@@ -103,7 +103,7 @@ public:
                 return {};
             }
             LoadedArtifact artifact{std::move(published), std::move(*file), entry->artifactPath, snapshot};
-            auto route = AssetLoadService::ResolveLoader<T>(type.artifactType, type.codecId, nullptr, this);
+            auto route = AssetLoadService::ResolveLoader<T>(artifact.entry.artifactType, artifact.entry.codecId, nullptr, this);
             if (!route)
             {
                 error = {AssetLoadErrorCode::TypeMismatch, "The serialized type has no matching runtime decoder."};

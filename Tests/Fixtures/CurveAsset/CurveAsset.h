@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Assets/Asset.h"
+#include "Assets/AssetReference.h"
 
 #include <cstdint>
 
@@ -22,6 +23,30 @@ STRUCT(CurveAsset) : Core::Asset
         Core::AssetTypeDescriptor descriptor;
         descriptor.stableId = "test.cook:curve";
         descriptor.sourceExtensions = {".curveasset"};
+        return descriptor;
+    }
+};
+
+/// @brief Exercises distinct development and serialized identifiers on a reflected definition.
+STRUCT(CurveBindingAsset)
+    : Core::Asset
+{
+    GENERATED_BODY()
+
+    PROPERTY()
+    Core::AssetReference curve;
+    PROPERTY(Tag("EditorOnly"))
+    std::string editorNote;
+
+    /// @brief Declares a structured route without an engine enum or a hand-written decoder.
+    /// @return Binding type, extension and output identifiers.
+    FUNCTION(Tag("AssetTypeDescriptor"))
+    static Core::AssetTypeDescriptor DescribeBinding()
+    {
+        Core::AssetTypeDescriptor descriptor;
+        descriptor.stableId = "test.cook:curve-binding";
+        descriptor.sourceExtensions = {".curvebinding"};
+        descriptor.artifactRoutes = {{Core::ArtifactType::Structured, "test.curve-binary", "test.curve-loader", true}};
         return descriptor;
     }
 };

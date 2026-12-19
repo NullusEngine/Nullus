@@ -1,6 +1,7 @@
 #include "AssetLoadService.h"
 #include "GpuAssetLoaders.h"
 #include "AssetDecoder.h"
+#include "UI/Documents/VisualTreeAssetCodec.h"
 #include "Serialize/PersistentManager.h"
 #include "Serialize/PathNamePersistentManager.h"
 #include "Serialize/ObjectGraphDocument.h"
@@ -163,6 +164,43 @@ void CancelAsyncAssetJob(void* userData)
     job->state->preparedCondition.notify_all();
 }
 
+void TransferVisualTree(Core::SerializedFile& file, const PlayerTransferContext& context)
+{
+    auto asset = UI::VisualTreeAssetCodec::Decode({reinterpret_cast<const char*>(file.payload.data()), file.payload.size()});
+    if (!asset)
+        throw std::invalid_argument("Invalid cooked visual tree.");
+    auto styles = asset->GetStyleSheets();
+    for (auto& style : styles)
+        style = context.reference(Core::AssetReference::Parse(style)).path;
+    asset->SetStyleSheets(std::move(styles));
+    asset->SetDependencies({});
+    asset->SetTemplates({});
+    const auto transfer = [&](auto& resource)
+    {
+        if (resource.IsNull())
+            return;
+        const auto target = context.reference({resource.GetAssetIdString(), resource.GetSubAssetKey(), resource.GetResourcePath()});
+        resource.SetAssetId({});
+        resource.SetResourcePath(target.path);
+        resource.SetSubAssetKey(target.subAssetKey);
+    };
+    std::vector<UI::VisualElementAsset*> pending;
+    if (asset->GetRoot())
+        pending.push_back(asset->GetRoot());
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        transfer(node->texture);
+        transfer(node->font);
+        for (const auto& child : node->children)
+            pending.push_back(child.get());
+    }
+    const auto encoded = UI::VisualTreeAssetCodec::Encode(*asset);
+    file.payload.assign(encoded.begin(), encoded.end());
+    file.metadata.objects.clear();
+}
+
 std::string_view ArtifactPayloadText(const LoadedArtifact& artifact)
 {
     const auto& bytes = artifact.container.payload;
@@ -183,8 +221,7 @@ std::shared_ptr<UI::UIDocument> DecodeUIDocument(const LoadedArtifact& artifact,
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
-const auto kUIDocumentDecoder = AssetDecoder::Declare<UI::UIDocument, DecodeUIDocument>(
-    Core::ArtifactType::VisualTreeAsset, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::VisualTreeAsset);
+const ArtifactCodec kUIDocumentCodec{{Core::ArtifactType::VisualTreeAsset}, {AssetDecoder::Declare<UI::UIDocument, DecodeUIDocument>()}, {TransferVisualTree}};
 
 std::shared_ptr<UI::UIStyleSheet> DecodeUIStyleSheet(const LoadedArtifact& artifact, AssetLoadError& error)
 {
@@ -200,8 +237,7 @@ std::shared_ptr<UI::UIStyleSheet> DecodeUIStyleSheet(const LoadedArtifact& artif
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
-const auto kUIStyleSheetDecoder = AssetDecoder::Declare<UI::UIStyleSheet, DecodeUIStyleSheet>(
-    Core::ArtifactType::UIStyleSheet, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::UIStyleSheet);
+const ArtifactCodec kUIStyleSheetCodec{{Core::ArtifactType::UIStyleSheet}, {AssetDecoder::Declare<UI::UIStyleSheet, DecodeUIStyleSheet>()}};
 
 std::shared_ptr<UI::UILocalizationTable> DecodeUILocalizationTable(const LoadedArtifact& artifact, AssetLoadError& error)
 {
@@ -217,67 +253,37 @@ std::shared_ptr<UI::UILocalizationTable> DecodeUILocalizationTable(const LoadedA
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
-const auto kUILocalizationTableDecoder = AssetDecoder::Declare<UI::UILocalizationTable, DecodeUILocalizationTable>(
-    Core::ArtifactType::LocalizationTable, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::LocalizationTable);
+const ArtifactCodec kUILocalizationTableCodec{{Core::ArtifactType::LocalizationTable}, {AssetDecoder::Declare<UI::UILocalizationTable, DecodeUILocalizationTable>()}};
 
-constinit const AssetDecoder* decoders = nullptr;
 } // namespace
-
-AssetDecoder::AssetDecoder(std::type_index resource, Core::ArtifactType artifactType, Lifetime category,
-                           std::string token, Decode function, Core::AssetType descriptor)
-    : cppType(resource)
-    , type(artifactType)
-    , lifetime(category)
-    , typeToken(std::move(token))
-    , decode(function)
-    , descriptorType(descriptor)
-    , next(decoders)
-{
-    decoders = this;
-}
 
 Core::ResourceLifetimeResourceType AssetLoadService::BuiltinLifetime(std::type_index cppType, Core::ArtifactType type)
 {
-    for (const auto* item = decoders; item; item = item->next)
-        if (item->cppType == cppType && item->type == type)
-            return item->lifetime;
-    return Core::ResourceLifetimeResourceType::GenericAsset;
+    const auto* view = ArtifactCodec::Find(type, cppType);
+    return view ? view->lifetime : Core::ResourceLifetimeResourceType::GenericAsset;
 }
 
 std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::FindBuiltinLoader(
     std::type_index cppType, Core::ArtifactType type, std::string_view identity, AssetLoadService* service,
     const PathNamePersistentManager* player)
 {
-    for (const auto* item = decoders; item; item = item->next)
-    {
-        if (item->cppType != cppType || item->type != type)
-            continue;
-        ResourceLoaderRegistration result;
-        result.cppType = cppType;
-        result.artifactType = type;
-        result.lifetimeType = item->lifetime;
-        result.runtimeTypeToken = item->typeToken;
-        result.codecId = Core::ArtifactSchemaName(type);
-        result.loaderId = result.codecId;
-        if (item->descriptorType != Core::AssetType::Unknown)
-        {
-            const auto* descriptor = Core::FindAssetTypeDescriptor(item->descriptorType);
-            if (!descriptor)
-                return std::nullopt;
-            const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(), [type](const auto& candidate)
-                                            { return candidate.artifactType == type; });
-            if (route == descriptor->artifactRoutes.end())
-                return std::nullopt;
-            result.loaderId = route->loaderId;
-            result.codecId = route->codecId;
-        }
-        if (identity != (player ? result.codecId : result.loaderId))
-            return std::nullopt;
-        result.decode = [item, service, player](const LoadedArtifact& artifact, AssetLoadError& error)
-        { return item->decode(artifact, error, service, player); };
-        return result;
-    }
-    return std::nullopt;
+    const auto* view = ArtifactCodec::Find(type, cppType);
+    if (!view || identity.empty())
+        return std::nullopt;
+    const auto& types = Core::AssetTypeRegistry::Get();
+    const auto* route = player ? types.FindRoute(type, {}, identity) : types.FindRoute(type, identity);
+    if (!route)
+        return std::nullopt;
+    ResourceLoaderRegistration result;
+    result.cppType = cppType;
+    result.artifactType = type;
+    result.lifetimeType = view->lifetime;
+    result.runtimeTypeToken = view->typeToken;
+    result.codecId = route->codecId;
+    result.loaderId = route->loaderId;
+    result.decode = [view, service, player](const LoadedArtifact& artifact, AssetLoadError& error)
+    { return view->decode(artifact, error, service, player); };
+    return result;
 }
 
 AssetLoadService::AssetLoadService(
@@ -1228,21 +1234,12 @@ bool AssetLoadService::Register(
             *error = MakeError(AssetLoadErrorCode::CodecUnavailable, "Invalid typed runtime asset loader.");
         return false;
     }
-    // The descriptor route is the single truth for loader/codec identity:
-    // when a route exists for this loader, its codec must match.
-    for (const auto* descriptor : NLS::Core::AssetTypeRegistry::Get().All())
+    const auto* declared = Core::AssetTypeRegistry::Get().FindRoute(registration.artifactType, registration.loaderId);
+    if (declared && declared->codecId != registration.codecId)
     {
-        for (const auto& route : descriptor->artifactRoutes)
-        {
-            if (route.artifactType == registration.artifactType && route.loaderId == registration.loaderId &&
-                !route.codecId.empty() && !registration.codecId.empty() && route.codecId != registration.codecId)
-            {
-                if (error != nullptr)
-                    *error = MakeError(AssetLoadErrorCode::CodecUnavailable,
-                        "Typed runtime asset loader codec does not match its descriptor route.");
-                return false;
-            }
-        }
+        if (error)
+            *error = MakeError(AssetLoadErrorCode::CodecUnavailable, "Typed runtime asset loader codec does not match its descriptor route.");
+        return false;
     }
     std::lock_guard lock(m_resourceMutex);
     if (m_closed)
@@ -1304,13 +1301,8 @@ std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::Fi
     const auto* descriptor = Core::AssetTypeRegistry::Get().FindDefinition(definitionTypeKey);
     if (!descriptor)
         return std::nullopt;
-    const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(),
-        [artifactType, loaderId](const auto& candidate)
-        {
-            return candidate.structuredPayload && candidate.artifactType == artifactType &&
-                candidate.loaderId == loaderId;
-        });
-    if (route == descriptor->artifactRoutes.end())
+    const auto* route = descriptor->FindRoute(artifactType, loaderId);
+    if (!route || !route->structuredPayload)
         return std::nullopt;
 
     ResourceLoaderRegistration registration;
@@ -1348,13 +1340,10 @@ std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::Fi
     const auto* descriptor = Core::AssetTypeRegistry::Get().FindDefinition(definitionTypeKey);
     if (!descriptor)
         return std::nullopt;
-    const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(),
-        [artifactType, loaderId](const auto& candidate)
-        {
-            return candidate.artifactType == artifactType && candidate.loaderId == loaderId;
-        });
-    if (route == descriptor->artifactRoutes.end())
+    const auto* route = descriptor->FindRoute(artifactType, loaderId);
+    if (!route)
         return std::nullopt;
+
     ResourceLoaderRegistration registration;
     registration.artifactType = route->artifactType;
     registration.loaderId = route->loaderId;

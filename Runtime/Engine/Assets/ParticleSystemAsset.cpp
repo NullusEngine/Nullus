@@ -7,7 +7,32 @@ namespace NLS::Engine
 {
 namespace
 {
-const auto kVfxSystemDecoder = AssetDecoder::Declare<ParticleSystemAsset, ReloadAsset<ParticleSystemAsset>>(Core::ArtifactType::VfxSystem);
+void TransferVfx(Core::SerializedFile& file, const PlayerTransferContext& context)
+{
+    VFX::CompiledSystem system;
+    std::string error;
+    if (!VFX::DeserializeCompiledSystem({reinterpret_cast<const char*>(file.payload.data()), file.payload.size()}, system, error))
+        throw std::invalid_argument(error);
+    if (system.packaged)
+        throw std::invalid_argument("Expected a development VFX program.");
+    for (auto& emitter : system.asset.emitters)
+    {
+        VFX::VisitRendererReferences(emitter, [&](VFX::AssetReference& reference, bool active)
+                                     {
+            if (!active)
+                reference = {};
+            if (reference.Empty())
+                return;
+            const auto target = context.reference({reference.guid, {}, {}, reference.localId});
+            reference = {{}, target.localId, target.path}; });
+    }
+    system.packaged = true;
+    const auto bytes = VFX::SerializeCompiledSystem(system, false);
+    file.payload.assign(bytes.begin(), bytes.end());
+    file.metadata.objects.clear();
+}
+
+const ArtifactCodec kVfxSystemCodec{{Core::ArtifactType::VfxSystem}, {AssetDecoder::Declare<ParticleSystemAsset, ReloadAsset<ParticleSystemAsset>>()}, {TransferVfx}};
 } // namespace
 
 bool ParticleSystemAsset::Reload(const LoadedArtifact& artifact, std::string hash, std::string& error)

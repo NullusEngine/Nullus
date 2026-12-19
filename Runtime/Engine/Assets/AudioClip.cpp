@@ -6,7 +6,20 @@ namespace NLS::Engine
 {
 namespace
 {
-const auto kAudioDecoder = AssetDecoder::Declare<AudioClip, ReloadAsset<AudioClip>>(Core::ArtifactType::Audio);
+void TransferAudio(Core::SerializedFile& file, const PlayerTransferContext&)
+{
+    if (file.metadata.objects.size() > 1u)
+    {
+        const auto stream = Core::EncodedAudioBytes(file);
+        if (stream.empty())
+            throw std::invalid_argument("Invalid audio object table.");
+        file.payload.resize(stream.size());
+        file.metadata.types.resize(1u);
+    }
+    file.metadata.objects.clear();
+}
+
+const ArtifactCodec kAudioCodec{{Core::ArtifactType::Audio}, {AssetDecoder::Declare<AudioClip, ReloadAsset<AudioClip>>()}, {TransferAudio}};
 } // namespace
 
 bool AudioClip::Reload(const LoadedArtifact& artifact,std::string hash,std::string& error)

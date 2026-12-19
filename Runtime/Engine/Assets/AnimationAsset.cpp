@@ -7,11 +7,9 @@ namespace NLS::Engine
 {
 namespace
 {
-const auto kAnimationGraphDecoder = AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>(Core::ArtifactType::AnimationGraph);
-const auto kAnimationClipDecoder = AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>(Core::ArtifactType::AnimationClip);
-const auto kSkeletonDecoder = AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>(Core::ArtifactType::Skeleton);
-const auto kSkinDecoder = AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>(Core::ArtifactType::Skin);
-const auto kSkeletalMeshDecoder = AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>(Core::ArtifactType::SkeletalMesh);
+const ArtifactCodec kAnimationCodec{
+    {Core::ArtifactType::AnimationGraph, Core::ArtifactType::AnimationClip, Core::ArtifactType::Skeleton, Core::ArtifactType::Skin, Core::ArtifactType::SkeletalMesh},
+    {AssetDecoder::Declare<AnimationAsset, ReloadAsset<AnimationAsset>>()}};
 } // namespace
 
 bool AnimationAsset::Reload(const LoadedArtifact& artifact,Core::ArtifactType type,std::string hash,std::string& error)

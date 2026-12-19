@@ -1,7 +1,7 @@
 #include "BuildDependencyCollector.h"
 
 #include "Assets/ArtifactReader.h"
-#include "PlayerArtifactTransfer.h"
+#include "Engine/Assets/PlayerArtifactTransfer.h"
 
 #include <algorithm>
 #include <fstream>
@@ -15,6 +15,7 @@ namespace NLS::Build
 {
 namespace
 {
+using Engine::GetPlayerArtifactTransfer;
 using Engine::RuntimeAssetManifestEntry;
 using Engine::RuntimeAssetRef;
 using Engine::RuntimeAssetRefHash;

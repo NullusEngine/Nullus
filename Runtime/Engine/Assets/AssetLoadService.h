@@ -658,6 +658,8 @@ std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::Re
     Core::ArtifactType artifactType, std::string_view loaderId, AssetLoadService* service,
     const PathNamePersistentManager* player)
 {
+    if (loaderId.empty())
+        return std::nullopt;
     const auto cppType = std::type_index(typeid(T));
     auto registration = service ? service->FindResourceLoader(cppType, artifactType, loaderId) : std::nullopt;
     if (!registration)
@@ -671,9 +673,8 @@ std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::Re
             descriptor = Core::AssetTypeRegistry::Get().FindDefinition(meta::GetStaticTypeKey<typename T::AssetDefinition>());
         if (!descriptor)
             return std::nullopt;
-        const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(), [&](const auto& candidate)
-                                        { return candidate.artifactType == artifactType && candidate.codecId == loaderId; });
-        if (route == descriptor->artifactRoutes.end())
+        const auto* route = descriptor->FindRoute(artifactType, {}, loaderId);
+        if (!route)
             return std::nullopt;
         loaderId = route->loaderId;
     }

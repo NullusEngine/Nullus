@@ -1,3 +1,4 @@
+#include "Assets/PlayerArtifactTransfer.h"
 #include "Engine/Assets/RuntimeAssetDatabase.h"
 #include "Assets/GUIDPersistentManager.h"
 #include "Serialize/PathNamePersistentManager.h"
@@ -290,8 +291,7 @@ bool ShouldIncludeSiblingArtifactsForRoot(
     if (explicitRoot && root.subAssetKey == manifest.primarySubAssetKey)
         return true;
 
-    return rootArtifact.artifactType == NLS::Core::ArtifactType::Prefab ||
-        rootArtifact.artifactType == NLS::Core::ArtifactType::Model;
+    return rootArtifact.artifactType > Core::ArtifactType::Unknown && rootArtifact.artifactType < Core::ArtifactType::Count && GetPlayerArtifactTransfer(rootArtifact.artifactType).includeSiblings;
 }
 }
 

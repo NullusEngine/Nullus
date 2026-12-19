@@ -3,11 +3,13 @@
 #include "Assets/SerializedFile.h"
 #include "Assets/AssetReference.h"
 #include "Engine/Serialize/PersistentManager.h"
+#include "EngineDef.h"
 
 #include <functional>
 #include <string>
+#include <string_view>
 
-namespace NLS::Build
+namespace NLS::Engine
 {
 /// @brief Resolves references against the current player publication during one payload conversion.
 struct PlayerTransferContext
@@ -21,7 +23,12 @@ struct PlayerTransferContext
 /// @brief Describes the file layout and conversion required by an artifact type.
 struct PlayerArtifactTransfer
 {
-    void (*rewrite)(Core::SerializedFile&, const PlayerTransferContext&);
+    /// @brief Rewrites references in a structured payload and discards editor object offsets.
+    /// @param file Serialized file to convert.
+    /// @param context Reference resolvers for the current output.
+    static void TransferFields(Core::SerializedFile& file, const PlayerTransferContext& context);
+
+    void (*rewrite)(Core::SerializedFile&, const PlayerTransferContext&) = TransferFields;
     bool level = false;
     bool includeSiblings = false;
     bool prefab = false;
@@ -32,5 +39,5 @@ struct PlayerArtifactTransfer
 /// @param type Validated artifact identity.
 /// @return Immutable transfer policy for this type.
 /// @throws std::invalid_argument For unknown or invalid artifact types.
-const PlayerArtifactTransfer& GetPlayerArtifactTransfer(Core::ArtifactType type);
-} // namespace NLS::Build
+NLS_ENGINE_API const PlayerArtifactTransfer& GetPlayerArtifactTransfer(Core::ArtifactType type);
+} // namespace NLS::Engine

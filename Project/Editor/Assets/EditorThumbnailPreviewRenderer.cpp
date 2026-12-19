@@ -100,7 +100,8 @@ constexpr size_t kThumbnailPreviewDeferredReadbackPersistenceCapacity = 8u;
 constexpr size_t kMaxStablePreviewMaterialCacheEntries = 256u;
 constexpr uint32_t kThumbnailPreviewMaterialTextureMaxDimension = 512u;
 constexpr size_t kThumbnailPreviewMaterialTextureMaxInFlight = 4u;
-constexpr size_t kThumbnailPreviewMaterialTextureCacheCapacity = 64u;
+constexpr size_t kThumbnailPreviewMaterialTextureCacheCapacity = 256u;
+constexpr size_t kThumbnailPreviewMaterialTextureCacheBytes = 64u * 1024u * 1024u;
 
 enum class PreviewReadbackStoreResult
 {
@@ -4387,6 +4388,7 @@ private:
         uint64_t requestId = 0u;
         NLS::Render::TextureArtifactData metadata;
         uint32_t mipCount = 0u;
+        size_t bytes = 0u;
     };
 
     struct PrefabPreviewSceneAssemblyState
@@ -4452,6 +4454,7 @@ private:
             }
             else
             {
+                m_thumbnailTextureBytes -= upload.bytes;
                 m_thumbnailTexturePaths.erase(path);
                 m_thumbnailTextureFallbackPaths.insert(path);
             }
@@ -4472,12 +4475,17 @@ private:
             return false;
 
         const auto bytes = request->ByteSize();
+        if (bytes > kThumbnailPreviewMaterialTextureCacheBytes - m_thumbnailTextureBytes)
+            return false;
+
         const auto requestId = NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(m_driver, std::move(*request));
         if (!requestId)
             return false;
 
         auto& upload = m_thumbnailTextureUploadRequests[path];
         upload.requestId = requestId;
+        upload.bytes = bytes;
+        m_thumbnailTextureBytes += bytes;
         upload.metadata.width = artifact.width;
         upload.metadata.height = artifact.height;
         upload.metadata.format = artifact.format;
@@ -4706,13 +4714,14 @@ private:
                 m_thumbnailTexturePaths.insert(genericPath);
                 continue;
             }
-            if (m_thumbnailTexturePaths.size() >=
-                kThumbnailPreviewMaterialTextureCacheCapacity)
+            if (m_thumbnailTexturePaths.size() >= kThumbnailPreviewMaterialTextureCacheCapacity || m_thumbnailTextureBytes >= kThumbnailPreviewMaterialTextureCacheBytes)
             {
                 m_thumbnailTextureFallbackPaths.insert(genericPath);
                 continue;
             }
 
+            if (textureManager.TryProbeAsyncArtifactLoad(path) == NLS::Core::TextureManager::AsyncArtifactLoadProbeResult::Pending)
+                continue;
             m_thumbnailTexturePaths.insert(genericPath);
             m_thumbnailTextureHeaderProbePaths.insert(genericPath);
         }
@@ -5580,7 +5589,8 @@ private:
                 // as texture-pending.  A material can be fully usable without
                 // any texture resource paths; putting it in this queue makes a
                 // budgeted pump report a false permanent Pending state.
-                EnsureThumbnailPreviewTexturePaths(*material);
+                if (allowNewResourceRequests)
+                    EnsureThumbnailPreviewTexturePaths(*material);
                 if (!material->GetTextureResourcePaths().empty())
                     state.materialsAwaitingTextures.push_back(path);
             }
@@ -5693,7 +5703,8 @@ private:
             if (material == nullptr)
                 continue;
 
-            EnsureThumbnailPreviewTexturePaths(*material);
+            if (allowNewResourceRequests)
+                EnsureThumbnailPreviewTexturePaths(*material);
             for (const auto& [_, texturePath] : material->GetTextureResourcePaths())
             {
                 if (!texturePath.empty())
@@ -6211,6 +6222,7 @@ private:
         if (found != m_stablePreviewMaterialCache.end())
         {
             found->second.lastUsed = ++m_stablePreviewMaterialCacheClock;
+            BindReducedPreviewTextures(*found->second.material, m_thumbnailTextureResources);
             return found->second.material;
         }
 
@@ -7830,6 +7842,8 @@ private:
         std::future<std::optional<NLS::Render::TextureArtifactData>>> m_thumbnailTextureFutures;
     std::unordered_map<std::string, ThumbnailPreviewTextureUpload>
         m_thumbnailTextureUploadRequests;
+    // Includes queued uploads. Preview material copies retain these textures for the renderer lifetime.
+    size_t m_thumbnailTextureBytes = 0u;
     ThumbnailTextureResources m_thumbnailTextureResources;
     std::vector<PreviewSnapshotCacheEntry> m_previewSnapshotCache;
     std::vector<PendingPrefabPreviewPreparation> m_pendingPrefabPreviewPreparations;

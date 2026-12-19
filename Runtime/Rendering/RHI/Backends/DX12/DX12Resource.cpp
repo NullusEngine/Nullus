@@ -374,8 +374,25 @@ namespace NLS::Render
 				size_t stagingBytes = 0u;
                 size_t stagingCapacity = 0u;
                 bool failed = false;
+                Microsoft::WRL::ComPtr<ID3D12Resource> mappedStaging;
+                void* mappedBytes = nullptr;
 
-                Microsoft::WRL::ComPtr<ID3D12Resource> TakeCompletedStaging() const
+                ~DX12InitialBufferUploadBatch()
+                {
+                    FinishWrites();
+                }
+
+                void FinishWrites()
+                {
+                    if (!mappedStaging)
+                        return;
+                    const D3D12_RANGE written{0u, stagingBytes};
+                    mappedStaging->Unmap(0u, &written);
+                    mappedStaging.Reset();
+                    mappedBytes = nullptr;
+                }
+
+                Microsoft::WRL::ComPtr<ID3D12Resource> TakeCompletedStaging()
                 {
                     for (const auto& state : FindPendingDeviceUploads(device))
                     {
@@ -399,6 +416,12 @@ namespace NLS::Render
                             auto completed = std::move(*best);
                             state->uploads.erase(best);
                             lock.unlock();
+                            // The same fence protects the staging bytes and the command allocator.
+                            if (completed.allocator && completed.commandList && SUCCEEDED(completed.allocator->Reset()) && SUCCEEDED(completed.commandList->Reset(completed.allocator.Get(), nullptr)))
+                            {
+                                allocator = std::move(completed.allocator);
+                                commandList = std::move(completed.commandList);
+                            }
                             return std::move(completed.staging.front());
                         }
                     }
@@ -1290,17 +1313,30 @@ namespace NLS::Render
                 uploadRequest.dataSize);
 
             const auto cpuCopyBegin = std::chrono::steady_clock::now();
-            void* mappedData = nullptr;
-            const D3D12_RANGE readRange{};
-            const HRESULT mapResult = uploadBuffer->Map(0, &readRange, &mappedData);
-            if (FAILED(mapResult) || mappedData == nullptr)
+            void* mappedData = sharedStaging ? batch->mappedBytes : nullptr;
+            if (!mappedData)
             {
-                NLS_LOG_ERROR("UploadInitialBufferData: failed to map upload buffer for \"" + debugName + "\" hr=" + std::to_string(mapResult));
-                return false;
+                const D3D12_RANGE readRange{};
+                const HRESULT mapResult = uploadBuffer->Map(0, &readRange, &mappedData);
+                if (FAILED(mapResult) || mappedData == nullptr)
+                {
+                    if (batch)
+                        batch->failed = true;
+                    NLS_LOG_ERROR("UploadInitialBufferData: failed to map upload buffer for \"" + debugName + "\" hr=" + std::to_string(mapResult));
+                    return false;
+                }
+                if (sharedStaging)
+                {
+                    batch->mappedBytes = mappedData;
+                    batch->mappedStaging = uploadBuffer;
+                }
             }
             std::memcpy(static_cast<uint8_t*>(mappedData) + uploadOffset, uploadRequest.data, uploadRequest.dataSize);
-            const D3D12_RANGE writeRange{uploadOffset, uploadOffset + uploadRequest.dataSize};
-            uploadBuffer->Unmap(0, &writeRange);
+            if (!sharedStaging)
+            {
+                const D3D12_RANGE writeRange{0u, uploadRequest.dataSize};
+                uploadBuffer->Unmap(0, &writeRange);
+            }
             RecordInitialUploadTelemetry(
                 NLS::Core::ArtifactLoadTelemetryStage::GpuUploadCpuCopy,
                 cpuCopyBegin,
@@ -1498,12 +1534,13 @@ namespace NLS::Render
 	bool EndDX12InitialBufferUploadBatch()
 	{
 		auto batch = std::move(g_initialBufferUploadBatch);
-		if (!batch || batch->failed)
-			return false;
-		if (batch->staging.empty())
-			return true;
-		if (FAILED(batch->commandList->Close()))
-			return false;
+        if (!batch || batch->failed)
+            return false;
+        batch->FinishWrites();
+        if (batch->staging.empty())
+            return true;
+        if (FAILED(batch->commandList->Close()))
+            return false;
 		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
 		if (FAILED(batch->device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
 			return false;

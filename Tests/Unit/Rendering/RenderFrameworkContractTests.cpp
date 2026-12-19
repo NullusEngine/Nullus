@@ -17,6 +17,9 @@
 #include <string_view>
 #include <vector>
 
+#include "Core/ResourceManagement/TextureManager.h"
+#include "Rendering/Assets/TextureArtifact.h"
+#include "Rendering/ResourceManagement/ArtifactRequestPaths.h"
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Context/DriverInternal.h"
@@ -1812,6 +1815,90 @@ TEST(RenderFrameworkContractTests, TextureRuntimeUploadBatchesAndPublishesAfterC
     ASSERT_NE(completed, impl->completedTextureRuntimeUploads.end());
     EXPECT_TRUE(completed->second.success);
     EXPECT_NE(completed->second.texture, nullptr);
+}
+
+TEST(RenderFrameworkContractTests, TexturePreviewOnlySkipsHeaderForTheCurrentProjectArtifact)
+{
+    struct ProjectPaths
+    {
+        static std::string ResolveResourcePath(const std::string& path)
+        {
+            return (std::filesystem::current_path() / "project" / path).generic_string();
+        }
+    };
+    constexpr auto normalize = [](const std::string& path)
+    {
+        return std::filesystem::path(path).lexically_normal().generic_string();
+    };
+    using Paths = NLS::Render::ArtifactRequestPaths<ProjectPaths, normalize>;
+    const std::string key = "Library/Artifacts/ab/ab" + std::string(62u, '0');
+    const auto absolute = ProjectPaths::ResolveResourcePath(key);
+    const auto other = (std::filesystem::current_path() / "other" / key).generic_string();
+    EXPECT_TRUE(Paths::IsPreviewArtifact(key));
+    EXPECT_TRUE(Paths::IsPreviewArtifact(absolute));
+    EXPECT_FALSE(Paths::IsPreviewArtifact(other));
+    EXPECT_FALSE(Paths::IsPreviewArtifact(absolute + ".meta"));
+    EXPECT_FALSE(Paths::IsPreviewArtifact(ProjectPaths::ResolveResourcePath("Library/Artifacts/ab/invalid")));
+
+    const std::unordered_set<std::string> requested{key};
+    const Paths paths(requested);
+    EXPECT_TRUE(paths.Contains(absolute, absolute));
+    EXPECT_FALSE(paths.Contains(other, other));
+}
+
+TEST(RenderFrameworkContractTests, TexturePumpRetiresOnlyRequestedUploadsWithinTheCallerBudget)
+{
+    using namespace NLS::Render;
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    ScopedLocatedDriver locatedDriver(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    ASSERT_NE(impl, nullptr);
+    impl->explicitDevice = std::make_shared<ContractDevice>();
+    impl->threadedWorkersRunning = true;
+    ASSERT_TRUE(DriverRendererAccess::IsThreadedRenderingEnabled(driver));
+
+    NLS::Core::TextureManager manager;
+    TextureArtifactData artifact;
+    artifact.width = artifact.height = 1u;
+    artifact.format = TextureFormat::RGBA8;
+    artifact.mips.push_back({0u, 1u, 1u, 4u, 4u, {20u, 40u, 80u, 255u}});
+    const std::string first = "Library/Artifacts/preview/first";
+    const std::string second = "Library/Artifacts/preview/second";
+    ASSERT_TRUE(manager.SubmitPreparedArtifact(first, artifact));
+    ASSERT_TRUE(manager.SubmitPreparedArtifact(second, artifact));
+    manager.PumpAsyncLoadsForPaths({first, second}, 2u);
+    ASSERT_EQ(impl->pendingTextureRuntimeUploads.size(), 2u);
+
+    ContractCommandBuffer commandBuffer;
+    auto context = std::make_shared<ContractUploadContext>();
+    context->nextBatchSubmission.accepted = true;
+    context->nextBatchSubmission.acceptedTextureUploads = 2u;
+    context->nextBatchSubmission.completion = std::make_shared<ContractCompletionToken>(
+        RHICompletionStatus{RHICompletionStatusCode::Success, {}});
+    RHIFrameContext frame;
+    frame.uploadContext = context;
+    frame.frameFence = std::make_shared<ContractFence>();
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commandBuffer), 2u);
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commandBuffer), 0u);
+    ASSERT_EQ(impl->completedTextureRuntimeUploads.size(), 2u);
+
+    manager.PumpAsyncLoadsForPaths({first}, 0u);
+    manager.PumpAsyncLoadsForPaths({second}, 1u, []
+                                   { return true; });
+    EXPECT_EQ(impl->completedTextureRuntimeUploads.size(), 2u);
+    manager.PumpAsyncLoadsForPaths({second}, 2u);
+    EXPECT_TRUE(manager.IsAsyncArtifactLoadPending(first));
+    EXPECT_FALSE(manager.IsAsyncArtifactLoadPending(second));
+    EXPECT_TRUE(manager.IsResourceRegistered(second));
+    EXPECT_EQ(impl->completedTextureRuntimeUploads.size(), 1u);
+
+    manager.PumpAsyncLoadsForPaths({first}, 1u, []
+                                   { return true; },
+                                   true);
+    EXPECT_TRUE(manager.IsResourceRegistered(first));
+    EXPECT_TRUE(impl->completedTextureRuntimeUploads.empty());
+    manager.UnloadResources();
 }
 
 TEST(RenderFrameworkContractTests, MeshRuntimeUploadRhiPumpDefersGpuMeshMaterialization)

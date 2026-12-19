@@ -1,4 +1,5 @@
 #include "Core/ResourceManagement/TextureManager.h"
+#include "ArtifactRequestPaths.h"
 #include "TextureArtifactUpload.h"
 #include <Debug/Logger.h>
 #include "Assets/ArtifactManifest.h"
@@ -117,12 +118,6 @@ std::function<void()> g_afterTextureUploadRequestedForTesting;
 	constexpr size_t kMaxQueuedAsyncTextureArtifactRequests = 256u;
 	constexpr size_t kMaxTotalAsyncTextureArtifactRequests = 512u;
 
-struct TrackedTextureArtifactPaths
-{
-	std::unordered_set<std::string> sourcePaths;
-	std::unordered_set<std::string> normalizedRealPaths;
-};
-
 ETextureFilteringMode ParseTextureFilteringMode(int value)
 {
 	switch (value)
@@ -217,11 +212,17 @@ std::string NormalizeResolvedArtifactPath(std::string path)
 	}
 }
 
+using TrackedTextureArtifactPaths = NLS::Render::ArtifactRequestPaths<NLS::Core::TextureManager, NormalizeResolvedArtifactPath>;
+
 bool ArtifactPathMatchesResolvedPath(
 	const std::string& candidateRealPath,
 	const std::string& targetRealPath)
 {
-	return NormalizeResolvedArtifactPath(candidateRealPath) == NormalizeResolvedArtifactPath(targetRealPath);
+    if (candidateRealPath == targetRealPath)
+        return true;
+    if (NLS::Render::HaveDistinctArtifactFilenames(candidateRealPath, targetRealPath))
+        return false;
+    return NormalizeResolvedArtifactPath(candidateRealPath) == NormalizeResolvedArtifactPath(targetRealPath);
 }
 }
 
@@ -234,16 +235,14 @@ std::string TextureManager::ResolveResourcePath(const std::string& path)
 
 namespace
 {
-bool TextureRequestMatchesAnyTrackedPath(
-	const AsyncTextureArtifactRequest& request,
-	const TrackedTextureArtifactPaths& paths);
-
 auto FindAsyncTextureRequestByEquivalentArtifactPath(
     std::unordered_map<AsyncTextureArtifactStateKey, AsyncTextureArtifactRequest, AsyncTextureArtifactStateKeyHash>& requests,
     const TextureManager& manager,
     const std::string& path,
     const std::string& realPath)
 {
+    if (auto exact = requests.find({&manager, path}); exact != requests.end())
+        return exact;
     return std::find_if(
         requests.begin(),
         requests.end(),
@@ -261,17 +260,19 @@ auto FindCompletingTextureRequestByEquivalentArtifactPath(
 	const std::string& path,
 	const std::string& realPath)
 {
-	return std::find_if(
-		requests.begin(),
-		requests.end(),
-		[&manager, &path, &realPath](const auto& entry)
-		{
-			const auto* request = entry.second;
-			return request != nullptr &&
+    if (auto exact = requests.find({&manager, path}); exact != requests.end())
+        return exact;
+    return std::find_if(
+        requests.begin(),
+        requests.end(),
+        [&manager, &path, &realPath](const auto& entry)
+        {
+            const auto* request = entry.second;
+            return request != nullptr &&
 				request->owner == &manager &&
 				(entry.first.path == path ||
 				 ArtifactPathMatchesResolvedPath(request->realPath, realPath));
-		});
+        });
 }
 
 auto FindFailedTextureLoadByEquivalentArtifactPath(
@@ -280,15 +281,15 @@ auto FindFailedTextureLoadByEquivalentArtifactPath(
 	const std::string& path,
 	const std::string& realPath)
 {
-	return std::find_if(
-		failures.begin(),
-		failures.end(),
-		[&manager, &path, &realPath](const auto& entry)
-		{
-			return entry.second.owner == &manager &&
-				(entry.first.path == path ||
-				 ArtifactPathMatchesResolvedPath(entry.second.realPath, realPath));
-		});
+    if (auto exact = failures.find({&manager, path}); exact != failures.end())
+        return exact;
+    return std::find_if(
+        failures.begin(),
+        failures.end(),
+        [&manager, &path, &realPath](const auto& entry)
+        {
+            return entry.second.owner == &manager && (entry.first.path == path || ArtifactPathMatchesResolvedPath(entry.second.realPath, realPath));
+        });
 }
 
 void EraseCancelledTextureArtifactByEquivalentPath(
@@ -552,8 +553,7 @@ void PromoteQueuedTextureArtifactLoads(
             {
                 if (entry.second.owner != &manager || entry.second.HasStarted())
                     return false;
-				return entry.second.previewPriority &&
-					(paths == nullptr || TextureRequestMatchesAnyTrackedPath(entry.second, *paths));
+                return entry.second.previewPriority && (paths == nullptr || paths->Contains(entry.second.path, entry.second.realPath));
             });
         if (found == g_asyncTextureRequests.end())
 		{
@@ -566,7 +566,7 @@ void PromoteQueuedTextureArtifactLoads(
                 {
                     if (entry.second.owner != &manager || entry.second.HasStarted())
                         return false;
-					return paths == nullptr || TextureRequestMatchesAnyTrackedPath(entry.second, *paths);
+                    return paths == nullptr || paths->Contains(entry.second.path, entry.second.realPath);
                 });
         }
 		if (found == g_asyncTextureRequests.end())
@@ -1319,7 +1319,7 @@ TextureManager::TryRequestAsyncArtifactInternal(
 		return result;
 
     const auto cached = TryGetArtifactResource(path);
-    const bool trustedPreviewArtifactPath = previewPriority && NLS::Core::IsContentStorageArtifactPath(path);
+    const bool trustedPreviewArtifactPath = previewPriority && TrackedTextureArtifactPaths::IsPreviewArtifact(path);
     // A stale alias index must not stall a content-addressed preview. Completion
     // checks the resolved resource again before publishing the upload.
     if (!cached && !trustedPreviewArtifactPath)
@@ -1530,10 +1530,9 @@ Texture2D* TextureManager::RequestAsyncArtifactInternal(
 	// Thumbnail preparation already resolved content-addressed artifact paths.
 	// Avoid a duplicate payload-header read on the UI thread; the asynchronous
 	// decoder still validates the artifact before publishing the texture.
-	const bool trustedPreviewArtifactPath = previewPriority &&
-		NLS::Core::IsContentStorageArtifactPath(path);
-	if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
-		return nullptr;
+        const bool trustedPreviewArtifactPath = previewPriority && TrackedTextureArtifactPaths::IsPreviewArtifact(path);
+        if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
+            return nullptr;
 
 		const auto writeTime = TryGetLastWriteTime(realPath);
 		const auto runtimeSignature = CurrentTextureRuntimeSignature();
@@ -1757,31 +1756,6 @@ bool TextureManager::IsAsyncArtifactLoadFailed(const std::string& path) const
 
 namespace
 {
-bool TextureRequestMatchesAnyTrackedPath(
-	const AsyncTextureArtifactRequest& request,
-	const TrackedTextureArtifactPaths& paths)
-{
-	if (paths.sourcePaths.find(request.path) != paths.sourcePaths.end())
-		return true;
-	const auto normalizedRequestPath = NormalizeResolvedArtifactPath(request.realPath);
-	return !normalizedRequestPath.empty() &&
-		paths.normalizedRealPaths.find(normalizedRequestPath) != paths.normalizedRealPaths.end();
-}
-
-TrackedTextureArtifactPaths BuildTrackedTextureArtifactPaths(const std::unordered_set<std::string>& paths)
-{
-	TrackedTextureArtifactPaths tracked;
-	tracked.sourcePaths = paths;
-	tracked.normalizedRealPaths.reserve(paths.size());
-	for (const auto& path : paths)
-	{
-		const auto normalized = NormalizeResolvedArtifactPath(TextureManager::ResolveResourcePath(path));
-		if (!normalized.empty())
-			tracked.normalizedRealPaths.insert(normalized);
-	}
-	return tracked;
-}
-
 void PumpAsyncTextureArtifactLoads(
 	TextureManager& manager,
 	const size_t maxCompletions,
@@ -1807,18 +1781,20 @@ void PumpAsyncTextureArtifactLoads(
 			std::lock_guard lock(g_asyncTextureMutex);
 			for (const auto& [key, activeRequest] : g_asyncTextureRequests)
 			{
-				if (activeRequest.owner == &manager && activeRequest.runtimeUploadRequestId != 0u)
-					runtimeUploadKeys.push_back(key);
-			}
-		}
+                if (activeRequest.owner == &manager && activeRequest.runtimeUploadRequestId != 0u && (!paths || paths->Contains(activeRequest.path, activeRequest.realPath)))
+                    runtimeUploadKeys.push_back(key);
+            }
+        }
 
-		for (const auto& key : runtimeUploadKeys)
+        for (const auto& key : runtimeUploadKeys)
 		{
-			AsyncTextureArtifactRequest activeRequest;
-			{
-				std::lock_guard lock(g_asyncTextureMutex);
-				const auto found = g_asyncTextureRequests.find(key);
-				if (found == g_asyncTextureRequests.end() ||
+            if (completedCount >= maxCompletions || (!allowReadyCompletionAfterStop && shouldStop && shouldStop()))
+                return;
+            AsyncTextureArtifactRequest activeRequest;
+            {
+                std::lock_guard lock(g_asyncTextureMutex);
+                const auto found = g_asyncTextureRequests.find(key);
+                if (found == g_asyncTextureRequests.end() ||
 					found->second.runtimeUploadRequestId == 0u || found->second.uploadProbeInProgress)
 				{
 					continue;
@@ -1835,13 +1811,13 @@ void PumpAsyncTextureArtifactLoads(
                 activeRequest.runtimeMipCount = found->second.runtimeMipCount;
                 found->second.uploadProbeInProgress = true;
 				++g_activeTextureUploadProbes[&manager];
-			}
-			TextureUploadProbeScope probeScope(manager);
+            }
+            TextureUploadProbeScope probeScope(manager);
 
-			auto uploadResult = NLS::Render::DriverResourceAccess::ConsumeTextureRuntimeUploadResult(
-				*driver,
-				activeRequest.runtimeUploadRequestId);
-			if (!uploadResult.ready)
+            auto uploadResult = NLS::Render::DriverResourceAccess::ConsumeTextureRuntimeUploadResult(
+                *driver,
+                activeRequest.runtimeUploadRequestId);
+            if (!uploadResult.ready)
 			{
 				bool cancelOrphanedUpload = false;
 				{
@@ -1941,7 +1917,7 @@ void PumpAsyncTextureArtifactLoads(
                     {
                         if (entry.second.owner != &manager)
                             return false;
-                        if (paths != nullptr && !TextureRequestMatchesAnyTrackedPath(entry.second, *paths))
+                        if (paths != nullptr && !paths->Contains(entry.second.path, entry.second.realPath))
                             return false;
                         return entry.second.runtimeUploadRequestId == 0u && entry.second.future.valid() && entry.second.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 				});
@@ -2189,13 +2165,13 @@ void TextureManager::PumpAsyncLoadsForPaths(
 {
 	if (paths.empty())
 		return;
-	const auto trackedPaths = BuildTrackedTextureArtifactPaths(paths);
-	PumpAsyncTextureArtifactLoads(
-		*this,
-		maxCompletions,
-		&trackedPaths,
-		shouldStop,
-		allowReadyCompletionAfterStop);
+    const TrackedTextureArtifactPaths trackedPaths(paths);
+    PumpAsyncTextureArtifactLoads(
+        *this,
+        maxCompletions,
+        &trackedPaths,
+        shouldStop,
+        allowReadyCompletionAfterStop);
 }
 
 AsyncArtifactRequestDiagnostics TextureManager::GetAsyncArtifactRequestDiagnostics()

@@ -2447,7 +2447,7 @@ void PrewarmRendererResourceMaterialArtifacts(
         const auto& materialPath = state.materialPrewarmPaths[pathIndex];
         if (state.materialLoadsByPath.contains(materialPath) && materialManager.IsAsyncArtifactLoadPending(materialPath))
             continue;
-        const auto result = state.ownerKind == ResourceLifetimeOwnerKind::AsyncPrewarm ? materialManager.TryRequestAsyncArtifactForPreview(materialPath, false) : materialManager.TryRequestAsyncArtifact(materialPath, false);
+        const auto result = !state.shareSceneLoadFrameBudget ? materialManager.TryRequestAsyncArtifactForPreview(materialPath, false) : materialManager.TryRequestAsyncArtifact(materialPath, false);
         if (!result)
         {
             state.nextMaterialPrewarmPath = pathIndex;
@@ -2572,7 +2572,7 @@ void PrewarmRendererResourceMaterialTextures(
             if (texturePath.empty() || state.textureLoadsByPath.contains(texturePath))
                 continue;
 
-            const auto result = state.ownerKind == ResourceLifetimeOwnerKind::AsyncPrewarm ? textureManager.TryRequestAsyncArtifactForPreview(texturePath, false) : textureManager.TryRequestAsyncArtifact(texturePath, false);
+            const auto result = !state.shareSceneLoadFrameBudget ? textureManager.TryRequestAsyncArtifactForPreview(texturePath, false) : textureManager.TryRequestAsyncArtifact(texturePath, false);
             if (!result)
                 return;
             if (result->pending)
@@ -4163,12 +4163,9 @@ void RunRendererResourceResolutionStep(
                     return false;
                 if (state->shareSceneLoadFrameBudget)
                     return frameBudgetExpired();
-                if (hasPendingMeshTasks)
-                    return true;
-                if (!frameBudgetExpired())
-                    return false;
                 const auto limit = state->streamingBudget.gpuUploadBudget;
-                return limit.count() > 0 && std::chrono::steady_clock::now() - textureStart >= limit;
+                const bool sliceExpired = limit.count() > 0 && std::chrono::steady_clock::now() - textureStart >= limit;
+                return sliceExpired || (hasPendingMeshTasks && frameBudgetExpired());
             };
             textureManager.PumpAsyncLoadsForPaths(
                 state->textureLoadsByPath,
@@ -4183,8 +4180,11 @@ void RunRendererResourceResolutionStep(
             materialManager.PumpAsyncLoadsForPaths(
                 state->materialLoadsByPath,
                 state->streamingBudget.materialPrewarmsPerFrame,
-                frameBudgetExpired,
-                true);
+                [&, first = true]() mutable
+                {
+                    return !std::exchange(first, false) && frameBudgetExpired();
+                },
+                state->shareSceneLoadFrameBudget);
         }
     }
 
@@ -4686,7 +4686,7 @@ void NLS::Editor::PrefabDragPrewarm::Advance(EditorActions& actions, const Unifi
     if (!expired())
         PrewarmRendererResourceMaterialArtifacts(reads, materialDeadline);
     if (!reads.textureLoadsByPath.empty() && !expired())
-        actions.GetContext().textureManager.PumpAsyncLoadsForPaths(reads.textureLoadsByPath, 1u, expired);
+        actions.GetContext().textureManager.PumpAsyncLoadsForPaths(reads.textureLoadsByPath, 4u, expired);
     if (std::chrono::steady_clock::now() < deadline)
         UploadDragPreviewMeshes(actions, reads);
 }

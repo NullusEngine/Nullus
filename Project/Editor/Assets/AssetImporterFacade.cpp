@@ -65,61 +65,6 @@ std::optional<ExternalObjectRemap> DeserializeRemap(
 
 }
 
-void AssetPostprocessContext::DeclareDependency(NLS::Core::AssetDependencyRecord dependency)
-{
-    dependencies.push_back(std::move(dependency));
-}
-
-void AssetPostprocessContext::EmitDiagnostic(std::string code, std::string message)
-{
-    diagnostics.push_back({std::move(code), std::move(message)});
-}
-
-void AssetPostprocessorRegistry::Register(AssetPostprocessor postprocessor)
-{
-    m_postprocessors.push_back(std::move(postprocessor));
-    std::sort(
-        m_postprocessors.begin(),
-        m_postprocessors.end(),
-        [](const AssetPostprocessor& lhs, const AssetPostprocessor& rhs)
-        {
-            if (lhs.order != rhs.order)
-                return lhs.order < rhs.order;
-            return lhs.name < rhs.name;
-        });
-}
-
-AssetPostprocessResult AssetPostprocessorRegistry::Run(const std::string& assetPath) const
-{
-    AssetPostprocessContext context;
-    context.assetPath = assetPath;
-
-    for (const auto& postprocessor : m_postprocessors)
-    {
-        if (postprocessor.preprocess)
-            postprocessor.preprocess(context);
-    }
-
-    for (const auto& postprocessor : m_postprocessors)
-    {
-        if (postprocessor.postprocess)
-            postprocessor.postprocess(context);
-    }
-
-    AssetPostprocessResult result;
-    result.dependencies = std::move(context.dependencies);
-    result.diagnostics = std::move(context.diagnostics);
-
-    for (const auto& postprocessor : m_postprocessors)
-    {
-        if (!result.versionToken.empty())
-            result.versionToken.push_back('|');
-        result.versionToken += postprocessor.name + ":" + std::to_string(postprocessor.version);
-    }
-
-    return result;
-}
-
 AssetImporterFacade::ScopedReimportInProgress::ScopedReimportInProgress(std::string assetPath)
     : m_assetPath(AssetImporterFacade::NormalizeTrackedAssetPath(assetPath))
 {

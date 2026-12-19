@@ -2768,29 +2768,6 @@ CookSummary AssetCompiler::CookAsset(
     return summary;
 }
 
-std::optional<std::string> AssetCompiler::FindUpToDatePrimaryArtifact(
-    const std::filesystem::path& artifactDatabasePath,
-    const AssetId assetId,
-    const std::string& targetPlatform)
-{
-    ImportedAssetDB database;
-    if (!database.Load(artifactDatabasePath))
-        return std::nullopt;
-    if (const auto manifest=database.BuildManifestForSource(assetId,targetPlatform); manifest && !IsPluginImporterManifestCurrent(*manifest)) return std::nullopt;
-    for (const auto* record : database.FindBySource(assetId))
-    {
-        if (record != nullptr &&
-            record->targetPlatform == targetPlatform &&
-            record->status == ArtifactRecordStatus::UpToDate &&
-            record->primarySubAssetKey == record->subAssetKey &&
-            !record->artifactPath.empty())
-        {
-            return record->artifactPath;
-        }
-    }
-    return std::nullopt;
-}
-
 CookSummary AssetCompiler::CookProject(const CookOptions& options)
 {
     std::vector<std::filesystem::path> assets;

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -86,32 +85,6 @@ bool ParseFloating(const std::string_view value, double& result)
     return true;
 }
 
-bool ParseSigned(const std::string_view value, int64_t& result)
-{
-    const auto trimmed = Trim(std::string(value));
-    if (trimmed.empty())
-        return false;
-    int64_t parsed = 0;
-    const auto [end, error] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), parsed);
-    if (error != std::errc {} || end != trimmed.data() + trimmed.size())
-        return false;
-    result = parsed;
-    return true;
-}
-
-bool ParseUnsigned(const std::string_view value, uint64_t& result)
-{
-    const auto trimmed = Trim(std::string(value));
-    if (trimmed.empty() || trimmed.front() == '-')
-        return false;
-    uint64_t parsed = 0;
-    const auto [end, error] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), parsed);
-    if (error != std::errc {} || end != trimmed.data() + trimmed.size())
-        return false;
-    result = parsed;
-    return true;
-}
-
 std::string FormatFloating(const double value)
 {
     std::ostringstream text;
@@ -126,18 +99,6 @@ std::string FormatFloating(const double value)
     return result;
 }
 
-std::string JoinTokens(const std::vector<std::string>& values)
-{
-    std::string result;
-    for (size_t index = 0u; index < values.size(); ++index)
-    {
-        if (index != 0u)
-            result.push_back(';');
-        result += values[index];
-    }
-    return result;
-}
-
 std::vector<std::string> SplitMetaKeys(const std::string_view value)
 {
     std::vector<std::string> result;
@@ -149,24 +110,6 @@ std::vector<std::string> SplitMetaKeys(const std::string_view value)
         auto token = Trim(std::string(value.substr(start, end - start)));
         if (!token.empty())
             result.push_back(std::move(token));
-        if (separator == std::string_view::npos)
-            break;
-        start = separator + 1u;
-    }
-    return result;
-}
-
-// Per-component splitting for multi-key composite values. Components never
-// contain ';' for the numeric types this schema uses.
-std::vector<std::string> SplitComponentValues(const std::string_view value)
-{
-    std::vector<std::string> result;
-    size_t start = 0u;
-    while (start <= value.size())
-    {
-        const auto separator = value.find(';', start);
-        const auto end = separator == std::string_view::npos ? value.size() : separator;
-        result.emplace_back(Trim(std::string(value.substr(start, end - start))));
         if (separator == std::string_view::npos)
             break;
         start = separator + 1u;
@@ -208,36 +151,6 @@ bool ReadFloatComponent(const std::string& text, float& result)
     if (!ParseFloating(text, parsed))
         return false;
     result = static_cast<float>(parsed);
-    return true;
-}
-
-template <typename TVector>
-bool ReadCompositeVector(
-    const std::vector<std::string>& texts,
-    const size_t componentCount,
-    TVector& result)
-{
-    if (componentCount != texts.size())
-        return false;
-    std::vector<float> values;
-    values.reserve(texts.size());
-    for (const auto& text : texts)
-    {
-        float component = 0.0f;
-        if (!ReadFloatComponent(text, component))
-            return false;
-        values.push_back(component);
-    }
-    if (values.size() > 0u) result.x = values[0];
-    if (values.size() > 1u) result.y = values[1];
-    if constexpr (requires(TVector& v) { v.z; })
-    {
-        if (values.size() > 2u) result.z = values[2];
-    }
-    if constexpr (requires(TVector& v) { v.w; })
-    {
-        if (values.size() > 3u) result.w = values[3];
-    }
     return true;
 }
 

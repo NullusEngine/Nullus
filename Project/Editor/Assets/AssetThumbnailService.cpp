@@ -2746,16 +2746,6 @@ std::optional<std::string> PopNextQueuedCacheKeyFrom(
     return cacheKey;
 }
 
-void RestoreDeferredCacheKeyToFront(
-    std::deque<std::string>& queue,
-    const std::string& cacheKey)
-{
-    queue.erase(
-        std::remove(queue.begin(), queue.end(), cacheKey),
-        queue.end());
-    queue.push_front(cacheKey);
-}
-
 void ConsumeThumbnailCacheWriteBudgetForFreshResult(
     ThumbnailGenerationBudget& budget,
     const bool consumeBudget)
@@ -2887,19 +2877,6 @@ bool AreThumbnailRequestsCoalescible(
             NormalizeEditorAssetPath(right.artifactPath);
     }
     return true;
-}
-
-bool HasThumbnailFreshnessInput(
-    const AssetThumbnailRequest& request,
-    const std::string& name)
-{
-    return std::any_of(
-        request.freshnessInputs.begin(),
-        request.freshnessInputs.end(),
-        [&name](const AssetThumbnailFreshnessInput& input)
-        {
-            return input.name == name;
-        });
 }
 
 void RemoveThumbnailFreshnessInputs(
@@ -3121,11 +3098,6 @@ const NLS::Core::ImportedArtifact* FindThumbnailArtifactForItem(
             return &artifact;
     }
     return nullptr;
-}
-
-bool HasExtension(const std::filesystem::path& path, const char* extension)
-{
-    return ToLowerAscii(path.extension().generic_string()) == extension;
 }
 
 bool IsNativeMeshArtifactPath(const std::filesystem::path& path)
@@ -3695,47 +3667,6 @@ void DrawLine(
     }
 }
 
-void FillTriangle(
-    RgbaCanvas& canvas,
-    const std::array<int, 2u>& p0,
-    const std::array<int, 2u>& p1,
-    const std::array<int, 2u>& p2,
-    const uint8_t r,
-    const uint8_t g,
-    const uint8_t b,
-    const uint8_t a)
-{
-    const auto edge = [](const std::array<int, 2u>& a, const std::array<int, 2u>& b, const int x, const int y)
-    {
-        return (x - a[0]) * (b[1] - a[1]) - (y - a[1]) * (b[0] - a[0]);
-    };
-
-    const int minX = std::max(0, std::min({p0[0], p1[0], p2[0]}));
-    const int maxX = std::min(static_cast<int>(canvas.width) - 1, std::max({p0[0], p1[0], p2[0]}));
-    const int minY = std::max(0, std::min({p0[1], p1[1], p2[1]}));
-    const int maxY = std::min(static_cast<int>(canvas.height) - 1, std::max({p0[1], p1[1], p2[1]}));
-    if (minX > maxX || minY > maxY)
-        return;
-
-    const auto area = edge(p0, p1, p2[0], p2[1]);
-    if (area == 0)
-        return;
-
-    for (int y = minY; y <= maxY; ++y)
-    {
-        for (int x = minX; x <= maxX; ++x)
-        {
-            const auto w0 = edge(p1, p2, x, y);
-            const auto w1 = edge(p2, p0, x, y);
-            const auto w2 = edge(p0, p1, x, y);
-            const bool insidePositive = w0 >= 0 && w1 >= 0 && w2 >= 0;
-            const bool insideNegative = w0 <= 0 && w1 <= 0 && w2 <= 0;
-            if (insidePositive || insideNegative)
-                PutPixel(canvas, x, y, r, g, b, a);
-        }
-    }
-}
-
 DownsampledThumbnail CanvasToThumbnail(RgbaCanvas canvas)
 {
     DownsampledThumbnail thumbnail;
@@ -4122,40 +4053,6 @@ std::optional<std::filesystem::path> ResolveTextureSamplePathFromMaterialPayload
             textureReference->textureKey);
     }
     return std::nullopt;
-}
-
-DownsampledThumbnail RenderTexturePathThumbnail(
-    const std::filesystem::path& texturePath,
-    const uint32_t requestedSize)
-{
-    if (IsNativeTextureArtifactPath(texturePath))
-    {
-        const auto artifact = NLS::Render::LoadTextureArtifactForSize(
-            texturePath, (std::max)(1u, requestedSize), NLS::Render::TextureMipSelection::Cover);
-        if (!artifact.has_value() ||
-            !IsRgba8TextureArtifactMipUsable(*artifact))
-        {
-            return {};
-        }
-
-        const auto& mip = artifact->mips.front();
-        return DownsampleRgba8ToThumbnail(
-            mip.PixelData(),
-            mip.width,
-            mip.height,
-            mip.rowPitch,
-            requestedSize);
-    }
-
-    NLS::Image sourceImage(texturePath.string(), false);
-    if (sourceImage.GetData() == nullptr ||
-        sourceImage.GetWidth() <= 0 ||
-        sourceImage.GetHeight() <= 0 ||
-        sourceImage.GetChannels() <= 0)
-    {
-        return {};
-    }
-    return DownsampleImageToThumbnail(sourceImage, requestedSize);
 }
 
 std::optional<ThumbnailTextureSampleData> LoadTextureSampleData(

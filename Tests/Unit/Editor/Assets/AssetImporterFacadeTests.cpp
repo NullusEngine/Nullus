@@ -987,63 +987,6 @@ NLS_LONG_RUNNING_TEST(AssetImporterFacadeIntegrationPerformanceTests, EditorImpo
     EXPECT_EQ(snapshot.remainingGpuMemoryBudgetBytes, 0u);
 }
 
-NLS_LONG_RUNNING_TEST(AssetImporterFacadeIntegrationPerformanceTests, AssetPostprocessorsRunInOrderDeclareDependenciesAndVersion)
-{
-    using namespace NLS::Core;
-    using namespace NLS::Editor;
-
-    AssetPostprocessorRegistry registry;
-    std::vector<std::string> callbacks;
-
-    registry.Register({
-        "late",
-        20,
-        7,
-        [&](AssetPostprocessContext& context)
-        {
-            callbacks.push_back("late-pre:" + context.assetPath);
-            context.DeclareDependency({AssetDependencyKind::PostprocessorVersion, "late", "7"});
-        },
-        [&](AssetPostprocessContext& context)
-        {
-            callbacks.push_back("late-post:" + context.assetPath);
-            context.EmitDiagnostic("late-post", "Late postprocessor ran.");
-        }
-    });
-
-    registry.Register({
-        "early",
-        -10,
-        3,
-        [&](AssetPostprocessContext& context)
-        {
-            callbacks.push_back("early-pre:" + context.assetPath);
-            context.DeclareDependency({AssetDependencyKind::RawPackageFile, "Packages/shared.asset", "sha256:pkg"});
-        },
-        [&](AssetPostprocessContext& context)
-        {
-            callbacks.push_back("early-post:" + context.assetPath);
-        }
-    });
-
-    auto result = registry.Run("Assets/Models/Hero.gltf");
-
-    EXPECT_EQ(
-        callbacks,
-        std::vector<std::string>({
-            "early-pre:Assets/Models/Hero.gltf",
-            "late-pre:Assets/Models/Hero.gltf",
-            "early-post:Assets/Models/Hero.gltf",
-            "late-post:Assets/Models/Hero.gltf"
-        }));
-    EXPECT_EQ(result.versionToken, "early:3|late:7");
-    ASSERT_EQ(result.dependencies.size(), 2u);
-    EXPECT_EQ(result.dependencies[0].kind, AssetDependencyKind::RawPackageFile);
-    EXPECT_EQ(result.dependencies[1].kind, AssetDependencyKind::PostprocessorVersion);
-    ASSERT_EQ(result.diagnostics.size(), 1u);
-    EXPECT_EQ(result.diagnostics[0].code, "late-post");
-}
-
 TEST(AssetImporterFacadeTests, InMemoryMetadataHonorsImportSettingsWithoutExternalBufferAccess)
 {
     using namespace NLS::Render;

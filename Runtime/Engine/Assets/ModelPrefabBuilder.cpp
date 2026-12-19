@@ -197,11 +197,6 @@ GeneratedModelPrefabBuildContext BuildGeneratedModelPrefabBuildContext(
     return context;
 }
 
-std::string SourceKeyOrName(const ImportedSceneNamedRecord& record)
-{
-    return record.sourceKey.empty() ? record.name : record.sourceKey;
-}
-
 NLS::Core::AssetId ResolveSubAssetId(
     const NLS::Core::ArtifactManifest& manifest,
     NLS::Core::AssetId fallbackAssetId,
@@ -266,21 +261,6 @@ ImportedSceneNode DisplayNodeForGeneratedRecord(
     if (singleRoot == &node && IsParserRootNode(node) && !scene.sceneKey.empty())
         displayNode.name = scene.sceneKey;
     return displayNode;
-}
-
-std::vector<const ImportedSceneNode*> CollectRootNodes(const ImportedScene& scene)
-{
-    std::unordered_set<std::string> nodeKeys;
-    for (const auto& node : scene.nodes)
-        nodeKeys.insert(node.sourceKey);
-
-    std::vector<const ImportedSceneNode*> roots;
-    for (const auto& node : scene.nodes)
-    {
-        if (node.parentKey.empty() || nodeKeys.find(node.parentKey) == nodeKeys.end())
-            roots.push_back(&node);
-    }
-    return roots;
 }
 
 PropertyValue MakeOwnedArray(const std::vector<ObjectId>& objectIds)

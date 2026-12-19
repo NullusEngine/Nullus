@@ -3,7 +3,6 @@
 #include "Assets/AssetDatabase.h"
 #include "Assets/AssetId.h"
 #include "Assets/ImportProgressTracker.h"
-#include "Core/AssetFileWatcher.h"
 #include "Engine/Assets/PrefabAsset.h"
 #include "Engine/Assets/RuntimeAssetDatabase.h"
 
@@ -163,31 +162,6 @@ std::vector<EditorMaterialViewportBinding> GetMaterialPreviewBindings(
 /// @return Unique source and sub-asset pairs.
 size_t GetGeneratedPrefabStateCount(std::span<const EditorAssetRoot> roots);
 } // namespace AssetDatabase
-
-enum class AssetRefreshReason
-{
-    ManualReimport,
-    DependencyChanged,
-    FileWatcherChanged
-};
-
-struct AssetRefreshRequest
-{
-    std::filesystem::path path;
-    AssetRefreshReason reason = AssetRefreshReason::ManualReimport;
-};
-
-class AssetRefreshScheduler
-{
-public:
-    void RequestRefresh(std::filesystem::path path, AssetRefreshReason reason);
-    void PollWatcher(NLS::Editor::AssetFileWatcher& watcher, const std::filesystem::path& root);
-    bool HasPendingRefresh() const;
-    std::vector<AssetRefreshRequest> ConsumeRefreshRequests();
-
-private:
-    std::vector<AssetRefreshRequest> m_requests;
-};
 
 enum class AssetPreimportReason
 {

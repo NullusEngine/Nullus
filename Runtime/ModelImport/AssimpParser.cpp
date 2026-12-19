@@ -1299,22 +1299,6 @@ void AddUniqueDependency(std::vector<std::string>* dependencies, const std::stri
 		dependencies->push_back(path);
 }
 
-void AddTextureDependencies(
-	const aiMaterial& material,
-	const AssimpTextureSlot slot,
-	std::vector<std::string>* externalDependencies)
-{
-	if (!externalDependencies)
-		return;
-
-	for (uint32_t textureIndex = 0u; textureIndex < material.GetTextureCount(slot.type); ++textureIndex)
-	{
-		aiString texturePath;
-		if (material.GetTexture(slot.type, textureIndex, &texturePath) == AI_SUCCESS)
-			AddUniqueDependency(externalDependencies, AiStringToStdString(texturePath));
-	}
-}
-
 bool TryGetRawTexturePath(
 	const aiMaterial& material,
 	const char* propertyName,
@@ -1323,19 +1307,6 @@ bool TryGetRawTexturePath(
 	if (material.Get((std::string("$raw.") + propertyName + "|file").c_str(), aiTextureType_UNKNOWN, 0, texturePath) == AI_SUCCESS)
 		return true;
 	return material.Get((std::string(propertyName) + "|file").c_str(), aiTextureType_UNKNOWN, 0, texturePath) == AI_SUCCESS;
-}
-
-void AddRawTextureDependency(
-	const aiMaterial& material,
-	const AssimpRawTextureSlot slot,
-	std::vector<std::string>* externalDependencies)
-{
-	if (!externalDependencies)
-		return;
-
-	aiString texturePath;
-	if (TryGetRawTexturePath(material, slot.propertyName, texturePath))
-		AddUniqueDependency(externalDependencies, AiStringToStdString(texturePath));
 }
 
 ImportedSceneMaterialChannel* FindChannel(

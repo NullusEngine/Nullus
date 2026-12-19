@@ -446,11 +446,6 @@ std::filesystem::path ResolveAssetsRoot(const std::filesystem::path& projectRoot
     return root.filename() == "Assets" ? root : assets.lexically_normal();
 }
 
-std::string NormalizeProjectRelativePath(std::filesystem::path path)
-{
-    return NormalizeAssetBrowserProjectRelativePath(PathToGenericUtf8String(path));
-}
-
 bool IsContainedRelativePath(const std::filesystem::path& relative)
 {
     if (relative.is_absolute())

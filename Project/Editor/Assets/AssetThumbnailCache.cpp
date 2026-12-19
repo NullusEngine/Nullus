@@ -1343,33 +1343,6 @@ bool HasValidPngCacheHeader(
     return true;
 }
 
-std::optional<std::string> HashFileForStorage(const std::filesystem::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return std::nullopt;
-
-    uint64_t hash = kFnvOffset;
-    std::array<char, 4096u> buffer {};
-    while (input)
-    {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto count = input.gcount();
-        for (std::streamsize index = 0; index < count; ++index)
-        {
-            hash ^= static_cast<unsigned char>(buffer[static_cast<size_t>(index)]);
-            hash *= kFnvPrime;
-        }
-    }
-
-    if (!input.eof())
-        return std::nullopt;
-
-    std::ostringstream stream;
-    stream << std::hex << std::setw(16) << std::setfill('0') << hash;
-    return stream.str();
-}
-
 std::string HashBytesForStorage(const std::vector<uint8_t>& bytes)
 {
     uint64_t hash = kFnvOffset;
@@ -2636,25 +2609,6 @@ std::optional<AssetThumbnailCacheEntry> ResolveAssetThumbnailCacheEntryPathForRe
 
     if (!AreCacheEntryPathsLexicallyContained(request.projectRoot, CacheRoot(request), *entry))
         return std::nullopt;
-    return entry;
-}
-
-std::optional<AssetThumbnailCacheEntry> ResolveAssetThumbnailCacheEntryForRead(
-    const AssetThumbnailRequest& request)
-{
-    auto entry = ResolveAssetThumbnailCacheEntryPathForRead(request);
-    if (!entry.has_value())
-        return std::nullopt;
-
-    const auto telemetryPath = ThumbnailTelemetryPathForRequest(request);
-    if (!AreCacheEntryPathsContainedCachedForRead(
-            request.projectRoot,
-            CacheRoot(request),
-            *entry,
-            telemetryPath))
-    {
-        return std::nullopt;
-    }
     return entry;
 }
 

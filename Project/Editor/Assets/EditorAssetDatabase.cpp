@@ -261,31 +261,6 @@ std::vector<EditorMaterialViewportBinding> AssetDatabase::GetMaterialPreviewBind
     return bindings;
 }
 
-void AssetRefreshScheduler::RequestRefresh(std::filesystem::path path, AssetRefreshReason reason)
-{
-    m_requests.push_back({std::move(path), reason});
-}
-
-void AssetRefreshScheduler::PollWatcher(
-    NLS::Editor::AssetFileWatcher& watcher,
-    const std::filesystem::path& root)
-{
-    if (!watcher.ConsumeChangedPaths().empty())
-        RequestRefresh(root, AssetRefreshReason::FileWatcherChanged);
-}
-
-bool AssetRefreshScheduler::HasPendingRefresh() const
-{
-    return !m_requests.empty();
-}
-
-std::vector<AssetRefreshRequest> AssetRefreshScheduler::ConsumeRefreshRequests()
-{
-    auto requests = std::move(m_requests);
-    m_requests.clear();
-    return requests;
-}
-
 bool IsPreimportableAsset(const std::string& assetPath)
 {
     return NLS::Cook::AssetCompiler::IsSupportedAssetType(NLS::Core::InferAssetTypeId(assetPath), assetPath);

@@ -32,12 +32,12 @@
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetDragPayload.h"
 #include "Assets/EditorAssetDatabase.h"
+#include "Core/AssetFileWatcher.h"
 #include "Assets/EditorStartupAssetPreimport.h"
 #include "Assets/EditorThumbnailPreviewRenderer.h"
 #include "Assets/SerializedFile.h"
 #include "Assets/PrefabEditorWorkflow.h"
 #include "Assets/ResidentPrefabPreviewRegistry.h"
-#include "Core/AssetFileWatcher.h"
 #include "Core/Context.h"
 #include "Core/ResourceManagement/MaterialManager.h"
 #include "Core/ResourceManagement/MeshManager.h"
@@ -604,24 +604,6 @@ std::vector<uint8_t> TinyPng()
     };
 }
 
-bool WaitForRefreshRequest(
-    NLS::Editor::AssetRefreshScheduler& scheduler,
-    NLS::Editor::AssetFileWatcher& watcher,
-    const std::filesystem::path& root)
-{
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        scheduler.PollWatcher(watcher, root);
-        if (scheduler.HasPendingRefresh())
-            return true;
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-
-    return false;
-}
-
 void TouchMetaImporterVersion(const std::filesystem::path& metaPath)
 {
     std::ifstream input(metaPath, std::ios::binary);
@@ -749,46 +731,6 @@ TEST(EditorAssetDatabaseTests, GeneratedModelPrefabRegistrationUpsertsExistingSt
     const auto original = AssetDatabase::FindGeneratedPrefabState(roots, sourceAsset, "prefab:HeroScene");
     ASSERT_TRUE(original.has_value());
     EXPECT_TRUE(original->CanEditInPlace());
-    std::filesystem::remove_all(root);
-}
-
-TEST(EditorAssetDatabaseTests, ManualRefreshRequestsAreQueuedAndConsumedInOrder)
-{
-    using namespace NLS::Editor;
-
-    AssetRefreshScheduler scheduler;
-    scheduler.RequestRefresh("Assets/Models/Hero.gltf", AssetRefreshReason::ManualReimport);
-    scheduler.RequestRefresh("Assets/Prefabs/Hero.prefab", AssetRefreshReason::DependencyChanged);
-
-    ASSERT_TRUE(scheduler.HasPendingRefresh());
-
-    const auto requests = scheduler.ConsumeRefreshRequests();
-    ASSERT_EQ(requests.size(), 2u);
-    EXPECT_EQ(requests[0].path, std::filesystem::path("Assets/Models/Hero.gltf"));
-    EXPECT_EQ(requests[0].reason, AssetRefreshReason::ManualReimport);
-    EXPECT_EQ(requests[1].path, std::filesystem::path("Assets/Prefabs/Hero.prefab"));
-    EXPECT_EQ(requests[1].reason, AssetRefreshReason::DependencyChanged);
-    EXPECT_FALSE(scheduler.HasPendingRefresh());
-}
-
-TEST(EditorAssetDatabaseTests, AssetFileWatcherChangesCanScheduleAssetRefresh)
-{
-    using namespace NLS::Editor;
-
-    const auto root = MakeEditorAssetTestRoot();
-    NLS::Editor::AssetFileWatcher watcher;
-    ASSERT_TRUE(watcher.Start(root));
-
-    AssetRefreshScheduler scheduler;
-    WriteText(root / "Models" / "Hero.obj", "o Hero");
-
-    ASSERT_TRUE(WaitForRefreshRequest(scheduler, watcher, root));
-    const auto requests = scheduler.ConsumeRefreshRequests();
-    ASSERT_FALSE(requests.empty());
-    EXPECT_EQ(requests.front().path, root);
-    EXPECT_EQ(requests.front().reason, AssetRefreshReason::FileWatcherChanged);
-
-    watcher.Stop();
     std::filesystem::remove_all(root);
 }
 

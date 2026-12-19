@@ -9,7 +9,6 @@
 #include "Assets/SourceAssetDB.h"
 
 #include <filesystem>
-#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -46,38 +45,6 @@ struct ImporterRecord
     bool dirty = false;
 };
 
-struct AssetPostprocessDiagnostic
-{
-    std::string code;
-    std::string message;
-};
-
-struct AssetPostprocessContext
-{
-    std::string assetPath;
-    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
-    std::vector<AssetPostprocessDiagnostic> diagnostics;
-
-    void DeclareDependency(NLS::Core::AssetDependencyRecord dependency);
-    void EmitDiagnostic(std::string code, std::string message);
-};
-
-struct AssetPostprocessor
-{
-    std::string name;
-    int order = 0;
-    uint32_t version = 1u;
-    std::function<void(AssetPostprocessContext&)> preprocess;
-    std::function<void(AssetPostprocessContext&)> postprocess;
-};
-
-struct AssetPostprocessResult
-{
-    std::string versionToken;
-    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
-    std::vector<AssetPostprocessDiagnostic> diagnostics;
-};
-
 struct EditorImportBudgetSnapshot
 {
     uint64_t cpuBudgetUs = 0u;
@@ -112,16 +79,6 @@ struct EditorImportBudgetAdmission
     bool admitted = false;
     std::string reason;
     EditorImportBudgetSnapshot snapshot;
-};
-
-class AssetPostprocessorRegistry
-{
-public:
-    void Register(AssetPostprocessor postprocessor);
-    AssetPostprocessResult Run(const std::string& assetPath) const;
-
-private:
-    std::vector<AssetPostprocessor> m_postprocessors;
 };
 
 class AssetImporterFacade

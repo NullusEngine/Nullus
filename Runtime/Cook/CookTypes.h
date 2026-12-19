@@ -124,14 +124,6 @@ public:
         const CookAssetOutcome& outcome,
         NLS::Core::ImportedAssetDB& database,
         std::string& error);
-
-    // Cached-result probe used by the packaging pipeline: returns the cooked
-    // primary artifact path for an asset when the ArtifactDB already holds an
-    // up-to-date record for the requested target.
-    static std::optional<std::string> FindUpToDatePrimaryArtifact(
-        const std::filesystem::path& artifactDatabasePath,
-        NLS::Core::AssetId assetId,
-        const std::string& targetPlatform);
 };
 
 // Engine-bundled assets live beside the executable instead of inside a

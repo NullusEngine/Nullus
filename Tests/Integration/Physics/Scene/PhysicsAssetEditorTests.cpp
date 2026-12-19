@@ -509,10 +509,7 @@ TEST_F(PhysicsAssetEditorTests, DeferredCommitRejectsChangedBuildDependency)
     std::ifstream clipInput(root/"Assets/Walk.animclip",std::ios::binary);
     std::string clipSource{std::istreambuf_iterator<char>(clipInput),std::istreambuf_iterator<char>()};
     clipInput.close();
-    const auto reference=clipSource.find("animation:animation/1");
-    ASSERT_NE(reference,std::string::npos);
-    clipSource.replace(reference,std::string("animation:animation/1").size(),animationKey);
-    Write("Walk.animclip",clipSource);
+    ASSERT_NE(clipSource.find(model->id.ToString() + "#" + animationKey), std::string::npos);
     ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Walk.animclip", assetRoots)) << Diagnostics(assetRoots);
     const auto oldModel=Manifest(model->id);
     const auto oldClip=Manifest(clip->id);

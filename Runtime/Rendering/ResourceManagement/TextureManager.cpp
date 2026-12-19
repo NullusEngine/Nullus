@@ -1714,34 +1714,45 @@ void TextureManager::CancelAsyncArtifact(const std::string& path, const bool can
 
 bool TextureManager::IsAsyncArtifactLoadPending(const std::string& path) const
 {
-		const auto realPath = GetRealPath(path);
-		std::lock_guard lock(g_asyncTextureMutex);
-		if (FindAsyncTextureRequestByEquivalentArtifactPath(
-			g_asyncTextureRequests,
-			*this,
-			path,
-			realPath) != g_asyncTextureRequests.end())
-		{
-			return true;
-		}
-		return FindCompletingTextureRequestByEquivalentArtifactPath(
-			g_completingAsyncTextureRequests,
-			*this,
-			path,
-			realPath) != g_completingAsyncTextureRequests.end();
-	}
+    {
+        std::lock_guard lock(g_asyncTextureMutex);
+        if (g_asyncTextureRequests.empty() && g_completingAsyncTextureRequests.empty())
+            return false;
+        const AsyncTextureArtifactStateKey key{this, path};
+        if (g_asyncTextureRequests.contains(key) || g_completingAsyncTextureRequests.contains(key))
+            return true;
+    }
+
+    // Resolve aliases outside the request lock. Completion may move a request between the two maps.
+    const auto realPath = GetRealPath(path);
+    std::lock_guard lock(g_asyncTextureMutex);
+    const auto pending = FindAsyncTextureRequestByEquivalentArtifactPath(g_asyncTextureRequests, *this, path, realPath);
+    if (pending != g_asyncTextureRequests.end())
+        return true;
+
+    const auto completing = FindCompletingTextureRequestByEquivalentArtifactPath(g_completingAsyncTextureRequests, *this, path, realPath);
+    return completing != g_completingAsyncTextureRequests.end();
+}
 
 bool TextureManager::IsAsyncArtifactLoadFailed(const std::string& path) const
 {
-	const auto realPath = GetRealPath(path);
-	const auto writeTime = TryGetLastWriteTime(realPath);
-	const auto runtimeSignature = CurrentTextureRuntimeSignature();
-	std::lock_guard lock(g_asyncTextureMutex);
-	auto failed = FindFailedTextureLoadByEquivalentArtifactPath(g_failedAsyncTextureArtifacts, *this, path, realPath);
-	return failed != g_failedAsyncTextureArtifacts.end() &&
-		ArtifactPathMatchesResolvedPath(failed->second.realPath, realPath) &&
-		failed->second.writeTime == writeTime &&
-		failed->second.runtimeSignature == runtimeSignature;
+    {
+        std::lock_guard lock(g_asyncTextureMutex);
+        if (g_failedAsyncTextureArtifacts.empty())
+            return false;
+    }
+    const auto realPath = GetRealPath(path);
+    FailedTextureArtifactLoad failure;
+    {
+        std::lock_guard lock(g_asyncTextureMutex);
+        const auto failed = FindFailedTextureLoadByEquivalentArtifactPath(g_failedAsyncTextureArtifacts, *this, path, realPath);
+        if (failed == g_failedAsyncTextureArtifacts.end())
+            return false;
+        failure = failed->second;
+    }
+    if (!ArtifactPathMatchesResolvedPath(failure.realPath, realPath))
+        return false;
+    return failure.writeTime == TryGetLastWriteTime(realPath) && failure.runtimeSignature == CurrentTextureRuntimeSignature();
 }
 
 namespace

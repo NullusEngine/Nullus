@@ -1798,15 +1798,6 @@ std::string NormalizePreviewResourcePathKey(std::string path)
     return std::filesystem::path(path).lexically_normal().generic_string();
 }
 
-NLS::Core::TextureManager::Texture2D* FindCachedTextureByEquivalentPath(
-    NLS::Core::TextureManager& textureManager,
-    const std::string& path)
-{
-    if (auto* texture = textureManager.GetArtifactResource(path, false))
-        return texture;
-    return textureManager.GetResource(path, false);
-}
-
 bool MaterialTextureParameterMatchesResourcePath(
     const NLS::Render::Material& material,
     const std::string& uniformName,
@@ -1829,7 +1820,7 @@ bool MaterialTextureParameterMatchesResourcePath(
     {
         return true;
     }
-    const auto* currentTexture = FindCachedTextureByEquivalentPath(textureManager, texturePath);
+    const auto* currentTexture = textureManager.GetArtifactResource(texturePath, false);
     return currentTexture != nullptr &&
         currentTexture->GetTextureHandle() != nullptr &&
         boundTexture == currentTexture;
@@ -1861,15 +1852,13 @@ size_t CountPendingTrackedRendererResourceTextureLoads(RendererResourceResolutio
     {
         if (texturePath.empty())
             continue;
-        if (auto* texture = FindCachedTextureByEquivalentPath(textureManager, texturePath))
+        if (auto* texture = textureManager.GetArtifactResource(texturePath, false))
         {
             if (texture->GetTextureHandle() != nullptr)
                 continue;
             ++pendingTextureLoadCount;
             continue;
         }
-        if (textureManager.IsAsyncArtifactLoadFailed(texturePath))
-            continue;
         if (textureManager.IsAsyncArtifactLoadPending(texturePath))
             ++pendingTextureLoadCount;
     }
@@ -2691,7 +2680,7 @@ void PrewarmRendererResourceMaterialTextures(
                 return;
             if (texturePath.empty() || state.textureLoadsByPath.contains(texturePath))
                 continue;
-            if (FindCachedTextureByEquivalentPath(textureManager, texturePath) != nullptr || textureManager.IsAsyncArtifactLoadFailed(texturePath))
+            if (textureManager.GetArtifactResource(texturePath, false) != nullptr || textureManager.IsAsyncArtifactLoadFailed(texturePath))
             {
                 continue;
             }
@@ -2745,7 +2734,7 @@ bool BindDeferredMaterialTextures(
         if (texture != nullptr && texture->GetTextureHandle() == nullptr)
             texture = nullptr;
         if (texture == nullptr)
-            texture = FindCachedTextureByEquivalentPath(textureManager, texturePath);
+            texture = textureManager.GetArtifactResource(texturePath, false);
         if (!texture)
         {
             TrackRendererResourceAsyncInterest(
@@ -3234,7 +3223,7 @@ bool TryCollectCachedRuntimeMaterialBinding(
             }
             else
             {
-                texture = FindCachedTextureByEquivalentPath(*textureManager, texturePath);
+                texture = textureManager->GetArtifactResource(texturePath, false);
                 cachedRuntimeTexturesByPath.emplace(textureCacheKey, texture);
             }
             if (!texture)
@@ -4473,8 +4462,9 @@ void RunRendererResourceResolutionStep(
         bindReserved(state->remainingTasks);
         uploadBatchGuard.Finish();
 
-        // Start each matching material before the next mesh batch can consume another frame.
+        // Give the submitted meshes a material pass even if the upload exhausted this frame.
         auto& remaining = state->remainingTasks;
+        const auto materialDeadline = std::chrono::steady_clock::now() + state->streamingBudget.frameBudget;
         for (auto it = remaining.begin(); !state->failed && !uploadedObjects.empty() && it != remaining.end();)
         {
             if (it->kind != RendererResourceResolutionTaskKind::Material || !uploadedObjects.erase(it->sourceObject))
@@ -4485,6 +4475,8 @@ void RunRendererResourceResolutionStep(
             auto material = std::move(*it);
             it = remaining.erase(it);
             runTask(std::move(material));
+            if (std::chrono::steady_clock::now() >= materialDeadline)
+                break;
         }
     }
 
@@ -4657,7 +4649,7 @@ bool NLS::Editor::BindCachedRendererResourceMaterialTexture(
     if (MaterialTextureParameterMatchesResourcePath(material, uniformName, texturePath, textureManager))
         return true;
 
-    auto* texture = FindCachedTextureByEquivalentPath(textureManager, texturePath);
+    auto* texture = textureManager.GetArtifactResource(texturePath, false);
     if (texture == nullptr || texture->GetTextureHandle() == nullptr)
         return false;
 

@@ -23,7 +23,6 @@ struct CompiledShaderTestFixture
     NLS::Core::ArtifactManifest manifest;
     std::vector<std::vector<uint8_t>> payloads;
     std::filesystem::path sourcePath;
-    std::filesystem::path sourceRelativeToProject;
     std::string error;
 };
 
@@ -85,10 +84,9 @@ inline CompiledShaderTestFixture BuildCompiledShaderTestFixture(const char* shad
     fixture.manifest = *manifest;
     fixture.sourcePath = NLS::Editor::ResolveEditorAssetPath(
         NLS::Editor::MakeProjectEditorAssetRoots(root), shaderPath);
-    fixture.sourceRelativeToProject = std::filesystem::relative(fixture.sourcePath, root, error);
-    if (error || fixture.sourceRelativeToProject.empty())
+    if (fixture.sourcePath.empty() || !std::filesystem::is_regular_file(fixture.sourcePath, error))
     {
-        fixture.error = "Could not resolve the shader fixture source relative to its project.";
+        fixture.error = "Cannot locate the mounted shader source: " + std::string(shaderPath);
         return fixture;
     }
 
@@ -147,10 +145,8 @@ inline bool InstallCompiledShaderTestFixture(
     const bool sameSource = std::filesystem::equivalent(source, fixture.sourcePath, fileError);
     if (fileError || !sameSource || NLS::Editor::AssetDatabase::AssetPathToGUID(ShaderPath, databaseRoots) != fixture.manifest.sourceAssetId.ToString())
         return false;
-    const auto relative = std::filesystem::relative(source, projectRoot, fileError);
-    if (fileError || relative != fixture.sourceRelativeToProject)
-        return false;
-
+    // Engine shaders live outside the test project. Physical identity and the
+    // mounted asset GUID above remain stable across project roots and drives.
     for (size_t index = 0; index < fixture.manifest.subAssets.size(); ++index)
     {
         auto destination = std::filesystem::path(fixture.manifest.subAssets[index].artifactPath);

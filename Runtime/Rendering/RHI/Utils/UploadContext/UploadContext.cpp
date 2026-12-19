@@ -75,6 +75,7 @@ namespace NLS::Render
         {
             uint64_t frameIndex = 0u;
             std::shared_ptr<RHIBuffer> buffer;
+            std::shared_ptr<RHIFence> fence;
         };
 
         struct PreparedBufferUpload
@@ -474,9 +475,11 @@ namespace NLS::Render
                 for (size_t index = 0; index < preparedTextureUploads.size(); ++index)
                 {
                     auto& upload = preparedTextureUploads[index];
-                    RecordTextureUpload(commandBuffer, upload);
+                    const bool first = index == 0u || !ContinuesMipChain(preparedTextureUploads[index - 1u], upload);
+                    const bool last = index + 1u == preparedTextureUploads.size() || !ContinuesMipChain(upload, preparedTextureUploads[index + 1u]);
+                    RecordTextureUpload(commandBuffer, upload, first, last);
                     if (index + 1u == preparedTextureUploads.size() || preparedTextureUploads[index + 1u].staging != upload.staging)
-                        RetireStagingBuffer(std::move(upload.staging));
+                        RetireStagingBuffer(std::move(upload.staging), request.completionFence);
                 }
 
                 submission.diagnostic = "UploadBatch " + request.debugName + " recorded backend upload work";
@@ -524,12 +527,17 @@ namespace NLS::Render
 
             void CollectGarbage(uint64_t completedFrameIndex) override
             {
-                const uint64_t safeFrameIndex = completedFrameIndex == 0u ? 0u : completedFrameIndex - 1u;
-                while (!m_retiredStagingBuffers.empty() &&
-                    m_retiredStagingBuffers.front().frameIndex <= safeFrameIndex)
+                const auto safeFrameIndex = completedFrameIndex == 0u ? 0u : completedFrameIndex - 1u;
+                const auto retire = [&](RetiredStagingResource& retired)
                 {
-                    m_retiredStagingBuffers.pop_front();
-                }
+                    if (!retired.fence)
+                        return retired.frameIndex <= safeFrameIndex;
+                    if (retired.frameIndex > completedFrameIndex || !retired.fence->IsSignaled())
+                        return false;
+                    CacheCompletedTextureStaging(std::move(retired.buffer));
+                    return true;
+                };
+                std::erase_if(m_retiredStagingBuffers, retire);
             }
 
         private:
@@ -643,6 +651,43 @@ namespace NLS::Render
                 return share || StageTextureGroup(batchName, groupStart, submission, preparedUploads, packed);
             }
 
+            void CacheCompletedTextureStaging(std::shared_ptr<RHIBuffer> buffer)
+            {
+                constexpr size_t maxCachedBytes = 48u * 1024u * 1024u;
+                constexpr size_t maxCachedBuffers = 64u;
+                const auto& desc = buffer->GetDesc();
+                if (desc.memoryUsage != MemoryUsage::CPUToGPU || desc.usage != BufferUsageFlags::CopySrc || desc.size == 0u || desc.size > maxCachedBytes - m_cachedBytes || m_completedStaging.size() >= maxCachedBuffers)
+                    return;
+                m_cachedBytes += desc.size;
+                m_completedStaging.push_back(std::move(buffer));
+            }
+
+            std::shared_ptr<RHIBuffer> ReuseCompletedTextureStaging(const void* data, size_t bytes)
+            {
+                // Command buffers may retain a resource beyond its GPU fence until reset.
+                auto best = m_completedStaging.end();
+                for (auto it = m_completedStaging.begin(); it != m_completedStaging.end(); ++it)
+                {
+                    if (it->use_count() != 1 || (*it)->GetDesc().size < bytes)
+                        continue;
+                    if (best == m_completedStaging.end() || (*it)->GetDesc().size < (*best)->GetDesc().size)
+                        best = it;
+                }
+                if (best == m_completedStaging.end())
+                    return {};
+
+                auto staging = std::move(*best);
+                m_completedStaging.erase(best);
+                m_cachedBytes -= staging->GetDesc().size;
+                RHIBufferUploadDesc update;
+                update.data = data;
+                update.dataSize = bytes;
+                const auto result = staging->UpdateData(update);
+                if (!result.Succeeded() || result.completion)
+                    return {};
+                return staging;
+            }
+
             std::shared_ptr<RHIBuffer> StageTextureBytes(
                 const UploadTextureRequest& request,
                 const std::string& batchName,
@@ -651,6 +696,8 @@ namespace NLS::Render
                 const void* data,
                 size_t bytes)
             {
+                if (auto reused = ReuseCompletedTextureStaging(data, bytes))
+                    return reused;
                 auto staging = m_backend->CreateStagingBuffer(
                     data,
                     bytes,
@@ -695,14 +742,22 @@ namespace NLS::Render
                 RetireStagingBuffer(std::move(preparedUpload.staging));
             }
 
+            static bool ContinuesMipChain(const PreparedTextureUpload& previous, const PreparedTextureUpload& next)
+            {
+                const auto& a = *previous.request;
+                const auto& b = *next.request;
+                return a.destination == b.destination && a.arrayLayer == b.arrayLayer && b.mipLevel == a.mipLevel + 1u;
+            }
+
             void RecordTextureUpload(
                 RHICommandBuffer& commandBuffer,
-                PreparedTextureUpload& preparedUpload)
+                PreparedTextureUpload& preparedUpload,
+                bool first,
+                bool last)
             {
                 const auto& request = *preparedUpload.request;
-                const auto beforeState = request.destination->GetState();
-                const auto afterState = ResolveUploadedTextureState(request.destination->GetDesc());
-                commandBuffer.Barrier(BuildTextureBarrier(request.destination, beforeState, ResourceState::CopyDst));
+                if (first)
+                    commandBuffer.Barrier(BuildTextureBarrier(request.destination, request.destination->GetState(), ResourceState::CopyDst));
 
                 RHIBufferToTextureCopyDesc copyDesc;
                 copyDesc.source = preparedUpload.staging;
@@ -716,7 +771,8 @@ namespace NLS::Render
                 copyDesc.slicePitch = preparedUpload.slicePitch;
                 commandBuffer.CopyBufferToTexture(copyDesc);
 
-                commandBuffer.Barrier(BuildTextureBarrier(request.destination, ResourceState::CopyDst, afterState));
+                if (last)
+                    commandBuffer.Barrier(BuildTextureBarrier(request.destination, ResourceState::CopyDst, ResolveUploadedTextureState(request.destination->GetDesc())));
             }
 
             bool FailSubmission(UploadBatchSubmission& submission, std::string diagnostic)
@@ -728,17 +784,19 @@ namespace NLS::Render
                 return false;
             }
 
-            void RetireStagingBuffer(std::shared_ptr<RHIBuffer> buffer)
+            void RetireStagingBuffer(std::shared_ptr<RHIBuffer> buffer, std::shared_ptr<RHIFence> fence = {})
             {
                 if (buffer == nullptr)
                     return;
-                m_retiredStagingBuffers.push_back({ m_currentFrameIndex, std::move(buffer) });
+                m_retiredStagingBuffers.push_back({m_currentFrameIndex, std::move(buffer), std::move(fence)});
             }
 
         private:
             std::shared_ptr<UploadBackend> m_backend;
             std::shared_ptr<UploadContext> m_validationContext;
             std::deque<RetiredStagingResource> m_retiredStagingBuffers;
+            std::vector<std::shared_ptr<RHIBuffer>> m_completedStaging;
+            size_t m_cachedBytes = 0u;
             uint64_t m_currentFrameIndex = 0u;
         };
     }

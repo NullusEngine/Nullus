@@ -35,7 +35,7 @@ using namespace Render;
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
 constexpr uint64_t kMaxDocumentBytes = uint64_t{2} << 30;
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;
 static_assert(sizeof(Vertex) == 14 * sizeof(float) && std::is_trivially_copyable_v<Vertex>);
 
 bool Cancelled(const ModelReadRequest& request)
@@ -119,7 +119,7 @@ Json Metadata(const ModelReadResult& result, const std::string& key)
     Json parts = Json::array();
     for (const auto& part : doc.geometry)
         parts.push_back(Json::array({part.sourceKey, part.sourceMeshIndex, part.primitiveIndex, part.materialIndex}));
-    return Json{{"version", kCacheVersion}, {"key", key}, {"reader", result.reader}, {"inputs", doc.readInputs}, {"files", doc.externalFiles}, {"names", doc.materials}, {"geometry", std::move(parts)}, {"diagnostics", s.diagnostics}, {"buffers", s.buffers}, {"views", s.bufferViews}, {"accessors", s.accessors}, {"nodes", s.nodes}, {"meshes", s.meshes}, {"materials", s.materials}, {"textures", s.textures}, {"skeletons", s.skeletons}, {"skins", s.skins}, {"animations", s.animations}, {"morphs", s.morphTargets}, {"animated", bool(s.animationData)}};
+    return Json{{"version", kCacheVersion}, {"key", key}, {"reader", result.reader}, {"inputs", doc.readInputs}, {"files", doc.externalFiles}, {"names", doc.materials}, {"geometry", std::move(parts)}, {"diagnostics", s.diagnostics}, {"buffers", s.buffers}, {"views", s.bufferViews}, {"accessors", s.accessors}, {"nodes", s.nodes}, {"meshes", s.meshes}, {"materials", s.materials}, {"textures", s.textures}, {"skeletons", s.skeletons}, {"skins", s.skins}, {"animations", s.animations}, {"morphs", s.morphTargets}, {"skinnedSections", s.skinnedMeshSections}, {"animated", bool(s.animationData)}};
 }
 
 std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs::path& path, const std::string& key)
@@ -160,6 +160,7 @@ std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs
     root.at("textures").get_to(scene.textures);
     root.at("skeletons").get_to(scene.skeletons);
     root.at("skins").get_to(scene.skins);
+    root.at("skinnedSections").get_to(scene.skinnedMeshSections);
     root.at("animations").get_to(scene.animations);
     root.at("morphs").get_to(scene.morphTargets);
     std::string hashes = Core::BuildArtifactStorageFileName(metadata.data(), metadata.size());

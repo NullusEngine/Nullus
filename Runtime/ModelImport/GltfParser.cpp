@@ -944,7 +944,7 @@ void DecodeGeometry(Document& d, ModelDocument& output, const ModelReadRequest& 
     }
 }
 
-std::shared_ptr<Animation::Model> DecodeAnimation(Document& d, const ModelDocument& modelSource,
+std::shared_ptr<Animation::Model> DecodeAnimation(Document& d, ModelDocument& modelSource,
                                                   const std::filesystem::path& path, const Animation::ImportSettings& settings, std::string& error)
 {
     const auto& root = d.root;
@@ -1212,6 +1212,7 @@ std::shared_ptr<Animation::Model> DecodeAnimation(Document& d, const ModelDocume
                     model->warnings.push_back("More than four influences were trimmed and renormalized: " + mesh.name);
                 if (mesh.indices.size() % 3)
                     throw std::runtime_error("Triangle index count is not divisible by three");
+                modelSource.scene.skinnedMeshSections.emplace(mesh.id, static_cast<uint32_t>(primitiveIndex));
                 model->meshes.push_back(std::move(mesh));
             }
             model->skins.push_back(std::move(binding));

@@ -399,7 +399,16 @@ bool StabilizeModelSubAssetIdentities(ImportedScene& scene, const Core::Artifact
     if (scene.animationData)
     {
         for (auto& clip : scene.animationData->clips) Remap(clip.id, keys["animation"]);
-        for (auto& mesh : scene.animationData->meshes) { Remap(mesh.id, keys["skinned-mesh"]); Remap(mesh.skin, keys["skin"]); }
+        auto sections = std::move(scene.skinnedMeshSections);
+        scene.skinnedMeshSections.clear();
+        for (auto& mesh : scene.animationData->meshes)
+        {
+            const auto section = sections.find(mesh.id);
+            Remap(mesh.id, keys["skinned-mesh"]);
+            Remap(mesh.skin, keys["skin"]);
+            if (section != sections.end())
+                scene.skinnedMeshSections.emplace(mesh.id, section->second);
+        }
         for (auto& skin : scene.animationData->skins) { Remap(skin.id, keys["skin"]); Remap(skin.meshNode, keys["node"]); }
     }
     if (previous && previous->primarySubAssetKey.starts_with("prefab:"))

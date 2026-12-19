@@ -1,3 +1,4 @@
+#include <Engine/Assets/ModelPrefabBuilder.h>
 #include <Cook/CookTypes.h>
 #include <Assets/ImportedAssetDB.h>
 #include <gtest/gtest.h>
@@ -85,6 +86,76 @@ struct AnimationFixture:testing::Test
         return path;
     }
 };
+TEST_F(AnimationFixture, StableSkinnedMeshKeysPreservePrimitiveOwners)
+{
+    using namespace NLS;
+    const auto source = Gltf();
+    Json gltf;
+    {
+        std::ifstream input(source);
+        input >> gltf;
+    }
+    auto& primitives = gltf["meshes"][0]["primitives"];
+    auto second = primitives.at(0);
+    gltf["materials"] = Json::array({{{"name", "A"}}, {{"name", "B"}}});
+    primitives[0]["material"] = 0;
+    second["material"] = 1;
+    primitives.push_back(second);
+    std::ofstream(source) << gltf.dump();
+    Render::ModelReadRequest request{source, Core::AssetId::New()};
+    request.cacheDirectory = root / "Library" / "ModelCache";
+    request.sourceHash = Core::BuildArtifactStorageFileNameFromFile(source);
+    for (bool cached : {false, true})
+    {
+        auto result = Render::ReadModelSource(request);
+        ASSERT_TRUE(result.document) << result.error;
+        EXPECT_EQ(result.reusedDocument, cached);
+        auto& scene = result.document->scene;
+        Core::ImportedAssetDB database;
+        std::string error;
+        ASSERT_TRUE(Render::AttachAnimationSceneData(source, scene, database, root, "editor", error)) << error;
+        ASSERT_TRUE(Render::StabilizeModelSubAssetIdentities(scene, nullptr, error)) << error;
+        ASSERT_TRUE(scene.animationData);
+        ASSERT_EQ(scene.animationData->meshes.size(), 2u);
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const auto& mesh = scene.animationData->meshes[i];
+            EXPECT_TRUE(mesh.id.starts_with("id/"));
+            ASSERT_TRUE(scene.skinnedMeshSections.contains(mesh.id));
+            EXPECT_EQ(scene.skinnedMeshSections.at(mesh.id), i);
+        }
+        const auto prefab = Engine::BuildGeneratedModelPrefab(scene, Render::GenerateSceneSubAssets(scene), {});
+        const auto& objects = prefab.artifact.graph.objects;
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const auto target = "mesh Primitive " + std::to_string(i);
+            const auto owner = std::find_if(objects.begin(), objects.end(), [&](const auto& item)
+                                            { return item.debugName == target; });
+            ASSERT_NE(owner, objects.end()) << target;
+            const auto components = std::find_if(owner->properties.begin(), owner->properties.end(), [](const auto& p)
+                                                 { return p.name == "components"; });
+            ASSERT_NE(components, owner->properties.end());
+            const auto expected = "skinned-mesh:" + scene.animationData->meshes.at(i).id;
+            std::vector<std::string> boundSkins;
+            for (const auto& ref : components->value.GetArray())
+            {
+                const auto component = std::find_if(objects.begin(), objects.end(), [&](const auto& item)
+                                                    { return item.id == ref.GetObjectId(); });
+                ASSERT_NE(component, objects.end());
+                for (const auto& property : component->properties)
+                {
+                    if (property.name != "mesh")
+                        continue;
+                    const auto& key = property.value.GetObjectReference().filePath;
+                    if (key.starts_with("skinned-mesh:"))
+                        boundSkins.push_back(key);
+                }
+            }
+            EXPECT_EQ(boundSkins, std::vector<std::string>{expected}) << target;
+        }
+    }
+}
+
 TEST_F(AnimationFixture, ModelDocumentCacheRestoresIndependentGeometryAndAnimation)
 {
     using namespace NLS::Render;

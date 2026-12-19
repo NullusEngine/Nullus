@@ -4,6 +4,7 @@
 #include <Animation/ImportSettings.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -201,6 +202,8 @@ struct ImportedScene
     std::vector<ImportedSceneNamedRecord> morphTargets;
     std::shared_ptr<Animation::Model> animationData;
     std::vector<Core::ImportedObjectIdentity> objectIdentities;
+    /// Source section of each skinned renderer, keyed by its current mesh identity.
+    std::map<std::string, uint32_t> skinnedMeshSections;
 };
 
 struct GeneratedSceneSubAsset

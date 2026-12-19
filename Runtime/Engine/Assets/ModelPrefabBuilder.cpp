@@ -913,7 +913,15 @@ PrefabImportResult BuildGeneratedModelPrefab(
             if(node==scene.nodes.end())continue;
             const auto record=std::find_if(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==node->meshKey;});
             if (record != scene.meshes.end() && NLS::Render::RequiresPrimitiveMeshAssets(scene, *record))
-            {const auto end=mesh.id.rfind("/node/");const auto primitive=NLS::Render::ParsePrimitiveMeshSourceKey(mesh.id.substr(0,end));if(primitive)ownerKey+=":primitive:"+std::to_string(primitive->second);}
+            {
+                const auto section = scene.skinnedMeshSections.find(mesh.id);
+                if (section == scene.skinnedMeshSections.end() || section->second >= record->primitives.size())
+                {
+                    AddDiagnostic(result.diagnostics, "invalid-skin-section", "Skinned mesh has no matching source section: " + mesh.id);
+                    continue;
+                }
+                ownerKey += ":primitive:" + std::to_string(section->second);
+            }
             const auto ownerId=MakeObjectId(scene,"node:"+ownerKey);const auto id=MakeObjectId(scene,"component:"+mesh.id+":skinned-renderer");
             const auto key="skinned-mesh:"+mesh.id;ObjectRecord renderer;renderer.id=id;renderer.localIdentifierInFile=MakeLocalIdentifierInFile(id);
             renderer.typeName=NLS_TYPEOF(SkinnedMeshRenderer).GetName();renderer.debugName=mesh.name+" Skinned Mesh";

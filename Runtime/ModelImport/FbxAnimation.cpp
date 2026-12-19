@@ -27,8 +27,8 @@ Maths::Matrix4 MatrixFromFbx(const FbxAMatrix& matrix,double scale)
 }
 #endif
 std::shared_ptr<Animation::Model> BuildFbxSdkAnimation(void* sourceScene,
-    const ImportedScene& imported,const std::vector<ParsedMeshData>& meshes,
-    const Animation::ImportSettings& settings,double meshUnitScale,std::string& error)
+                                                       ImportedScene& imported, const std::vector<ParsedMeshData>& meshes,
+                                                       const Animation::ImportSettings& settings, double meshUnitScale, std::string& error)
 {
 #if NLS_HAS_AUTODESK_FBX_SDK
     using namespace Animation;
@@ -73,23 +73,44 @@ std::shared_ptr<Animation::Model> BuildFbxSdkAnimation(void* sourceScene,
             }
             FbxAMatrix geometric;geometric.SetIdentity();geometric.SetT(node->GetGeometricTranslation(FbxNode::eSourcePivot));geometric.SetR(node->GetGeometricRotation(FbxNode::eSourcePivot));geometric.SetS(node->GetGeometricScaling(FbxNode::eSourcePivot));
             const auto geometryMatrix=MatrixFromFbx(geometric,scale);
-            for(const auto& parsed:meshes)if(parsed.sourceKey==record->meshKey||parsed.sourceKey.starts_with(record->meshKey+"/primitive/"))
-            {
-                if(parsed.sourceVertexIndices.size()!=parsed.vertices.size())throw std::runtime_error("FBX final vertices lost their control-point mapping");
-                SkeletalMesh output;output.id=parsed.sourceKey+"/node/"+std::to_string(nodeIndex);output.name=node->GetName();output.material=parsed.materialIndex;output.skin=binding.id;output.indices=parsed.indices;
-                bool trimmed=false;
-                for(size_t v=0;v<parsed.vertices.size();++v)
+            for (const auto& parsed : meshes)
+                if (parsed.sourceKey == record->meshKey)
                 {
-                    const auto& input=parsed.vertices[v];Animation::Vertex vertex;
-                    auto p=geometryMatrix*Maths::Vector4(input.position[0]*float(settings.globalScale),input.position[1]*float(settings.globalScale),input.position[2]*float(settings.globalScale),1);
-                    vertex.position[0]=p.x;vertex.position[1]=p.y;vertex.position[2]=p.z;std::copy_n(input.texCoords,2,vertex.texCoords);
-                    const auto normalMatrix=Maths::Matrix4::Transpose(Maths::Matrix4::Inverse(geometryMatrix));
-                    auto vector=[&](const float* a,float* b,const Maths::Matrix4& matrix){auto value=matrix*Maths::Vector4(a[0],a[1],a[2],0);const float length=std::sqrt(value.x*value.x+value.y*value.y+value.z*value.z);b[0]=length>0?value.x/length:0;b[1]=length>0?value.y/length:0;b[2]=length>0?value.z/length:0;};
-                    vector(input.normals,vertex.normals,normalMatrix);vector(input.tangent,vertex.tangent,geometryMatrix);vector(input.bitangent,vertex.bitangent,geometryMatrix);
-                    bool clipped=false;if(!PackInfluences(influences.at(parsed.sourceVertexIndices[v]),uint32_t(binding.joints.size()),vertex.influence,clipped,error))throw std::runtime_error(error);trimmed|=clipped;output.vertices.push_back(vertex);
+                    if (parsed.sourceVertexIndices.size() != parsed.vertices.size())
+                        throw std::runtime_error("FBX final vertices lost their control-point mapping");
+                    SkeletalMesh output;
+                    output.id = parsed.sourceKey + "/primitive/" + std::to_string(parsed.primitiveIndex) + "/node/" + std::to_string(nodeIndex);
+                    output.name = node->GetName();
+                    output.material = parsed.materialIndex;
+                    output.skin = binding.id;
+                    output.indices = parsed.indices;
+                    bool trimmed = false;
+                    for (size_t v = 0; v < parsed.vertices.size(); ++v)
+                    {
+                        const auto& input = parsed.vertices[v];
+                        Animation::Vertex vertex;
+                        auto p = geometryMatrix * Maths::Vector4(input.position[0] * float(settings.globalScale), input.position[1] * float(settings.globalScale), input.position[2] * float(settings.globalScale), 1);
+                        vertex.position[0] = p.x;
+                        vertex.position[1] = p.y;
+                        vertex.position[2] = p.z;
+                        std::copy_n(input.texCoords, 2, vertex.texCoords);
+                        const auto normalMatrix = Maths::Matrix4::Transpose(Maths::Matrix4::Inverse(geometryMatrix));
+                        auto vector = [&](const float* a, float* b, const Maths::Matrix4& matrix)
+                        {auto value=matrix*Maths::Vector4(a[0],a[1],a[2],0);const float length=std::sqrt(value.x*value.x+value.y*value.y+value.z*value.z);b[0]=length>0?value.x/length:0;b[1]=length>0?value.y/length:0;b[2]=length>0?value.z/length:0; };
+                        vector(input.normals, vertex.normals, normalMatrix);
+                        vector(input.tangent, vertex.tangent, geometryMatrix);
+                        vector(input.bitangent, vertex.bitangent, geometryMatrix);
+                        bool clipped = false;
+                        if (!PackInfluences(influences.at(parsed.sourceVertexIndices[v]), uint32_t(binding.joints.size()), vertex.influence, clipped, error))
+                            throw std::runtime_error(error);
+                        trimmed |= clipped;
+                        output.vertices.push_back(vertex);
+                    }
+                    if (trimmed)
+                        model->warnings.push_back("More than four Autodesk FBX influences were trimmed: " + output.name);
+                    imported.skinnedMeshSections.emplace(output.id, parsed.primitiveIndex);
+                    model->meshes.push_back(std::move(output));
                 }
-                if(trimmed)model->warnings.push_back("More than four Autodesk FBX influences were trimmed: "+output.name);model->meshes.push_back(std::move(output));
-            }
             model->skins.push_back(std::move(binding));
         }
         if(settings.importAnimations)

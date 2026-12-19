@@ -1,34 +1,13 @@
 #include <gtest/gtest.h>
 
 #include "Filesystem/FileSystem.h"
-
+#include "Guid.h"
 
 #include <filesystem>
 #include <iostream>
 #include <fstream>
 #include <string>
 #include <vector>
-
-/*
- * Cross-volume Move coverage.
- *
- * THESE TESTS DO NOT RUN IN THIS DEVELOPMENT ENVIRONMENT, and the reason is recorded here rather than left to be
- * rediscovered. The probe below reports:
- *
- *     C: directory create failed: Access is denied.
- *     D: directory create failed: Access is denied.
- *
- * even though writing to those roots succeeds from a shell. The test binary runs under a sandbox that denies write
- * access to drive roots while allowing the ordinary temporary directories, so two writable volumes cannot be
- * obtained from inside it.
- *
- * The consequence: FileSystem::Move's copy-then-delete fallback -- the branch that handles a move between volumes,
- * and which must REPORT a successful copy followed by a failed delete rather than claim success -- has no test that
- * executes on this machine. That is the part of Move most likely to leave two files behind.
- *
- * They are kept because they are correct and will run wherever the process can write two volumes. They skip with a
- * reason, never silently pass.
- */
 
 namespace
 {
@@ -41,10 +20,9 @@ class ScopedDirectory
 public:
     explicit ScopedDirectory(const fs::path& parent, const std::string& name)
     {
-        m_path = parent / name;
+        m_path = parent / (name + "_" + NLS::Guid::New().ToString());
         std::error_code error;
-        fs::create_directories(m_path, error);
-        m_valid = !error;
+        m_valid = fs::create_directory(m_path, error);
     }
 
     ~ScopedDirectory()
@@ -169,6 +147,10 @@ TEST(FileSystemCrossVolumeTests, AMoveAcrossVolumesRemovesTheSource)
 
     const fs::path destination = destinationRoot.Path() / "moved.txt";
     std::string diagnostics;
+    EXPECT_FALSE(GetFileSystem().AtomicMove(source.string(), destination.string(), &diagnostics));
+    ASSERT_TRUE(fs::exists(source.string()));
+    ASSERT_FALSE(fs::exists(destination));
+    diagnostics.clear();
     ASSERT_TRUE(GetFileSystem().Move(source.string(), destination.string(), &diagnostics))
         << "cross-volume move failed: " << diagnostics;
 
@@ -179,7 +161,6 @@ TEST(FileSystemCrossVolumeTests, AMoveAcrossVolumesRemovesTheSource)
 
 TEST(FileSystemCrossVolumeTests, AMoveOfADirectoryAcrossVolumesDescends)
 {
-    // Move's fallback uses copy_options::recursive, so a directory move is what exercises the recursive path.
     fs::path firstVolume;
     fs::path secondVolume;
     if (!FindTwoVolumes(firstVolume, secondVolume))
@@ -195,11 +176,18 @@ TEST(FileSystemCrossVolumeTests, AMoveOfADirectoryAcrossVolumesDescends)
 
     const fs::path destination = destinationRoot.Path() / "moved-tree";
     std::string diagnostics;
+    EXPECT_FALSE(GetFileSystem().AtomicMove(sourceRoot.Path().string(), destination.string(), &diagnostics));
+    ASSERT_TRUE(fs::exists(sourceRoot.Path().string()));
+    ASSERT_FALSE(fs::exists(destination));
+    diagnostics.clear();
     ASSERT_TRUE(GetFileSystem().Move(sourceRoot.Path().string(), destination.string(), &diagnostics))
         << "cross-volume directory move failed: " << diagnostics;
 
-    EXPECT_TRUE(fs::exists(destination / "nested" / "deeper" / "leaf.txt"))
-        << "the recursive copy did not descend, so the move lost the nested content";
+    EXPECT_FALSE(fs::exists(sourceRoot.Path()));
+    std::ifstream copied(destination / "nested" / "deeper" / "leaf.txt");
+    std::string content;
+    ASSERT_TRUE(std::getline(copied, content));
+    EXPECT_EQ(content, "leaf");
 }
 
 TEST(FileSystemCrossVolumeTests, AMoveWithinOneVolumeStaysAtomicAndRemovesTheSource)

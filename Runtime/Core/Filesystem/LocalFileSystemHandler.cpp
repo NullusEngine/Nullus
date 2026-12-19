@@ -515,14 +515,58 @@ bool LocalFileSystemHandler::Copy(FileEntryData& from, FileEntryData& to)
     return true;
 }
 
+#if defined(_WIN32)
+namespace
+{
+std::optional<ULONGLONG> DirectoryVolume(const fs::path& path, DWORD access)
+{
+    const auto handle = ::CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return {};
+    FILE_ID_INFO info{};
+    const auto success = ::GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info));
+    ::CloseHandle(handle);
+    if (!success)
+        return {};
+    return info.VolumeSerialNumber;
+}
+
+bool IsCrossVolumeDirectoryMove(const fs::path& source, const fs::path& destination)
+{
+    const auto attributes = ::GetFileAttributesW(source.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) || ::GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES || ::GetLastError() != ERROR_FILE_NOT_FOUND)
+        return false;
+    const auto from = DirectoryVolume(source, DELETE | FILE_READ_ATTRIBUTES);
+    const auto parent = destination.has_parent_path() ? destination.parent_path() : fs::path(L".");
+    const auto to = DirectoryVolume(parent, FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES);
+    return from && to && *from != *to;
+}
+} // namespace
+#endif
+
 bool LocalFileSystemHandler::AtomicMove(FileEntryData& from, FileEntryData& to)
 {
+    const fs::path source(from.m_path);
+    const fs::path destination(to.m_path);
     std::error_code error;
-    fs::rename(fs::path(from.m_path), fs::path(to.m_path), error);
+#if defined(_WIN32)
+    // MOVEFILE_COPY_ALLOWED would silently make a cross-volume file rename non-atomic.
+    if (!::MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        const auto code = ::GetLastError();
+        // Windows may report ACCESS_DENIED for a cross-volume directory rename.
+        if (code == ERROR_NOT_SAME_DEVICE || (code == ERROR_ACCESS_DENIED && IsCrossVolumeDirectoryMove(source, destination)))
+        {
+            Fail(from, kFileSystemErrorCrossVolumeMove);
+            return false;
+        }
+        error = std::error_code(static_cast<int>(code), std::system_category());
+    }
+#else
+    fs::rename(source, destination, error);
+#endif
     if (error)
     {
-        // NOT falling back to copy-then-delete: the caller asked for atomicity, and a non-atomic fallback is the
-        // thing it wanted to avoid. Cross-device is reported so the caller can decide.
         Fail(from, Translate(error));
         return false;
     }

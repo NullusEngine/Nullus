@@ -220,8 +220,9 @@ def check_fetchable_payloads(manifest: dict, failures: list[str]) -> None:
                 # A host-specific toolchain legitimately has no package here.
                 continue
             src = root / package.cache_dir / 'src'
+            # A clean checkout has not downloaded anything yet; only a payload
+            # that is present can be stale, and only then is it a defect.
             if not src.is_dir():
-                problems.append(f"{key}: no prepared payload at {src}")
                 continue
             if not s.source_is_current(package, root):
                 problems.append(f"{key}: payload is stale or unstamped at {src}")

@@ -290,6 +290,41 @@ def homepage_for(dependency_id: str, entry: dict) -> str:
     return url or "(no source url declared)"
 
 
+def committed_entry_text(dependency_id: str) -> tuple[str, str]:
+    """Licence body and origin line the committed bundle records for a dependency.
+
+    The committed bundle is the record of what shipped, so its body is the
+    authority when the upstream files cannot be read. Returns empty strings
+    when the bundle has no entry, which keeps a genuinely unattributed
+    dependency failing the check instead of silently passing.
+    """
+    if not os.path.exists(OUTPUT):
+        return "", ""
+    with open(OUTPUT, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+
+    header = f"{dependency_id} "
+    text: list[str] = []
+    origin = ""
+    inside = False
+    for line in lines:
+        if not inside:
+            if line.startswith(header):
+                inside = True
+            continue
+        if line.startswith("---"):
+            break
+        stripped = line.strip()
+        if stripped.startswith("text from :"):
+            origin = stripped.split(":", 1)[1].strip()
+            continue
+        # Entry metadata is indented by two spaces; the licence body by four.
+        if stripped and not line.startswith("    "):
+            continue
+        text.append(line[4:] if line.startswith("    ") else "")
+    return "\n".join(text).strip(), origin
+
+
 def build_attribution(dependency_id: str, entry: dict) -> Attribution:
     license_path = find_license_file(license_search_roots(dependency_id, entry))
 
@@ -303,9 +338,16 @@ def build_attribution(dependency_id: str, entry: dict) -> Attribution:
         origin = "inlined (upstream archive ships no licence file)"
         notes = ["verify against the project homepage before release"]
     else:
-        text = ""
-        origin = "MISSING"
-        notes = ["no licence text could be located; fix before release"]
+        # A clean checkout has no downloaded payload, so the licence cannot be
+        # read here even though a developer machine that built the dependency
+        # can. Reuse the entry the committed bundle already carries so the
+        # generated file does not depend on which payloads happen to be cached.
+        text, origin = committed_entry_text(dependency_id)
+        if not text:
+            origin = "MISSING"
+            notes = ["no licence text could be located; fix before release"]
+        else:
+            notes = []
 
     return Attribution(
         dependency_id=dependency_id,

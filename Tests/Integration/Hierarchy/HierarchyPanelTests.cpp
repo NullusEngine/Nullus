@@ -289,20 +289,25 @@ TEST(EditorMainWindowInputTests, WheelSentToTheFocusWindowReachesTheHoveredChild
     RECT childRect{};
     ASSERT_TRUE(GetWindowRect(childHwnd, &childRect));
 
-    // Windows delivers WM_MOUSEWHEEL to the focus window; the backend must retarget it to the
-    // child under the pointer so the hovered panel scrolls without a prior click.
-    SendMessageW(mainHwnd, WM_MOUSEWHEEL, MAKELPARAM(0, 120),
-        MAKELPARAM((childRect.left + childRect.right) / 2, (childRect.top + childRect.bottom) / 2));
-
+    const auto screen = MAKELPARAM((childRect.left + childRect.right) / 2, (childRect.top + childRect.bottom) / 2);
     const auto childId = backend.FindWindowId(reinterpret_cast<uintptr_t>(childHwnd));
     ASSERT_TRUE(childId);
-    bool reachedChild = false;
-    for (const auto& event : inputManager.GetInputSystem().GetEvents())
+    auto expectWheel = [&](UINT message, NLS::Input::WindowId expected)
     {
-        if (event.type == NLS::Input::InputEventType::Wheel && event.window == childId)
-            reachedChild = true;
-    }
-    EXPECT_TRUE(reachedChild);
+        const auto previous = inputManager.GetInputSystem().GetEvents().size();
+        SendMessageW(mainHwnd, message, MAKELPARAM(0, WHEEL_DELTA), screen);
+        const auto& events = inputManager.GetInputSystem().GetEvents();
+        ASSERT_GT(events.size(), previous);
+        const auto& wheel = events.back();
+        ASSERT_EQ(wheel.type, NLS::Input::InputEventType::Wheel);
+        EXPECT_EQ(wheel.window, expected);
+        EXPECT_EQ(wheel.x, message == WM_MOUSEHWHEEL ? -1 : 0);
+        EXPECT_EQ(wheel.y, message == WM_MOUSEWHEEL ? 1 : 0);
+    };
+    expectWheel(WM_MOUSEWHEEL, childId);
+    expectWheel(WM_MOUSEHWHEEL, childId);
+    ShowWindow(childHwnd, SW_HIDE);
+    expectWheel(WM_MOUSEWHEEL, backend.GetMainWindowId());
 #else
     GTEST_SKIP() << "the wheel retarget regression is Win32-only.";
 #endif

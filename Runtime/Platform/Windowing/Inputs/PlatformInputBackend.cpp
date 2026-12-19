@@ -1446,32 +1446,47 @@ LRESULT CALLBACK PlatformInputBackend::Registration::WindowProc(HWND hwnd, UINT 
         event.type = WindowInputEventType::Wheel;
         if (message == WM_MOUSEWHEEL) event.y = static_cast<double>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
         else event.x = -static_cast<double>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
-        // The wheel message goes to the focus window, so wheeling over another panel would land
-        // on the previously clicked one. Retarget to the window under the pointer, as the raw
-        // input path already does, unless a capture owns the pointer.
-        if (!r->backend->m_captureWindow)
+        const POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        const auto registered = [&](HWND target) -> Registration*
         {
-            const POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            if (const HWND hovered = WindowFromPoint(screen); hovered != nullptr && hovered != hwnd)
+            for (const auto& entry : r->backend->m_registrations)
+                if (entry && entry->nativeHandle == reinterpret_cast<uintptr_t>(target))
+                    return entry.get();
+            return nullptr;
+        };
+        if (const auto capture = r->backend->m_captureWindow)
+        {
+            for (const auto& entry : r->backend->m_registrations)
+                if (entry && entry->id == capture)
+                    targetRegistration = entry.get();
+            break;
+        }
+        // A wheel message targets focus. Desktop hit testing can see an unrelated
+        // overlay, so retain the receiving hierarchy when no registered window is hit.
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (const auto hovered = WindowFromPoint(screen))
+        {
+            for (auto current = hovered; current; current = GetAncestor(current, GA_PARENT))
             {
-                auto hoveredId = r->backend->FindWindowId(reinterpret_cast<uintptr_t>(hovered));
-                if (!hoveredId)
+                if (auto* hit = registered(current))
                 {
-                    if (const HWND root = GetAncestor(hovered, GA_ROOT); root != nullptr && root != hovered)
-                        hoveredId = r->backend->FindWindowId(reinterpret_cast<uintptr_t>(root));
-                }
-                if (hoveredId)
-                {
-                    for (const auto& entry : r->backend->m_registrations)
-                    {
-                        if (entry && entry->id == hoveredId)
-                        {
-                            targetRegistration = entry.get();
-                            break;
-                        }
-                    }
+                    targetRegistration = hit;
+                    root = current;
+                    break;
                 }
             }
+        }
+        for (auto current = root; current;)
+        {
+            auto client = screen;
+            if (!ScreenToClient(current, &client))
+                break;
+            const auto child = ChildWindowFromPointEx(current, client, CWP_SKIPDISABLED | CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if (!child || child == current)
+                break;
+            if (auto* hit = registered(child))
+                targetRegistration = hit;
+            current = child;
         }
         break;
     }

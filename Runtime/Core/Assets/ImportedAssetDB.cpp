@@ -61,11 +61,33 @@ struct DecodedDatabase
 };
 
 constexpr size_t kDecodedDatabaseLimit = 4u;
-std::mutex decodedDatabaseMutex;
-std::unordered_map<std::string, DecodedDatabase> decodedDatabases;
 
-std::mutex artifactCommitObserversMutex;
-std::unordered_map<std::string, std::weak_ptr<std::atomic<uint64_t>>> artifactCommitObservers;
+// Function-local statics: the decoded cache and the observer registry are
+// reached from commit notifications that can arrive while the process is
+// shutting down, and a namespace-scope mutex may already be destroyed by then.
+std::mutex& DecodedDatabaseMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, DecodedDatabase>& DecodedDatabases()
+{
+    static std::unordered_map<std::string, DecodedDatabase> databases;
+    return databases;
+}
+
+std::mutex& ArtifactCommitObserversMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, std::weak_ptr<std::atomic<uint64_t>>>& ArtifactCommitObservers()
+{
+    static std::unordered_map<std::string, std::weak_ptr<std::atomic<uint64_t>>> observers;
+    return observers;
+}
 
 std::string ArtifactCommitObserverKey(const std::filesystem::path& path)
 {
@@ -83,13 +105,13 @@ void NotifyArtifactDatabaseCommit(const std::filesystem::path& path)
 {
     std::shared_ptr<std::atomic<uint64_t>> revision;
     {
-        std::lock_guard lock(artifactCommitObserversMutex);
-        const auto found = artifactCommitObservers.find(ArtifactCommitObserverKey(path));
-        if (found == artifactCommitObservers.end())
+        std::lock_guard lock(ArtifactCommitObserversMutex());
+        const auto found = ArtifactCommitObservers().find(ArtifactCommitObserverKey(path));
+        if (found == ArtifactCommitObservers().end())
             return;
         revision = found->second.lock();
         if (!revision)
-            artifactCommitObservers.erase(found);
+            ArtifactCommitObservers().erase(found);
     }
     if (revision)
         revision->fetch_add(1u, std::memory_order_release);
@@ -673,8 +695,8 @@ std::function<void()>& ArtifactDatabaseBeforeCommitForTestingStorage()
 std::shared_ptr<const std::atomic<uint64_t>> ObserveArtifactDatabaseCommits(
     const std::filesystem::path& path)
 {
-    std::lock_guard lock(artifactCommitObserversMutex);
-    auto& entry = artifactCommitObservers[ArtifactCommitObserverKey(path)];
+    std::lock_guard lock(ArtifactCommitObserversMutex());
+    auto& entry = ArtifactCommitObservers()[ArtifactCommitObserverKey(path)];
     auto revision = entry.lock();
     if (!revision)
     {
@@ -1613,9 +1635,9 @@ bool ImportedAssetDB::SaveImpl(
     if (changes)
     {
         // Only rows selected by the committed transaction may become visible to other readers.
-        std::lock_guard lock(decodedDatabaseMutex);
-        const auto previous = decodedDatabases.find(databasePath);
-        if (previous != decodedDatabases.end() && previous->second.data.m_snapshotRevision + 1u == transactionRevision && previous->second.data.m_snapshotIdentity == persistedIdentity.value_or(std::string{}))
+        std::lock_guard lock(DecodedDatabaseMutex());
+        const auto previous = DecodedDatabases().find(databasePath);
+        if (previous != DecodedDatabases().end() && previous->second.data.m_snapshotRevision + 1u == transactionRevision && previous->second.data.m_snapshotIdentity == persistedIdentity.value_or(std::string{}))
         {
             try
             {
@@ -1637,7 +1659,7 @@ bool ImportedAssetDB::SaveImpl(
             catch (...)
             {
                 // The disk commit already succeeded. Force a fresh decode after any cache failure.
-                decodedDatabases.erase(previous);
+                DecodedDatabases().erase(previous);
             }
         }
     }
@@ -1733,9 +1755,9 @@ bool ImportedAssetDB::Load(const std::filesystem::path& path)
     const auto stamp = ArtifactDatabaseDataFileStamp(path);
     if (!stamp.empty())
     {
-        std::lock_guard lock(decodedDatabaseMutex);
-        const auto cached = decodedDatabases.find(databasePath);
-        if (cached != decodedDatabases.end() && cached->second.stamp == stamp && cached->second.data.m_snapshotRevision == revision && cached->second.data.m_snapshotIdentity == databaseIdentity)
+        std::lock_guard lock(DecodedDatabaseMutex());
+        const auto cached = DecodedDatabases().find(databasePath);
+        if (cached != DecodedDatabases().end() && cached->second.stamp == stamp && cached->second.data.m_snapshotRevision == revision && cached->second.data.m_snapshotIdentity == databaseIdentity)
         {
             *this = cached->second.data;
             return true;
@@ -2067,10 +2089,10 @@ bool ImportedAssetDB::Load(const std::filesystem::path& path)
     m_snapshotIdentity = databaseIdentity;
     if (!stamp.empty())
     {
-        std::lock_guard lock(decodedDatabaseMutex);
-        if (decodedDatabases.size() >= kDecodedDatabaseLimit && !decodedDatabases.contains(databasePath))
-            decodedDatabases.erase(decodedDatabases.begin());
-        decodedDatabases.insert_or_assign(databasePath, DecodedDatabase{stamp, *this});
+        std::lock_guard lock(DecodedDatabaseMutex());
+        if (DecodedDatabases().size() >= kDecodedDatabaseLimit && !DecodedDatabases().contains(databasePath))
+            DecodedDatabases().erase(DecodedDatabases().begin());
+        DecodedDatabases().insert_or_assign(databasePath, DecodedDatabase{stamp, *this});
     }
     mdb_txn_abort(transaction.txn);
     transaction.txn = nullptr;

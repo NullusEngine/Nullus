@@ -88,13 +88,18 @@ jobs:
           echo "DXC_PATH=${dxc_path}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${PWD}/ThirdParty/DirectXShaderCompiler/lib:${PWD}/ThirdParty/DirectXShaderCompiler/bin:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
+      # ccache addresses objects by their own content hash, so the cache key only
+      # has to separate toolchains: binding it to the CMake files made every
+      # source change start from an empty cache even though the objects for the
+      # unchanged translation units were still valid.
       - name: Cache the compiler output
         timeout-minutes: 10
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-linux-${{ hashFiles('CMakeLists.txt', 'Runtime/**/CMakeLists.txt', 'Tests/**/CMakeLists.txt', 'Project/**/CMakeLists.txt') }}
+          key: ccache-linux-${{ runner.os }}-${{ hashFiles('CMakePresets.json') }}
           restore-keys: |
+            ccache-linux-${{ runner.os }}-
             ccache-linux-
 
       - name: Build

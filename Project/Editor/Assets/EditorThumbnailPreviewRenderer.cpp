@@ -254,19 +254,12 @@ std::optional<NLS::Render::TextureArtifactData> BuildThumbnailPreviewTextureArti
 }
 
 bool ShouldRetainThumbnailPreviewTexturePath(
-    const bool headerProbeQueued,
-    const bool headerProbeInFlight,
     const bool deferredArtifactQueued,
     const bool artifactInFlight,
     const bool uploadInFlight,
     const bool resourceReady)
 {
-    return headerProbeQueued ||
-        headerProbeInFlight ||
-        deferredArtifactQueued ||
-        artifactInFlight ||
-        uploadInFlight ||
-        resourceReady;
+    return deferredArtifactQueued || artifactInFlight || uploadInFlight || resourceReady;
 }
 
 struct ThumbnailPreviewTextureArtifactJobState
@@ -274,12 +267,6 @@ struct ThumbnailPreviewTextureArtifactJobState
     std::promise<std::optional<NLS::Render::TextureArtifactData>> promise;
     std::filesystem::path path;
     std::shared_ptr<std::atomic_bool> cancellationFlag = std::make_shared<std::atomic_bool>(false);
-};
-
-struct ThumbnailPreviewTextureHeaderProbeJobState
-{
-    std::promise<std::optional<NLS::Render::TextureArtifactHeaderPreview>> promise;
-    std::filesystem::path path;
 };
 
 void SetThumbnailPreviewTexturePromiseValue(
@@ -293,65 +280,6 @@ void SetThumbnailPreviewTexturePromiseValue(
     catch (...)
     {
     }
-}
-
-void SetThumbnailPreviewTextureHeaderProbePromiseValue(
-    ThumbnailPreviewTextureHeaderProbeJobState& state,
-    std::optional<NLS::Render::TextureArtifactHeaderPreview> value)
-{
-    try
-    {
-        state.promise.set_value(std::move(value));
-    }
-    catch (...)
-    {
-    }
-}
-
-std::future<std::optional<NLS::Render::TextureArtifactHeaderPreview>>
-ScheduleThumbnailPreviewTextureHeaderProbe(const std::string& path)
-{
-    auto state = std::make_unique<ThumbnailPreviewTextureHeaderProbeJobState>();
-    state->path = NLS::Core::TextureManager::ResolveResourcePath(path);
-    auto future = state->promise.get_future();
-    auto* statePtr = state.release();
-
-    NLS::Base::BackgroundJobDesc desc {};
-    desc.userData = statePtr;
-    desc.cancelUserData = statePtr;
-    desc.debugName = "EditorThumbnailPreviewRenderer.ProbeTextureHeader";
-    desc.priority = NLS::Base::JobPriority::Normal;
-    desc.function = [](void* userData)
-    {
-        std::unique_ptr<ThumbnailPreviewTextureHeaderProbeJobState> ownedState(
-            static_cast<ThumbnailPreviewTextureHeaderProbeJobState*>(userData));
-        try
-        {
-            SetThumbnailPreviewTextureHeaderProbePromiseValue(
-                *ownedState,
-                NLS::Render::ReadTextureArtifactHeaderPreview(
-                    ownedState->path,
-                    64u * 1024u));
-        }
-        catch (...)
-        {
-            SetThumbnailPreviewTextureHeaderProbePromiseValue(*ownedState, std::nullopt);
-        }
-    };
-    desc.cancelFunction = [](void* userData)
-    {
-        std::unique_ptr<ThumbnailPreviewTextureHeaderProbeJobState> ownedState(
-            static_cast<ThumbnailPreviewTextureHeaderProbeJobState*>(userData));
-        SetThumbnailPreviewTextureHeaderProbePromiseValue(*ownedState, std::nullopt);
-    };
-
-    const auto handle = NLS::Base::ScheduleBackgroundJob(desc);
-    if (handle.id == 0u)
-    {
-        std::unique_ptr<ThumbnailPreviewTextureHeaderProbeJobState> ownedState(statePtr);
-        throw std::runtime_error("thumbnail texture header probe scheduling rejected");
-    }
-    return future;
 }
 
 std::future<std::optional<NLS::Render::TextureArtifactData>>
@@ -3157,16 +3085,12 @@ bool ShouldWaitForPrefabPreviewMaterialResourceTableForTesting(
 }
 
 bool ShouldRetainThumbnailPreviewTexturePathForTesting(
-    const bool headerProbeQueued,
-    const bool headerProbeInFlight,
     const bool deferredArtifactQueued,
     const bool artifactInFlight,
     const bool uploadInFlight,
     const bool resourceReady)
 {
     return ShouldRetainThumbnailPreviewTexturePath(
-        headerProbeQueued,
-        headerProbeInFlight,
         deferredArtifactQueued,
         artifactInFlight,
         uploadInFlight,
@@ -4504,7 +4428,6 @@ private:
         // queue first keeps the main-thread pump non-blocking while preserving
         // the existing reduced-artifact fallback semantics.
         PollThumbnailPreviewTextureUploads();
-        PollThumbnailPreviewTextureHeaderProbes();
 
         size_t completedTextureCount = 0u;
         for (auto iterator = m_thumbnailTextureFutures.begin();
@@ -4553,10 +4476,6 @@ private:
             const bool resourceReady =
                 m_thumbnailTextureResources.find(path) != m_thumbnailTextureResources.end();
             const bool retained = ShouldRetainThumbnailPreviewTexturePath(
-                m_thumbnailTextureHeaderProbePaths.find(path) !=
-                    m_thumbnailTextureHeaderProbePaths.end(),
-                m_thumbnailTextureHeaderProbeFutures.find(path) !=
-                    m_thumbnailTextureHeaderProbeFutures.end(),
                 m_thumbnailTextureDeferredPaths.find(path) !=
                     m_thumbnailTextureDeferredPaths.end(),
                 m_thumbnailTextureFutures.find(path) !=
@@ -4579,81 +4498,9 @@ private:
         }
     }
 
-    void PollThumbnailPreviewTextureHeaderProbes()
-    {
-        size_t completedProbeCount = 0u;
-        for (auto iterator = m_thumbnailTextureHeaderProbeFutures.begin();
-            iterator != m_thumbnailTextureHeaderProbeFutures.end() &&
-            completedProbeCount < kThumbnailPreviewMaterialTextureMaxInFlight;)
-        {
-            if (iterator->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-            {
-                ++iterator;
-                continue;
-            }
-
-            const auto path = iterator->first;
-            std::optional<NLS::Render::TextureArtifactHeaderPreview> header;
-            try
-            {
-                header = iterator->second.get();
-            }
-            catch (...)
-            {
-            }
-            iterator = m_thumbnailTextureHeaderProbeFutures.erase(iterator);
-            m_thumbnailTextureHeaderProbePaths.erase(path);
-            ++completedProbeCount;
-
-            if (header.has_value() &&
-                (std::max)(header->width, header->height) >
-                    kThumbnailPreviewMaterialTextureMaxDimension)
-            {
-                m_thumbnailTextureDeferredPaths.insert(path);
-                continue;
-            }
-
-            m_thumbnailTexturePaths.erase(path);
-            m_thumbnailTextureFallbackPaths.insert(path);
-        }
-    }
-
     void StartDeferredThumbnailPreviewTextureLoads()
     {
-        size_t inFlightCount =
-            m_thumbnailTextureHeaderProbeFutures.size() +
-            m_thumbnailTextureFutures.size() +
-            m_thumbnailTextureUploadRequests.size();
-        for (auto iterator = m_thumbnailTextureHeaderProbePaths.begin();
-            iterator != m_thumbnailTextureHeaderProbePaths.end() &&
-            inFlightCount < kThumbnailPreviewMaterialTextureMaxInFlight;)
-        {
-            const auto path = *iterator;
-            if (m_thumbnailTextureHeaderProbeFutures.find(path) !=
-                m_thumbnailTextureHeaderProbeFutures.end() ||
-                m_thumbnailTextureFutures.find(path) != m_thumbnailTextureFutures.end() ||
-                m_thumbnailTextureUploadRequests.find(path) != m_thumbnailTextureUploadRequests.end() ||
-                m_thumbnailTextureResources.find(path) != m_thumbnailTextureResources.end())
-            {
-                iterator = m_thumbnailTextureHeaderProbePaths.erase(iterator);
-                continue;
-            }
-            try
-            {
-                m_thumbnailTextureHeaderProbeFutures.emplace(
-                    path,
-                    ScheduleThumbnailPreviewTextureHeaderProbe(path));
-                ++inFlightCount;
-                iterator = m_thumbnailTextureHeaderProbePaths.erase(iterator);
-            }
-            catch (...)
-            {
-                m_thumbnailTexturePaths.erase(path);
-                m_thumbnailTextureFallbackPaths.insert(path);
-                iterator = m_thumbnailTextureHeaderProbePaths.erase(iterator);
-            }
-        }
-
+        size_t inFlightCount = m_thumbnailTextureFutures.size() + m_thumbnailTextureUploadRequests.size();
         for (auto iterator = m_thumbnailTextureDeferredPaths.begin();
             iterator != m_thumbnailTextureDeferredPaths.end() &&
             inFlightCount < kThumbnailPreviewMaterialTextureMaxInFlight;)
@@ -4723,7 +4570,7 @@ private:
             if (textureManager.TryProbeAsyncArtifactLoad(path) == NLS::Core::TextureManager::AsyncArtifactLoadProbeResult::Pending)
                 continue;
             m_thumbnailTexturePaths.insert(genericPath);
-            m_thumbnailTextureHeaderProbePaths.insert(genericPath);
+            m_thumbnailTextureDeferredPaths.insert(genericPath);
         }
         StartDeferredThumbnailPreviewTextureLoads();
     }
@@ -5035,23 +4882,13 @@ private:
                 std::to_string(textureDiagnostics.previewQueuedRequests) +
                  "|stateTexturePathsToPump=" +
                  std::to_string(state.texturePathsToPump.size());
-            telemetryPath +=
-                "|thumbnailTexturePaths=" +
-                std::to_string(m_thumbnailTexturePaths.size()) +
-                "|thumbnailTextureHeaderQueued=" +
-                std::to_string(m_thumbnailTextureHeaderProbePaths.size()) +
-                "|thumbnailTextureHeaderInFlight=" +
-                std::to_string(m_thumbnailTextureHeaderProbeFutures.size()) +
-                "|thumbnailTextureDeferred=" +
-                std::to_string(m_thumbnailTextureDeferredPaths.size()) +
-                "|thumbnailTextureArtifactInFlight=" +
-                std::to_string(m_thumbnailTextureFutures.size()) +
-                "|thumbnailTextureUploadInFlight=" +
-                std::to_string(m_thumbnailTextureUploadRequests.size()) +
-                "|thumbnailTextureResources=" +
-                std::to_string(m_thumbnailTextureResources.size()) +
-                "|thumbnailTextureFallback=" +
-                std::to_string(m_thumbnailTextureFallbackPaths.size());
+            telemetryPath += "|thumbnailTexturePaths=" + std::to_string(m_thumbnailTexturePaths.size());
+            telemetryPath += "|thumbnailTextureBytes=" + std::to_string(m_thumbnailTextureBytes);
+            telemetryPath += "|thumbnailTextureDeferred=" + std::to_string(m_thumbnailTextureDeferredPaths.size());
+            telemetryPath += "|thumbnailTextureArtifactInFlight=" + std::to_string(m_thumbnailTextureFutures.size());
+            telemetryPath += "|thumbnailTextureUploadInFlight=" + std::to_string(m_thumbnailTextureUploadRequests.size());
+            telemetryPath += "|thumbnailTextureResources=" + std::to_string(m_thumbnailTextureResources.size());
+            telemetryPath += "|thumbnailTextureFallback=" + std::to_string(m_thumbnailTextureFallbackPaths.size());
             // Counts alone cannot distinguish a genuinely slow artifact from
             // a path-identity mismatch. Keep a bounded sample of the exact
             // paths selected for the manager pump so a stalled continuation
@@ -7830,13 +7667,8 @@ private:
     std::unordered_set<std::string> m_textureInterestPaths;
     std::string m_textureInterestRequestKey;
     std::unordered_set<std::string> m_thumbnailTexturePaths;
-    std::unordered_set<std::string> m_thumbnailTextureHeaderProbePaths;
     std::unordered_set<std::string> m_thumbnailTextureDeferredPaths;
     std::unordered_set<std::string> m_thumbnailTextureFallbackPaths;
-    std::unordered_map<
-        std::string,
-        std::future<std::optional<NLS::Render::TextureArtifactHeaderPreview>>>
-        m_thumbnailTextureHeaderProbeFutures;
     std::unordered_map<
         std::string,
         std::future<std::optional<NLS::Render::TextureArtifactData>>> m_thumbnailTextureFutures;

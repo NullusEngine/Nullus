@@ -6827,18 +6827,11 @@ TEST(AssetThumbnailBehaviorTests, OrphanedThumbnailTexturePathDoesNotRemainPendi
 {
     using namespace NLS::Editor;
 
-    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        true, false, false, false, false, false));
-    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        false, false, true, false, false, false));
-    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        false, false, false, true, false, false));
-    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        false, false, false, false, true, false));
-    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        false, false, false, false, false, true));
-    EXPECT_FALSE(ShouldRetainThumbnailPreviewTexturePathForTesting(
-        false, false, false, false, false, false));
+    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(true, false, false, false));
+    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(false, true, false, false));
+    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(false, false, true, false));
+    EXPECT_TRUE(ShouldRetainThumbnailPreviewTexturePathForTesting(false, false, false, true));
+    EXPECT_FALSE(ShouldRetainThumbnailPreviewTexturePathForTesting(false, false, false, false));
 }
 
 TEST(AssetThumbnailBehaviorTests, MeshArtifactPumpQueuesRuntimeUploadWithoutCreatingMeshInline)

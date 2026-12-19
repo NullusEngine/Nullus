@@ -815,6 +815,25 @@ TEST(TextureResourceLifecycleTests, PreviewMipChainRebasesOnlyTheSelectedLevels)
     EXPECT_FALSE(LoadTextureArtifactForSize(file.path, 8, TextureMipSelection::FitMipChain));
 }
 
+TEST(TextureResourceLifecycleTests, SmallPreviewTextureUploadsAllImportedLevelsWithoutResizing)
+{
+    using namespace NLS::Render;
+    TextureMipFile file;
+    WriteBytes(file.path, SerializeTextureArtifact(file.texture));
+    auto chain = LoadTextureArtifactForSize(file.path, 512u, TextureMipSelection::FitMipChain);
+    ASSERT_TRUE(chain);
+    const auto upload = BuildRuntimeTextureUploadRequest("preview", *chain, RHIDeviceCapabilities{});
+    ASSERT_TRUE(upload);
+    EXPECT_EQ(upload->desc.extent.width, 8u);
+    EXPECT_EQ(upload->desc.extent.height, 4u);
+    EXPECT_EQ(upload->desc.mipLevels, 3u);
+    EXPECT_EQ(upload->desc.colorSpace, TextureColorSpace::SRGB);
+    ASSERT_EQ(upload->mips.size(), 3u);
+    EXPECT_EQ(upload->mips.front().pixels, file.texture.mips.front().pixels);
+    EXPECT_EQ(upload->mips.back().pixels, file.texture.mips.back().pixels);
+    EXPECT_EQ(upload->ByteSize(), 168u);
+}
+
 TEST(TextureResourceLifecycleTests, PreviewMipChainRejectsCorruptSmallerLevels)
 {
     using namespace NLS::Render;

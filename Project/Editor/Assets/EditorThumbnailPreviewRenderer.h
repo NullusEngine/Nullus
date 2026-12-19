@@ -294,9 +294,15 @@ bool ShouldWaitForPrefabPreviewMaterialResourceTableForTesting(
     size_t contentionCount,
     bool allowNewResourceRequests,
     bool sceneResourceResolutionBlocking);
+/**
+ * @brief Checks whether a preview path can still resolve.
+ * @param deferredArtifactQueued Waiting for a load slot.
+ * @param artifactInFlight Reading the selected mip levels.
+ * @param uploadInFlight Waiting for GPU publication.
+ * @param resourceReady Owned by the preview cache.
+ * @return Whether the path has a live owner.
+ */
 bool ShouldRetainThumbnailPreviewTexturePathForTesting(
-    bool headerProbeQueued,
-    bool headerProbeInFlight,
     bool deferredArtifactQueued,
     bool artifactInFlight,
     bool uploadInFlight,

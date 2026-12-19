@@ -3346,7 +3346,12 @@ Shader "Nullus/StandardPBR"
     StoreModelTextureResolutionSettings(*modelMeta, settings);
     ASSERT_TRUE(modelMeta->Save(root / "Assets" / "Models" / "BatchTextureHero.gltf.meta"));
 
+    struct ResetSaveFailure
+    {
+        ~ResetSaveFailure() { SetArtifactDatabaseFailSaveAttemptForTesting(0u); }
+    } resetSaveFailure;
     ResetArtifactDatabaseSaveAttemptCountForTesting();
+    SetArtifactDatabaseFailSaveAttemptForTesting(2u);
     ResetAssetDatabaseArtifactManifestCurrentCheckCountForTesting();
     ImportProgressTracker importProgress;
     ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAssetFromCurrentDatabase(
@@ -3355,10 +3360,8 @@ Shader "Nullus/StandardPBR"
         1u,
         database))
         << FormatAssetDiagnostics(NLS::Editor::AssetDatabase::GetDiagnostics(database));
-    // Per-source commits: one transaction per published manifest (model,
-    // two auto-imported textures, and the shader dependency).
-    EXPECT_EQ(GetArtifactDatabaseSaveAttemptCountForTesting(), 4u)
-        << "Model import publishes each manifest in its own ArtifactDB transaction.";
+    EXPECT_EQ(GetArtifactDatabaseSaveAttemptCountForTesting(), 1u)
+        << "The model and all dependencies must publish together.";
     EXPECT_EQ(GetAssetDatabaseArtifactManifestCurrentCheckCountForTesting(), 0u)
         << "Freshly imported model and texture manifests should publish as known-current without rehashing sources.";
 
@@ -3369,6 +3372,8 @@ Shader "Nullus/StandardPBR"
 
     ImportedAssetDB artifactDatabase;
     ASSERT_TRUE(artifactDatabase.Load(root / "Library" / "ArtifactDB"));
+    const auto modelId = ParseAssetId(NLS::Editor::AssetDatabase::AssetPathToGUID("Assets/Models/BatchTextureHero.gltf", database));
+    EXPECT_NE(artifactDatabase.Find(modelId, "prefab:BatchTextureHero", "editor"), nullptr);
     EXPECT_NE(artifactDatabase.Find(textureAId, "texture:main", TextureArtifactTargetPlatformForTest()), nullptr);
     EXPECT_NE(artifactDatabase.Find(textureBId, "texture:main", TextureArtifactTargetPlatformForTest()), nullptr);
 

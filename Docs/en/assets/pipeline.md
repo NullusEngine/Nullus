@@ -109,6 +109,8 @@ On normal startup, the editor checks the shared compiler revision and reflection
 
 ### Publish cooked assets
 
+When the editor imports an asset, it commits the asset and its imported dependencies together in the same `ArtifactDB`. If a source file or its `.meta` changes before commit, or the write fails, the database retains the previously committed records.
+
 `NullusBuild` uses `ImportedAssetDB::SaveUpsertsIfUnchanged` to commit the source and target records written by a cook in one transaction in `Library/ArtifactDB`. For example, cooking a model with embedded textures publishes the model and newly generated textures together. Records for other platforms stay intact.
 
 The cook checks the database revision and its inputs before commit. If it reports `cook-database-conflict`, wait for other writers to finish and retry. For `cook-stale-result`, save the source files, `.meta` files and dependencies before running the cook again. Both errors leave the last committed manifests in place.

@@ -91,6 +91,8 @@ Asset Browser 提供：
 
 ### 发布 Cook 结果
 
+在编辑器中，导入一个资产时，主资产和本次导入的依赖会在同一个 `ArtifactDB` 中一起提交。若提交前源文件或 `.meta` 已更改，或者写入失败，数据库会保留上次提交的记录。
+
 `NullusBuild` 用 `ImportedAssetDB::SaveUpsertsIfUnchanged` 将本批写入的源资产和目标平台记录一起提交到 `Library/ArtifactDB`。例如，重新编译带内嵌纹理的模型时，模型与新生成的纹理一起发布，其他平台的记录保持原样。
 
 提交前会复查数据库版本和输入文件。若报告 `cook-database-conflict`，请等其他写入任务结束后重试。若报告 `cook-stale-result`，请确认源文件、`.meta` 和依赖已保存，再重新运行 Cook。这两种情况都会保留上次提交的清单。

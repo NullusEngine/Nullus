@@ -1295,6 +1295,11 @@ ObjectReferencePickerAssetSnapshot BuildObjectReferencePickerAssetSnapshot(const
 void PublishCurrentStateLocked(State& dbState);
 bool SaveArtifactManifestForAssetPath(State& dbState, const std::filesystem::path& absolutePath, const NLS::Core::ArtifactManifest& manifest, bool deferFlush = false);
 bool SaveArtifactDatabaseManifest(State& dbState, const NLS::Core::ArtifactManifest& manifest, bool deferFlush = false);
+bool CommitPublications(State& dbState,
+                        const std::filesystem::path& path,
+                        std::span<NLS::Core::AssetImportManager::Publication> sources,
+                        const std::pair<uint64_t, std::string>* expectedRevision,
+                        const std::function<bool()>& cancelled);
 bool FlushPublications(State& dbState);
 void PublishArtifactManifestToMemory(State& dbState, NLS::Core::ArtifactManifest manifest, bool markKnownCurrent = false);
 std::string MakeSubAssetKey(const AssetObjectRecord& asset);
@@ -3859,12 +3864,7 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
     const auto databaseKey = options.artifactDatabasePath.lexically_normal().generic_string();
     NLS::Cook::CookSummary summary;
     std::optional<NLS::Core::ArtifactManifest> manifest;
-    std::vector<std::pair<NLS::Core::ArtifactManifest, NLS::Core::AssetType>> committedDependencies;
-    // Imports cook against a private ImportedAssetDB snapshot without holding
-    // the project database lock, so independent assets can compile in parallel.
-    // The publish lock is taken only around each artifact-write window (see
-    // the stage callbacks below), and the commit at the end merges this
-    // import's manifests onto the latest database under the database lock.
+    // Cook outside the catalog lock so independent imports can compile concurrently.
     std::unique_lock<std::mutex> publishLock;
     NLS::Core::ImportedAssetDB workingDatabase;
     {
@@ -4134,79 +4134,24 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
                 publication.generated.push_back(std::move(*generated));
             }
         }
-        const bool hasGenerated = std::any_of(changes.begin(), changes.end(), [](const auto& publication)
-                                              { return !publication.generated.empty(); });
-        if (dbState.imports.DefersPublication() || hasGenerated)
+        if (cancelled())
+            return false;
+        const auto revision = workingDatabase.SnapshotRevision();
+        if (dbState.imports.DefersPublication())
         {
-            if (!dbState.imports.Stage(databaseKey, workingDatabase.SnapshotRevision(), std::move(changes)))
+            if (!dbState.imports.Stage(databaseKey, revision, std::move(changes)))
             {
                 AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "assetdatabase-artifactdb-conflict", options.artifactDatabasePath, "The catalog changed during deferred publication.");
                 return false;
             }
-            if (!dbState.imports.DefersPublication() && !FlushPublications(dbState))
-                return false;
         }
-        else if (summary.cooked)
+        else
         {
-            const std::lock_guard databaseLock(NLS::Core::ArtifactDatabasePathMutex(options.artifactDatabasePath));
-            NLS::Core::ImportedAssetDB latest;
-            if (NLS::Core::FilesystemQuery::Exists(options.artifactDatabasePath / "data.mdb").value && !latest.Load(options.artifactDatabasePath))
-            {
-                AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "assetdatabase-artifactdb-read-failed", options.artifactDatabasePath, latest.GetLastError());
+            // Generated children and cache hits depend on the exact snapshot used by the cook.
+            const bool pinned = !summary.cooked || std::any_of(changes.begin(), changes.end(), [](const auto& change)
+                                                               { return !change.generated.empty(); });
+            if (!CommitPublications(dbState, options.artifactDatabasePath, changes, pinned ? &revision : nullptr, cancelled))
                 return false;
-            }
-            std::vector<std::optional<NLS::Core::ArtifactManifest>> previous;
-            previous.reserve(changes.size());
-            for (const auto& change : changes)
-            {
-                previous.push_back(latest.BuildManifestForSource(change.manifest.sourceAssetId, change.manifest.targetPlatform));
-                latest.UpsertManifest(change.manifest, change.manifest.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
-            }
-
-            bool validationFailed = false;
-            const auto validate = [&](std::string& error)
-            {
-                if (cancelled())
-                {
-                    error = "Asset import was cancelled before ArtifactDB commit.";
-                    return false;
-                }
-                for (const auto& change : changes)
-                {
-                    if (!NLS::Cook::AssetCompiler::ValidatePublicationInputs(
-                            *change.validationOptions, change.source, change.outcome, latest, error))
-                    {
-                        validationFailed = true;
-                        return false;
-                    }
-                }
-                return true;
-            };
-
-            std::unordered_set<std::string> written;
-            for (size_t i = 0; i < changes.size(); ++i)
-            {
-                auto& change = changes[i];
-                if (!written.insert(change.manifest.sourceAssetId.ToString() + "|" + change.manifest.targetPlatform).second)
-                    continue;
-                std::string error;
-                if (!NLS::Core::WriteArtifactDatabaseManifest(
-                        options.artifactDatabasePath, change.manifest, change.manifest.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate, previous[i] ? &*previous[i] : nullptr, &error, validate))
-                {
-                    const bool conflict = error.find("before incremental commit") != std::string::npos;
-                    const auto code = cancelled()      ? "assetdatabase-import-cancelled" :
-                                      validationFailed ? "assetdatabase-import-stale" :
-                                      conflict         ? "assetdatabase-artifactdb-conflict" :
-                                                         "assetdatabase-artifactdb-save-failed";
-                    AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, code, options.artifactDatabasePath, std::move(error));
-                    return false;
-                }
-            }
-            for (auto& change : changes)
-            {
-                if (change.source != absolutePath)
-                    committedDependencies.emplace_back(std::move(change.manifest), change.outcome.inputMeta.assetType);
-            }
         }
     }
 
@@ -4224,12 +4169,6 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
 
     const auto publishedSubAssetKey = manifest->primarySubAssetKey;
     const bool deferPublication = dbState.imports.DefersPublication();
-    if (!deferPublication)
-    {
-        for (auto& [dependencyManifest, type] : committedDependencies)
-            PublishArtifactManifestToMemory(dbState, std::move(dependencyManifest), ShouldPublishKnownCurrentManifestSnapshotForAssetType(type));
-        PublishArtifactManifestToMemory(dbState, std::move(*manifest), summary.cooked != 0u && ShouldPublishKnownCurrentManifestSnapshotForAssetType(meta->assetType));
-    }
     if (summary.cooked != 0u && meta->assetType == NLS::Core::AssetType::ModelScene)
     {
         std::filesystem::path artifactPath;
@@ -4610,102 +4549,118 @@ void PublishArtifactManifestToMemory(State& dbState, NLS::Core::ArtifactManifest
         DistanceFieldBuildService::Queue(std::move(*details));
 }
 
+bool CommitPublications(State& dbState,
+                        const std::filesystem::path& path,
+                        std::span<NLS::Core::AssetImportManager::Publication> sources,
+                        const std::pair<uint64_t, std::string>* expectedRevision,
+                        const std::function<bool()>& cancelled)
+{
+    using Status = NLS::Core::ArtifactDatabaseSaveStatus;
+    std::unique_lock databaseLock(NLS::Core::ArtifactDatabasePathMutex(path));
+    NLS::Core::ImportedAssetDB database;
+    auto status = Status::Succeeded;
+    std::string error;
+    if (NLS::Core::FilesystemQuery::Exists(path / "data.mdb").value && !database.Load(path))
+    {
+        status = Status::StorageError;
+        error = database.GetLastError();
+    }
+    else if (expectedRevision && database.SnapshotRevision() != *expectedRevision)
+    {
+        status = Status::Conflict;
+        error = "ArtifactDB changed during the batch.";
+    }
+
+    std::vector<NLS::Core::ArtifactManifest> writes;
+    for (const auto& input : sources)
+    {
+        if (input.write)
+        {
+            database.UpsertManifest(input.manifest, input.manifest.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
+            writes.push_back(input.manifest);
+            for (const auto& generated : input.generated)
+            {
+                database.UpsertManifest(generated, generated.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
+                writes.push_back(generated);
+            }
+        }
+    }
+    const auto validate = [&](std::string& reason)
+    {
+        if (cancelled && cancelled())
+        {
+            reason = "Asset import was cancelled before ArtifactDB commit.";
+            return false;
+        }
+        for (const auto& input : sources)
+        {
+            const auto* root = FindEditorAssetRootForAbsolutePath(dbState.roots, input.source);
+            const auto meta = input.outcome.metaIsFile ? NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(input.source)) :
+                                                         std::optional<NLS::Core::AssetMeta>(input.outcome.inputMeta);
+            if (!root || !meta || (!input.outcome.metaIsFile && !root->readOnly))
+            {
+                reason = "Asset source or metadata is unavailable before ArtifactDB commit: " + input.source.generic_string();
+                return false;
+            }
+            auto options = input.validationOptions ? *input.validationOptions :
+                                                     EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, input.source), GetArtifactStagingRootForAssetPath(dbState, input.source), path);
+            if (!input.validationOptions)
+                options.target.artifactPlatform = input.manifest.targetPlatform;
+            if (options.target.artifactPlatform != input.manifest.targetPlatform || !NLS::Cook::AssetCompiler::ValidatePublicationInputs(options, input.source, input.outcome, database, reason))
+                return false;
+        }
+        return true;
+    };
+    if (status == Status::Succeeded)
+    {
+        if (!writes.empty())
+        {
+            if (!database.SaveSourcesIfUnchanged(path, writes, validate))
+            {
+                status = database.GetLastSaveStatus();
+                error = database.GetLastError();
+            }
+        }
+        else if (!validate(error))
+            status = Status::ValidationFailed;
+        else if (!database.IsSnapshotCurrent(path))
+        {
+            status = Status::Conflict;
+            error = "ArtifactDB changed during input validation.";
+        }
+    }
+    databaseLock.unlock();
+    if (status != Status::Succeeded)
+    {
+        const auto code = cancelled && cancelled()           ? "assetdatabase-import-cancelled" :
+                          status == Status::Conflict         ? "assetdatabase-artifactdb-conflict" :
+                          status == Status::ValidationFailed ? "assetdatabase-import-stale" :
+                                                               "assetdatabase-artifactdb-save-failed";
+        AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, code, path, "ArtifactDB could not be saved. " + error);
+        return false;
+    }
+    for (auto& item : sources)
+    {
+        const bool current = item.validationOptions && item.write && ShouldPublishKnownCurrentManifestSnapshotForAssetType(item.outcome.inputMeta.assetType);
+        PublishArtifactManifestToMemory(dbState, std::move(item.manifest), current);
+    }
+    return true;
+}
+
 bool FlushPublications(State& dbState)
 {
     if (dbState.imports.DefersPublication())
         return true;
 
-    using Status = NLS::Core::ArtifactDatabaseSaveStatus;
     bool ok = true;
     auto batches = dbState.imports.TakeBatches();
     for (auto& [key, batch] : batches)
     {
-        const std::filesystem::path path(key);
-        std::unique_lock databaseLock(NLS::Core::ArtifactDatabasePathMutex(path));
-        NLS::Core::ImportedAssetDB database;
-        auto status = Status::Succeeded;
-        std::string error;
-        if (NLS::Core::FilesystemQuery::Exists(path / "data.mdb").value && !database.Load(path))
-        {
-            status = Status::StorageError;
-            error = database.GetLastError();
-        }
-        else if (database.SnapshotRevision() != batch.revision)
-        {
-            status = Status::Conflict;
-            error = "ArtifactDB changed during the batch.";
-        }
-
-        std::vector<NLS::Core::ArtifactManifest> writes;
-        for (const auto& input : batch.sources)
-        {
-            if (input.write)
-            {
-                database.UpsertManifest(input.manifest, input.manifest.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
-                writes.push_back(input.manifest);
-                for (const auto& generated : input.generated)
-                {
-                    database.UpsertManifest(generated, generated.sourcePath, NLS::Core::ArtifactRecordStatus::UpToDate);
-                    writes.push_back(generated);
-                }
-            }
-        }
-        const auto validate = [&](std::string& reason)
-        {
-            for (const auto& input : batch.sources)
-            {
-                const auto* root = FindEditorAssetRootForAbsolutePath(dbState.roots, input.source);
-                const auto meta = input.outcome.metaIsFile ? NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(input.source)) :
-                                                             std::optional<NLS::Core::AssetMeta>(input.outcome.inputMeta);
-                if (!root || !meta || (!input.outcome.metaIsFile && !root->readOnly))
-                {
-                    reason = "Asset source or metadata is unavailable before ArtifactDB commit: " + input.source.generic_string();
-                    return false;
-                }
-                auto options = input.validationOptions ? *input.validationOptions :
-                                                         EditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, input.source), GetArtifactStagingRootForAssetPath(dbState, input.source), path);
-                if (!input.validationOptions)
-                    options.target.artifactPlatform = input.manifest.targetPlatform;
-                if (options.target.artifactPlatform != input.manifest.targetPlatform || !NLS::Cook::AssetCompiler::ValidatePublicationInputs(options, input.source, input.outcome, database, reason))
-                    return false;
-            }
-            return true;
-        };
-        if (status == Status::Succeeded)
-        {
-            if (!writes.empty())
-            {
-                if (!database.SaveSourcesIfUnchanged(path, writes, validate))
-                {
-                    status = database.GetLastSaveStatus();
-                    error = database.GetLastError();
-                }
-            }
-            else if (!validate(error))
-                status = Status::ValidationFailed;
-            else if (!database.IsSnapshotCurrent(path))
-            {
-                status = Status::Conflict;
-                error = "ArtifactDB changed during input validation.";
-            }
-        }
-        databaseLock.unlock();
-        if (status != Status::Succeeded)
-        {
-            const auto code = status == Status::Conflict         ? "assetdatabase-artifactdb-conflict" :
-                              status == Status::ValidationFailed ? "assetdatabase-import-stale" :
-                                                                   "assetdatabase-artifactdb-save-failed";
-            AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, code, path, "ArtifactDB could not be saved. " + error);
-            for (auto it = batch.rollback.rbegin(); it != batch.rollback.rend(); ++it)
-                (*it)();
-            ok = false;
+        if (CommitPublications(dbState, key, batch.sources, &batch.revision, {}))
             continue;
-        }
-        for (auto& item : batch.sources)
-        {
-            const bool current = item.validationOptions && item.write && ShouldPublishKnownCurrentManifestSnapshotForAssetType(item.outcome.inputMeta.assetType);
-            PublishArtifactManifestToMemory(dbState, std::move(item.manifest), current);
-        }
+        for (auto it = batch.rollback.rbegin(); it != batch.rollback.rend(); ++it)
+            (*it)();
+        ok = false;
     }
     dbState.imports.FinishPublication(ok);
     return ok;

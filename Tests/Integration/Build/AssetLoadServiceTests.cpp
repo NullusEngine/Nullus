@@ -593,8 +593,35 @@ TEST(AssetLoadServiceTests, AsyncTextureSharesResourceAndRejectsStaleOrCorruptRe
     ASSERT_TRUE(instance && instance->GetRoot());
     auto* image = dynamic_cast<UI::Image*>(instance->GetRoot());
     ASSERT_NE(image, nullptr);
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    // The first RefreshResources must observe a texture that is still loading. A worker that finishes
+    // before that poll makes the texture ready immediately, which is what the assertion below rejects,
+    // so hold the worker at the preparation hook instead of relying on its timing.
+    struct PreparationGate
+    {
+        std::promise<void> proceed;
+        std::shared_future<void> wait = proceed.get_future().share();
+        std::atomic_bool released {false};
+        void Release() { if (!released.exchange(true)) proceed.set_value(); }
+        ~PreparationGate() { Release(); }
+    };
+    auto preparationGate = std::make_shared<PreparationGate>();
+    Engine::AssetLoadService::SetBeforeTexturePreparationForTesting([preparationGate]
+    {
+        preparationGate->wait.wait();
+    });
+    struct ResetPreparationHook
+    {
+        std::shared_ptr<PreparationGate> gate;
+        ~ResetPreparationHook() { gate->Release(); Engine::AssetLoadService::SetBeforeTexturePreparationForTesting({}); }
+    } resetPreparationHook {preparationGate};
+#endif
     instance->RefreshResources();
     EXPECT_EQ(image->GetOptions().textureId, 0u);
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    // The worker is held at the hook until here; let it finish so the loop below can observe Ready.
+    preparationGate->Release();
+#endif
     EXPECT_FALSE(resolver->ResolveTexture(UI::UITextureReference({}, {}, "Assets/Textures/Unregistered.png")));
     auto cancelled = assets.LoadAsync<NLS::Render::Texture2D>({id, "texture:main"}, error, "ui-cancelled");
     auto request = assets.LoadAsync<NLS::Render::Texture2D>({id, "texture:main"}, error, "ui");

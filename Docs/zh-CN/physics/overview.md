@@ -115,10 +115,9 @@ Layers/Collision Mask 仍参与过滤。IgnoreSceneCollision 可排队忽略同�
 ]}
 ```
 
-现有的上述值文件和带 `AssetDefinition` 外壳的源文件都由同一个反射定义读取。
-共用编辑会话保存时写入 `AssetDefinition` 格式；旧值格式仍可导入和 Cook。子形状的
-普通字段及网格、材质引用使用反射序列化和依赖收集，几何类型与物理构造保留专用处理。
-该编辑会话已通过自动化测试，Asset Browser / Inspector 的实际接线和交互仍待完成。
+导入器支持上述 JSON 值和带 `AssetDefinition` 外壳的源文件。共用编辑会话保存时写入外壳。
+Cook 按子形状 ID 排序、归一化旋转，并生成二进制形状数据。打包时会一并收录引用的碰撞网格和物理材质。
+Player 通过包清单中的文件名和文件内对象 ID 解析引用。修改引用的资产后，重新 Cook 并打包再用 Player 验证。
 
 type 支持 box、sphere、capsule、cylinder、mesh。可选 rotation 为 X/Y/Z/W 四元数，
 position、scale 使用 Collider 的局部米制坐标。网格通过 `"mesh":{"guid":"..."}`

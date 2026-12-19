@@ -62,7 +62,7 @@ virtual void Transfer(Core::ObjectArchive& archive);
 | Material（`.mat`） | JSON AssetDefinition envelope 加载 `MaterialAsset` | `MaterialAsset::Transfer` 统一字段访问；Material Compiler 写入专用 Material Artifact | `AssetLoadService` 与 Material Loader 消费；源 Definition 仍是 JSON |
 | Input Actions / Input Profile（`.inputactions`、`.inputprofile`） | JSON AssetDefinition envelope 加载反射定义 | `Transfer` 将作者字段写入二进制结构化工件 | Editor Import 和 Cook 通过 `GenericStructuredArtifactCodec` 写入工件，由 `AssetLoadService` 的结构化加载器解码 |
 | Animation（`.animclip`、`.animgraph`、`.blendspace`、`.bonemask`） | Animation 文档读取器与反射定义 | Clip、Graph、BoneMask 有专用 `Transfer`；编译器生成类型化 Animation Artifact | Animation Loader 消费；文件源仍可为 JSON，Artifact 路径复用类型 Codec |
-| Physics（`.physmat`、`.collisionmesh`、`.physshape`） | JSON AssetDefinition envelope 与几何/引用校验 | 专用 `Transfer` 与 Physics Cooker 生成平台相关 Artifact | Physics Loader 解码；反射字段和几何专用编码共用同一 Transfer 入口 |
+| Physics（`.physmat`、`.collisionmesh`、`.physshape`） | JSON 资产定义及几何与引用校验 | 物理材质和复合形状共用二进制编解码器，碰撞网格由目标平台的物理后端烘焙 | Player 按包内文件和文件内对象 ID 解析网格与材质引用 |
 | UI（`.nxml`、`.nss`） | NXML / NSS Reader 解析原文；UI 资产 Transfer 保存规范化文本或类型化视觉树数据 | NXML 生成 `VisualTreeAsset` Artifact；NSS 使用样式表专用 Codec | UI Asset Loader 消费类型化结果；源语法仍由 Reader 负责 |
 | VFX（`.vfx`、`.vfxscript`、`.vfxemitter`） | 带版本号的系统、脚本和发射器文档 | `ObjectArchive::TransferDocument` 在 JSON、CBOR 和二进制归档中传递嵌套字段与数组。`GameRelease` 省略编辑器数据。 | VFX 编译器生成运行时程序。Player 打包时重映射生效的渲染器引用。 |
 | Model / Texture / Audio / Font / Shader（FBX、PNG、WAV、TTF、Shader 源文件等） | 各自的 Importer、预处理器或源格式 Reader | 专用 Compiler / Artifact Codec，按目标平台产生产物 | 类型化 Loader 构造运行时资源；原始大块数据不逐字段反射序列化 |

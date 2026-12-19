@@ -27,6 +27,22 @@ bool ValidatePhysicsPayload(const LoadedArtifact& artifact, AssetLoadError& erro
     return true;
 }
 
+template<class Definition>
+bool DecodePhysicsDefinition(const LoadedArtifact& artifact, Definition& definition, AssetLoadError& error)
+{
+    if (!ValidatePhysicsPayload(artifact, error))
+        return false;
+    const auto* descriptor = Core::AssetTypeRegistry::Get().FindDefinition(meta::GetStaticTypeKey<Definition>());
+    if (!descriptor || !descriptor->definition)
+    {
+        error = {AssetLoadErrorCode::CodecUnavailable, "Physics asset definition is not registered."};
+        return false;
+    }
+    const auto& binding = *descriptor->definition;
+    meta::Variant target(definition, meta::variant_policy::NoCopy{});
+    return AssetLoadService::DecodeStructuredValue(target, artifact, {descriptor->Id(), artifact.entry.assetId, binding.schemaId, binding.schemaVersion}, error);
+}
+
 template<class Data, class Version, class Extract>
 bool PublishVersion(std::mutex& mutex, Core::ResourceHandle<Version>& current,
     std::shared_ptr<const Data>& destination, Core::ResourceHandle<Version> version, Extract extract)
@@ -77,20 +93,8 @@ PhysicsAssetReadScope::~PhysicsAssetReadScope()
 std::shared_ptr<PhysicsMaterialData> PhysicsMaterialData::DecodeArtifact(
     const LoadedArtifact& artifact, AssetLoadError& error)
 {
-    if (!ValidatePhysicsPayload(artifact, error))
-        return {};
-    const auto* descriptor = Core::AssetTypeRegistry::Get().FindDefinition(
-        meta::GetStaticTypeKey<PhysicsMaterialDefinition>());
-    if (!descriptor || !descriptor->definition)
-    {
-        error = {AssetLoadErrorCode::CodecUnavailable, "Physics material definition is not registered."};
-        return {};
-    }
     PhysicsMaterialDefinition definition;
-    meta::Variant target(definition, meta::variant_policy::NoCopy {});
-    if (!AssetLoadService::DecodeStructuredValue(target, artifact,
-            {descriptor->Id(), artifact.entry.assetId, descriptor->definition->schemaId,
-                descriptor->definition->schemaVersion}, error))
+    if (!DecodePhysicsDefinition(artifact, definition, error))
         return {};
     auto result = std::make_shared<PhysicsMaterialData>();
     std::string message;
@@ -122,12 +126,11 @@ std::shared_ptr<CollisionMeshVersion> CollisionMeshVersion::DecodeArtifact(
 std::shared_ptr<PhysicsShapeVersion> PhysicsShapeVersion::DecodeArtifact(
     const LoadedArtifact& artifact, AssetLoadError& error)
 {
-    if (!ValidatePhysicsPayload(artifact, error))
+    PhysicsShapeDefinition definition;
+    if (!DecodePhysicsDefinition(artifact, definition, error))
         return {};
-    const auto& bytes = artifact.container.payload;
     std::string message;
-    auto data = ParsePhysicsShape(
-        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), message);
+    auto data = BuildPhysicsShapeData(definition, &artifact, message);
     if (!data)
     {
         error = {AssetLoadErrorCode::DecodeFailed, std::move(message)};

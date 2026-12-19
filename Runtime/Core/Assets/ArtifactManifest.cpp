@@ -335,9 +335,18 @@ const char* ArtifactSchemaName(const ArtifactType artifactType)
 
 uint32_t ArtifactSchemaVersion(const ArtifactType artifactType)
 {
-    return artifactType == ArtifactType::Structured ? 2u :
-        artifactType == ArtifactType::Mesh ? 3u :
-        artifactType == ArtifactType::Texture ? 4u : 1u;
+    switch (artifactType)
+    {
+        case ArtifactType::Structured:
+        case ArtifactType::PhysicsShape:
+            return 2u;
+        case ArtifactType::Mesh:
+            return 3u;
+        case ArtifactType::Texture:
+            return 4u;
+        default:
+            return 1u;
+    }
 }
 
 const ImportedArtifact* ArtifactManifest::FindPrimaryArtifact() const

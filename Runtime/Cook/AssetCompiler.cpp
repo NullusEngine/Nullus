@@ -1225,7 +1225,7 @@ const bool kPhysicsShapeImporter = ImporterRegistry::DeclareBuiltin({.stableId =
                                                                      .compile = CompilePhysicsDefinition<Engine::CompilePhysicsShapeDefinition>,
                                                                      .primaryArtifactType = ArtifactType::PhysicsShape,
                                                                      .primarySuffix = "main",
-                                                                     .revision = "5",
+                                                                     .revision = "6",
                                                                      .captureSource = true});
 
 template <ECS::DocumentKind Kind>

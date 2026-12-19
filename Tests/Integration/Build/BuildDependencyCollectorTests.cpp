@@ -9,9 +9,12 @@
 #include "Assets/ArtifactReader.h"
 #include "Assets/AudioWaveform.h"
 #include "Assets/ArtifactWriter.h"
+#include "Assets/AssetTypeRegistry.h"
 #include "Assets/ContentSource.h"
+#include "Engine/Assets/AnimationAsset.h"
 #include "Engine/Assets/AudioClip.h"
 #include "Engine/Assets/ParticleSystemAsset.h"
+#include "Engine/Assets/PhysicsAssetCompiler.h"
 #include "Engine/Assets/RuntimeManifestSerialization.h"
 #include "Engine/Assets/SpriteAsset.h"
 #include "Engine/Serialize/PathNamePersistentManager.h"
@@ -429,6 +432,89 @@ TEST_F(PlayerTransferTests, SpriteRetainsItsTextureDependencyAndTrimmedGeometry)
     EXPECT_EQ(loaded->trim, sprite.trim);
     EXPECT_EQ(loaded->UvRect(), sprite.UvRect());
     EXPECT_EQ(loaded->LocalRect(), sprite.LocalRect());
+}
+
+TEST_F(PlayerTransferTests, AnimationClipRestoresTheModelAndSkeletonBinding)
+{
+    using namespace NLS;
+    Animation::Model model;
+    model.skeleton.id = "rig";
+    model.skeleton.bones = {{"root", "root", Animation::NoBone, {}}};
+    auto& clip = model.clips.emplace_back();
+    clip.id = "walk";
+    clip.name = "Walk";
+    clip.skeleton = model.skeleton.id;
+    clip.duration = 1.25;
+    const auto animation = Add(ArtifactType::AnimationClip, "Assets/Hero.glb", Animation::SerializeModel(model), "base", Core::AssetId::New(), "animation:walk");
+    collection.manifest.roots = {animation.Reference()};
+    std::string error;
+    ASSERT_TRUE(BuildDependencyCollector::SerializeForPlayer(collection, root / "Player", error)) << error;
+    ASSERT_NO_FATAL_FAILURE(MountPlayer());
+    ASSERT_EQ(player.GetManifest().roots.size(), 1u);
+    Engine::AssetLoadError failure;
+    const auto asset = player.PlayerFiles()->Load<Engine::AnimationAsset>(player.GetManifest().roots.front(), "walk", failure);
+    ASSERT_TRUE(asset) << failure.message;
+    ASSERT_TRUE(asset->Model());
+    ASSERT_EQ(asset->Model()->clips.size(), 1u);
+    const auto& restored = asset->Model()->clips.front();
+    EXPECT_EQ(restored.id, clip.id);
+    EXPECT_EQ(restored.skeleton, model.skeleton.id);
+    EXPECT_DOUBLE_EQ(restored.duration, clip.duration);
+    EXPECT_FALSE(asset->Program());
+}
+
+TEST_F(PlayerTransferTests, ShapeResolvesCollisionMeshAndMaterialThroughPackagedObjects)
+{
+    using namespace NLS;
+    const auto materialId = Core::AssetId::New();
+    const auto meshId = Core::AssetId::New();
+    const auto shapeId = Core::AssetId::New();
+    const auto compile = [&](auto compiler, Core::AssetType type, Core::AssetId asset, const std::string& path, const std::string& source)
+    {
+        const auto* descriptor = Core::FindAssetTypeDescriptor(type);
+        ASSERT_TRUE(descriptor && descriptor->definition);
+        const auto& binding = *descriptor->definition;
+        Core::ArtifactPayload output;
+        std::string error;
+        ASSERT_TRUE(compiler(source, asset, descriptor->Id(), binding.schemaId, binding.schemaVersion, "editor", output, error)) << error;
+        Add(output.artifactType, path, {output.payload.begin(), output.payload.end()}, "base", asset);
+    };
+    constexpr auto surfaceSource = R"({"version":1,"friction2D":0.25})";
+    constexpr auto hullSource = R"({"version":1,"kind":"convex","vertices":[[0,0,0],[2,0,0],[0,2,0],[0,0,2]]})";
+    ASSERT_NO_FATAL_FAILURE(compile(Engine::CompilePhysicsMaterialDefinition, Core::AssetType::PhysicsMaterial, materialId, "Assets/Surface.physmat", surfaceSource));
+    ASSERT_NO_FATAL_FAILURE(compile(Engine::CompileCollisionMeshDefinition, Core::AssetType::CollisionMesh, meshId, "Assets/Hull.collisionmesh", hullSource));
+    const auto shape = R"({"version":1,"shapes":[{"id":7,"type":"mesh","mesh":{"guid":")" + meshId.ToString()
+                       + R"("},"material":{"type":3,"guid":")" + materialId.ToString() + R"("}}]})";
+    ASSERT_NO_FATAL_FAILURE(compile(Engine::CompilePhysicsShapeDefinition, Core::AssetType::PhysicsShape, shapeId, "Assets/Hull.physshape", shape));
+    collection.manifest.roots = {collection.manifest.entries.back().Reference()};
+    std::string error;
+    ASSERT_TRUE(BuildDependencyCollector::SerializeForPlayer(collection, root / "Player", error)) << error;
+    ASSERT_NO_FATAL_FAILURE(MountPlayer());
+    ASSERT_EQ(player.GetManifest().roots.size(), 1u);
+    const auto* owner = player.Resolve(player.GetManifest().roots.front());
+    ASSERT_TRUE(owner);
+    EXPECT_EQ(owner->dependencies.size(), 2u);
+    Engine::AssetLoadError failure;
+    const auto* files = player.PlayerFiles();
+    const auto asset = files->Load<Engine::PhysicsShapeVersion>(owner->Reference(), "shape", failure);
+    ASSERT_TRUE(asset) << failure.message;
+    ASSERT_TRUE(asset->data);
+    ASSERT_EQ(asset->data->parts.size(), 1u);
+    const auto& part = asset->data->parts.front();
+    EXPECT_EQ(part.id, 7u);
+    EXPECT_FALSE(part.collisionMesh.guid.IsValid());
+    EXPECT_FALSE(part.material.guid.IsValid());
+    const auto* mesh = player.ResolveObject(part.collisionMesh);
+    const auto* surface = player.ResolveObject(part.material);
+    ASSERT_TRUE(mesh && surface);
+    EXPECT_EQ(mesh->sourcePath, "Assets/Hull.collisionmesh");
+    EXPECT_EQ(surface->sourcePath, "Assets/Surface.physmat");
+    const auto hull = files->Load<Engine::CollisionMeshVersion>(mesh->Reference(), "mesh", failure);
+    ASSERT_TRUE(hull) << failure.message;
+    ASSERT_TRUE(hull->mesh);
+    const auto material = files->Load<Engine::PhysicsMaterialData>(surface->Reference(), "surface", failure);
+    ASSERT_TRUE(material) << failure.message;
+    EXPECT_FLOAT_EQ(material->friction2D, 0.25f);
 }
 
 TEST_F(PlayerTransferTests, MeshAndMaterialFromOneSourceKeepTheirSubAssetAndPackagedHash)

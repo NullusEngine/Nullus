@@ -134,13 +134,12 @@ The JSON source uses version 1, with positive, unique part IDs:
 ]}
 ```
 
-Both the legacy value format above and sources with an `AssetDefinition` envelope
-use the same reflected definition. The shared edit session saves an
-`AssetDefinition`; legacy values remain valid for import and Cook. Ordinary part
-fields and mesh/material references use reflection for serialization and dependency
-collection, while geometry conversion and physics construction remain specialized.
-The edit session has automated coverage; Asset Browser / Inspector integration and
-interactive acceptance are still pending.
+The importer reads both the example above and files wrapped in an
+`AssetDefinition` envelope. The shared editing session saves the envelope.
+Cook orders parts by ID, normalizes rotations and writes a binary shape.
+Packaging includes referenced collision meshes and materials. Player resolves
+each reference from the package manifest using the file name and local object ID.
+After changing a referenced asset, run Cook and rebuild the package before testing in Player.
 
 Types are box, sphere, capsule, cylinder and mesh. Optional rotation is an
 X/Y/Z/W quaternion; scale and position use the Collider's local meter frame.

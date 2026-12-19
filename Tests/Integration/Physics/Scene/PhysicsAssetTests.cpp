@@ -401,9 +401,11 @@ TEST_F(PhysicsAssetTests, ShapeParserValidatesStableIdsTransformsReferencesAndCa
         R"({"version":1,"shapes":[{"id":1,"id":2,"type":"box"}]})"})
     { EXPECT_FALSE(compile(source,result))<<source; EXPECT_EQ(result.payload,std::vector<uint8_t>{7}); }
     CA::ArtifactPayload first,second;
-    ASSERT_TRUE(compile(R"({"version":1,"shapes":[{"id":9,"type":"sphere"},{"id":2,"type":"box","rotation":[0,0,0,2]}]})",first))<<error;
+    constexpr auto unordered = R"({"version":1,"shapes":[{"id":9,"type":"sphere"},{"id":2,"type":"box","rotation":[0,0,0,2]}]})";
+    ASSERT_TRUE(compile(unordered, first)) << error;
     ASSERT_TRUE(compile(R"({"version":1,"shapes":[{"type":"box","id":2},{"type":"sphere","id":9}]})",second))<<error;
-    EXPECT_EQ(first.payload,second.payload); const auto parsed=EA::ParsePhysicsShape(std::string(first.payload.begin(),first.payload.end()),error);
+    EXPECT_EQ(first.payload, second.payload);
+    const auto parsed = EA::ParsePhysicsShape(unordered, error);
     ASSERT_TRUE(parsed); ASSERT_EQ(parsed->parts.size(),2u); EXPECT_EQ(parsed->parts[0].id,2u); EXPECT_EQ(parsed->parts[1].id,9u);
     const auto guid=Guid::New().ToString();
     for(const auto suffix:{std::string(",\"type\":0"),std::string(",\"fileID\":18446744073709551615"),std::string(",\"fileID\":2")})

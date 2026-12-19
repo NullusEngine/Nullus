@@ -49,6 +49,7 @@
 #include "Rendering/Assets/TextureFileIcon.h"
 #include "Rendering/Resources/Material.h"
 #include "Serialize/AssetDefinitionSerializer.h"
+#include "Serialize/BinaryTransfer.h"
 #include "Serialize/Serializer.h"
 #include "Serialize/ObjectGraphDocument.h"
 #include "Serialize/ObjectGraphArtifact.h"
@@ -756,7 +757,7 @@ std::optional<NLS::Core::SerializedFile> ReadCookedFixtureArtifact(
     std::ifstream input(fixture.root / manifest->FindPrimaryArtifact()->artifactPath, std::ios::binary);
     if (!input) return std::nullopt;
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    return NLS::Core::ReadSerializedFile(bytes, type, 1u);
+    return NLS::Core::ReadSerializedFile(bytes, type, NLS::Core::ArtifactSchemaVersion(type));
 }
 } // namespace
 
@@ -1929,15 +1930,18 @@ TEST(AssetCompilerTests, PhysicsShapeUsesReflectedDefinitionAndPublishesDependen
     EXPECT_EQ(cooked.cooked, 3u);
     const auto legacyArtifact = ReadCookedFixtureArtifact(fixture, options, shapeMeta.id, ArtifactType::PhysicsShape);
     ASSERT_TRUE(legacyArtifact);
-    const auto payload = nlohmann::json::parse(legacyArtifact->payload.begin(), legacyArtifact->payload.end());
-    ASSERT_EQ(payload.at("shapes").size(), 2u);
-    EXPECT_EQ(payload.at("shapes")[0].at("id"), 2);
-    EXPECT_FALSE(payload.at("shapes")[1].at("material").contains("path"));
-    EXPECT_EQ(payload.at("shapes")[1].at("material").at("type"), 3);
-    std::string error;
-    const auto runtimeData = Engine::ParsePhysicsShape(
-        {reinterpret_cast<const char*>(legacyArtifact->payload.data()), legacyArtifact->payload.size()}, error);
-    ASSERT_TRUE(runtimeData) << error;
+    ASSERT_TRUE(Core::IsBinaryTransfer(legacyArtifact->payload));
+    EXPECT_EQ(legacyArtifact->metadata.schemaVersion, 2u);
+    Engine::LoadedArtifact shapeArtifact;
+    shapeArtifact.entry.assetId = shapeMeta.id;
+    shapeArtifact.entry.artifactType = ArtifactType::PhysicsShape;
+    shapeArtifact.container = *legacyArtifact;
+    Engine::AssetLoadError decodeError;
+    const auto version = Engine::PhysicsShapeVersion::DecodeArtifact(shapeArtifact, decodeError);
+    ASSERT_TRUE(version) << decodeError.message;
+    const auto& runtimeData = version->data;
+    ASSERT_EQ(runtimeData->parts.size(), 2u);
+    EXPECT_TRUE(runtimeData->parts[1].material.filePath.empty());
     EXPECT_EQ(runtimeData->parts[0].id, 2u);
     EXPECT_EQ(runtimeData->parts[1].collisionMesh.guid, meshMeta.id.GetGuid());
     EXPECT_EQ(runtimeData->parts[1].material.fileType, Engine::FileType::MetaAssetType);
@@ -1968,6 +1972,13 @@ TEST(AssetCompilerTests, PhysicsShapeUsesReflectedDefinitionAndPublishesDependen
     }
     const auto manifest = database.BuildManifestForSource(shapeMeta.id, options.target.artifactPlatform);
     ASSERT_TRUE(manifest);
+    ASSERT_EQ(AssetCompiler::AreCookedInputsCurrent(options, shapePath, shapeMeta, *manifest), true);
+    auto previous = *manifest;
+    const auto revision = std::find_if(previous.dependencies.begin(), previous.dependencies.end(), [](const auto& dependency)
+                                       { return dependency.kind == Core::AssetDependencyKind::PostprocessorVersion && dependency.value == "nullus-cook"; });
+    ASSERT_NE(revision, previous.dependencies.end());
+    revision->hashOrVersion = "5";
+    EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(options, shapePath, shapeMeta, previous), false);
     std::set<std::string> dependencyKeys;
     for (const auto& dependency : manifest->dependencies)
         if (dependency.kind == Core::AssetDependencyKind::ImportedArtifact)
@@ -2085,10 +2096,14 @@ TEST(AssetCompilerTests, PhysicsShapeDefaultAndLegacySourceUseSharedEditingSessi
     ASSERT_TRUE(cooked.Succeeded()) << cooked.FormatSummary();
     const auto artifact = ReadCookedFixtureArtifact(fixture, MakeOptions(fixture), meta.id, ArtifactType::PhysicsShape);
     ASSERT_TRUE(artifact);
-    std::string error;
-    const auto data = Engine::ParsePhysicsShape(
-        {reinterpret_cast<const char*>(artifact->payload.data()), artifact->payload.size()}, error);
-    ASSERT_TRUE(data) << error;
+    Engine::LoadedArtifact loaded;
+    loaded.entry.assetId = meta.id;
+    loaded.entry.artifactType = ArtifactType::PhysicsShape;
+    loaded.container = *artifact;
+    Engine::AssetLoadError error;
+    const auto version = Engine::PhysicsShapeVersion::DecodeArtifact(loaded, error);
+    ASSERT_TRUE(version) << error.message;
+    const auto& data = version->data;
     ASSERT_EQ(data->parts.size(), 1u);
     EXPECT_FLOAT_EQ(data->parts[0].geometry.radius, 1.25f);
 }

@@ -428,28 +428,21 @@ namespace NLS::meta
             if (moduleKey == InvalidTypeKey)
                 return false;
 
-            if (CanUnloadModule(moduleKey))
+            // A module that owns no reflected type needs no table rewrite, so it
+            // is also safe once the database is frozen. Callers unload unknown
+            // modules to clear stale registrations, and that must not trip the
+            // freeze guard.
+            const auto ownsTypes = [this, moduleKey]
             {
-                // Unloading rewrites the table, which is illegal once frozen.
-                // It is a test-only fixture path: ReflectionRuntimeCoreTests
-                // exercises the unload state machine. A production build that
-                // reaches here would silently corrupt the read-only contract.
-                NLS_ASSERT(!m_frozen,
-                    "ReflectionDatabase::TryUnloadModule is test-only once the database is frozen."
-                );
-            }
-            else
-            {
-                ReflectionDiagnostics::Report(
-                    ReflectionDiagnosticSeverity::Error,
-                    moduleKey,
-                    nullptr,
-                    nullptr,
-                    "module unload blocked",
-                    "module still has reflected types referenced by another module"
-                );
+                for (TypeID id = 1; id < types.size(); ++id)
+                {
+                    if (types[id].ownerModuleKey == moduleKey)
+                        return true;
+                }
                 return false;
-            }
+            };
+            if (!ownsTypes())
+                return true;
 
             if (!CanUnloadModule(moduleKey))
             {
@@ -463,6 +456,14 @@ namespace NLS::meta
                 );
                 return false;
             }
+
+            // Unloading rewrites the table, which is illegal once frozen. It is
+            // a test-only fixture path: ReflectionRuntimeCoreTests exercises the
+            // unload state machine. A production build that reaches here would
+            // silently corrupt the read-only contract.
+            NLS_ASSERT(!m_frozen,
+                "ReflectionDatabase::TryUnloadModule is test-only once the database is frozen."
+            );
 
             for (TypeID id = 1; id < types.size( ); ++id)
             {

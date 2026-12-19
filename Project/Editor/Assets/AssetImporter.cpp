@@ -44,33 +44,4 @@ template bool ReadSettingsInto<GenericImporter>(GenericImporter&,
     const std::map<std::string, std::string>&, std::string&);
 template void WriteSettingsFrom<GenericImporter>(const GenericImporter&,
     std::map<std::string, std::string>&);
-
-meta::Type AssetImporter::ConfigType() const
-{
-    return NLS_TYPEOF(AssetImporter);
-}
-
-bool AssetImporter::ReadSettings(
-    const std::map<std::string, std::string>&,
-    std::string& error)
-{
-    // Reachable only when a concrete importer forgets to override. Fail loudly
-    // instead of decoding against the abstract base, which declares no fields.
-    error = "The importer configuration type is unavailable.";
-    return false;
-}
-
-void AssetImporter::WriteSettings(std::map<std::string, std::string>&) const
-{
-}
-
-bool AssetImporter::Import(AssetImportContext& context)
-{
-    // Reachable only when a concrete importer forgets to override. Fail loudly so
-    // a missing pipeline shows up as an import error instead of a silent no-op.
-    context.succeeded = false;
-    context.error = "No import pipeline is implemented for importer '" +
-        std::string(ImporterId() ? ImporterId() : "unknown") + "'.";
-    return false;
-}
 } // namespace NLS::Editor

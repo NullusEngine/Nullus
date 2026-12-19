@@ -62,11 +62,6 @@ struct ImporterConfigInstance
 // empty instance for unsupported types.
 [[nodiscard]] ImporterConfigInstance MakeImporterConfigInstance(meta::Type type);
 
-// Binds an existing importer to a non-owning Variant so reflection can read and
-// write it in place. Importers are value types, so callers that own the concrete
-// type pass their own Variant; this overload exists for borrowed base references.
-[[nodiscard]] meta::Variant MakeImporterView(AssetImporter& importer);
-
 // Declared persistence keys for every reflected field of the configuration.
 // Used to distinguish known keys from unknown/extension keys.
 [[nodiscard]] std::vector<ImporterConfigFieldKey> EnumerateImporterConfigFields(meta::Type type);

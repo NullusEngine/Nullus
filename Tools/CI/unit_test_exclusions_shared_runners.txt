@@ -57,4 +57,31 @@ VfxSceneTests.*
 VfxSimulationAuthoringDevice.*
 VfxSpriteTests.*
 VfxTimingDevice.*
+
+# --- the shared runners have no display server ---
+# These suites create an X11 window before they can assert anything, and the
+# Linux runners are headless. The Windows workflow runs them.
+FrameDebuggerPanelTest.*
+TransientPoolTrackingTest.*
+
+# --- the shared runners have no Vulkan device ---
+# VulkanResolvedGpuSpan and FrameDebuggerVulkanTest record real GPU work; a
+# software ICD is not installed, so device creation fails before the assertion.
+FrameDebuggerVulkanTest.*
+VulkanResolvedGpuSpan.*
+
+# --- the Linux workflow exports LD_LIBRARY_PATH ---
+# NativeLibrary refuses to load a plugin when a loader variable is already set,
+# because the dynamic linker's startup state cannot be changed safely in-process.
+# The Linux workflow sets LD_LIBRARY_PATH for DirectXShaderCompiler, so every
+# suite that loads a real native plugin is skipped there. macOS does not set it.
+PlayerPluginIsolation.RejectsNativePackageToolsAndManagedEditorAssemblies
+PluginSubsystemAdapters.*
+
+# --- the Tracy capture backend is Windows-only ---
+# TracyProfiler.cpp compiles its implementation only under _WIN32, so call stack
+# capture yields no frames on the other hosts. The suites still run on Windows.
+ProfilerCounterTest.CaptureProfilerCallStackSkipDropsFrames
+ProfilerCounterTest.DeepProfileCapturesUserFramesWhenEnabled
+ProfilerCounterTest.TrackingAllocatorVectorReportsCategoryBytes
 VfxTypedValuesDevice.*

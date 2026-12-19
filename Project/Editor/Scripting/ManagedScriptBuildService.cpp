@@ -529,7 +529,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
     // The generator, engine, managed and project builds share one staging directory, so they must not
     // run concurrently. Pass the serialization to MSBuild directly; an environment variable named for
     // it was never read by any project file, which left the builds parallel on every host.
-    const std::string serialization = " -m:1";
+    const std::string serialization = " /m:1";
     const auto generatorBuild = environmentPrefix + dotnetCommand + " build " + Quote(generatorProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +

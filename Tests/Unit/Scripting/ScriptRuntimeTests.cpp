@@ -648,7 +648,8 @@ TEST(ScriptRuntimeTests, ManagedScriptBuildRejectsDifferentRuntimeContract)
     request.expectedSchemaHash = "different-runtime-contract";
     const auto command = NLS::Editor::ManagedScriptBuildService::BuildCommand(request);
     EXPECT_NE(command.find("NullusScriptApiManifest="), std::string::npos);
-    EXPECT_NE(command.find("-m:1"), std::string::npos);
+    EXPECT_NE(command.find(" /m:1"), std::string::npos);
+    EXPECT_EQ(command.find(" -m:1"), std::string::npos);
     const auto result = NLS::Editor::ManagedScriptBuildService::Build(request);
     EXPECT_FALSE(result.succeeded);
     EXPECT_NE(result.output.find("does not match the Editor runtime"), std::string::npos);

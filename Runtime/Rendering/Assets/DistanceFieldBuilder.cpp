@@ -224,6 +224,7 @@ namespace NLS::Render
         const DistanceFieldModelBuildOptions* options)
     {
         const auto source=DescribeDistanceFieldSource(scene,meshes);
+        RecordDistanceFieldSections(source, payloads);
         payloads.push_back(DistanceFieldSourcePayload(source));
         if(!settings.Enabled())return true;
         if(std::any_of(source.meshes.begin(),source.meshes.end(),[](const auto& m){return m.participates && m.geometryIdentity.empty();}))

@@ -139,6 +139,68 @@ TEST(DistanceFieldIntegrationTests, EditorAndCookUseTheSameFieldBuilder)
     EXPECT_EQ(actual->mips[2].bricks,expected->mips[2].bricks);
 }
 
+TEST(DistanceFieldIntegrationTests, RestoresOpaqueSectionsAndSkinnedExclusionsFromPublishedMeshes)
+{
+    df::ImportedScene scene;
+    scene.materials.resize(2);
+    scene.materials[0].alphaMode = "BLEND";
+    auto& node = scene.nodes.emplace_back();
+    node.meshKey = "skinned";
+    node.skinKey = "skin";
+    std::map<std::string, df::MeshArtifactData> meshes;
+    auto& mesh = meshes["mesh:mixed"];
+    mesh.vertices.resize(4);
+    mesh.vertices[1].position[0] = 1.f;
+    mesh.vertices[2].position[1] = 1.f;
+    mesh.vertices[3].position[2] = 1.f;
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.subMeshes = {{0, 3, 0, 0}, {3, 3, 1, 1}};
+    meshes.emplace("mesh:skinned", mesh);
+    const auto input = df::DescribeDistanceFieldSource(scene, meshes);
+    std::vector<assets::ArtifactPayload> payloads;
+    for (const auto& [key, data] : meshes)
+    {
+        auto& payload = payloads.emplace_back();
+        payload.artifactType = assets::ArtifactType::Mesh;
+        payload.subAssetKey = key;
+    }
+    df::RecordDistanceFieldSections(input, payloads);
+    assets::ArtifactManifest manifest;
+    for (const auto& payload : payloads)
+    {
+        auto& entry = manifest.subAssets.emplace_back();
+        entry.artifactType = payload.artifactType;
+        entry.subAssetKey = payload.subAssetKey;
+        entry.dependencies.emplace(payload.dependencies.begin(), payload.dependencies.end());
+    }
+    auto& proxy = manifest.subAssets.emplace_back();
+    proxy.artifactType = assets::ArtifactType::Mesh;
+    proxy.loaderId = "hlod-proxy";
+    auto restored = df::RecoverDistanceFieldSource(manifest, meshes);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->meshes.size(), 2u);
+    EXPECT_EQ(restored->identity, input.identity);
+    const auto& mixed = restored->meshes.front();
+    EXPECT_TRUE(mixed.participates);
+    EXPECT_EQ(mixed.sections, (std::vector<uint32_t>{1u}));
+    auto opaque = mesh;
+    opaque.indices = {0, 2, 3};
+    EXPECT_EQ(mixed.geometryIdentity, df::ComputeDistanceFieldGeometryIdentity({&opaque, 1}));
+    EXPECT_FALSE(restored->meshes.back().participates);
+    auto& records = *manifest.subAssets.front().dependencies;
+    ASSERT_EQ(records.size(), 1u);
+    records.push_back(records.front());
+    EXPECT_FALSE(df::RecoverDistanceFieldSource(manifest, meshes));
+    records.pop_back();
+    for (const auto* invalid : {"[true,[1,1]]", "[true,[2]]", "[false,[1]]", "[true,[0.5]]", "[true,[4294967296]]", "invalid"})
+    {
+        records.front().hashOrVersion = invalid;
+        EXPECT_FALSE(df::RecoverDistanceFieldSource(manifest, meshes)) << invalid;
+    }
+    records.clear();
+    EXPECT_FALSE(df::RecoverDistanceFieldSource(manifest, meshes));
+}
+
 TEST(DistanceFieldIntegrationTests, ProjectSettingInvalidatesCookAndFailedBakePreservesPublishedData)
 {
     Fixture fixture("cache");

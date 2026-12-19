@@ -59,7 +59,7 @@ bool HasMatchingBuildIdentity(
         });
 }
 
-bool IsValidCookedArtifact(
+std::optional<MeshArtifactData> ReadCookedLOD0(
     const std::vector<uint8_t>& bytes,
     const std::string& expectedIdentity)
 {
@@ -71,11 +71,12 @@ bool IsValidCookedArtifact(
     if (!container.has_value() ||
         !HasMatchingBuildIdentity(container->metadata, expectedIdentity))
     {
-        return false;
+        return {};
     }
-
-    return DeserializeMeshArtifactBundle(bytes).has_value() ||
-        DeserializeMeshArtifact(bytes).has_value();
+    auto bundle = DeserializeMeshArtifactBundle(bytes);
+    if (!bundle || bundle->lodResources.empty())
+        return {};
+    return std::move(bundle->lodResources.front().mesh);
 }
 
 bool ReplaceFileAtomically(
@@ -238,8 +239,9 @@ StaticMeshCookResult BuildStaticMeshCookArtifact(
     if (!request.outputPath.empty() && NLS::Core::FilesystemQuery::IsRegularFile(request.outputPath).value)
     {
         auto cachedBytes = ReadFileBytes(request.outputPath);
-        if (IsValidCookedArtifact(cachedBytes, result.buildIdentity))
+        if (auto mesh = ReadCookedLOD0(cachedBytes, result.buildIdentity))
         {
+            result.cookedLOD0 = std::move(*mesh);
             result.success = true;
             result.cacheHit = true;
             result.artifactBytes = std::move(cachedBytes);
@@ -247,7 +249,7 @@ StaticMeshCookResult BuildStaticMeshCookArtifact(
         }
     }
 
-    const auto build = BuildStaticMeshLODArtifact(
+    auto build = BuildStaticMeshLODArtifact(
         request.sourceAsset,
         request.importedLOD0,
         settings);
@@ -277,6 +279,7 @@ StaticMeshCookResult BuildStaticMeshCookArtifact(
         result.diagnostics.push_back("static-mesh-lod-cache-write-failed");
     }
 
+    result.cookedLOD0 = std::move(build.bundle.lodResources.front().mesh);
     result.success = true;
     return result;
 }

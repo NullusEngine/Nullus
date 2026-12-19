@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 #include "Assets/SerializedFile.h"
 #include "Json/json.hpp"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
@@ -107,31 +108,21 @@ std::vector<ArtifactPayload> Payloads(const Task& task,const MeshDistanceFieldAr
     }
     return result;
 }
-}
 
-DistanceFieldSourceDescription DescribeDistanceFieldSource(const ImportedScene& scene,
-    const std::map<std::string,MeshArtifactData>& meshes)
+constexpr std::string_view kFieldInput = "model-distance-field-sections-v1";
+
+template<typename ResolveSections>
+DistanceFieldSourceDescription DescribeGeometry(const std::map<std::string, MeshArtifactData>& meshes, ResolveSections resolveSections)
 {
     DistanceFieldSourceDescription result;
-    std::map<std::string,std::vector<MeshArtifactData>> groups;
-    std::map<std::string,std::vector<std::string>> members;
-    for(const auto& [key,mesh]:meshes)
+    std::map<std::string, std::vector<MeshArtifactData>> groups;
+    std::map<std::string, std::vector<std::string>> members;
+    for (const auto& [key, mesh] : meshes)
     {
-        const auto name=key.starts_with("mesh:")?key.substr(5):key;
-        const auto primitive=ParsePrimitiveMeshSourceKey(name);const auto logical=primitive?primitive->first:name;
-        const bool deformed=std::any_of(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==logical && m.morphTargetCount;}) ||
-            std::any_of(scene.nodes.begin(),scene.nodes.end(),[&](const auto& n){return n.meshKey==logical && !n.skinKey.empty();});
-        const auto opaque = [&](uint32_t material)
-        {
-            return material >= scene.materials.size() || scene.materials[material].alphaMode != "BLEND";
-        };
-        std::vector<uint32_t> sections;
-        for (uint32_t i = 0; i < mesh.subMeshes.size(); ++i)
-            if (opaque(mesh.subMeshes[i].sourceMaterialIndex))
-                sections.push_back(i);
-        const bool participates = !deformed && (mesh.subMeshes.empty() ? opaque(mesh.materialIndex) : !sections.empty());
-        if (!participates || sections.size() == mesh.subMeshes.size())
-            sections.clear();
+        const auto name = key.starts_with("mesh:") ? key.substr(5) : key;
+        const auto primitive = ParsePrimitiveMeshSourceKey(name);
+        const auto logical = primitive ? primitive->first : name;
+        auto [participates, sections] = resolveSections(key, logical, mesh);
         auto geometry = [&]()
         {
             if (sections.empty())
@@ -142,11 +133,120 @@ DistanceFieldSourceDescription DescribeDistanceFieldSource(const ImportedScene& 
             return ComputeDistanceFieldGeometryIdentity({&selected, 1});
         }();
         result.meshes.push_back({key, "mesh:" + logical, std::move(geometry), participates, std::move(sections)});
-        if(participates && primitive){groups["mesh:"+logical].push_back(mesh);members["mesh:"+logical].push_back(key);}
+        if (participates && primitive)
+        {
+            groups["mesh:" + logical].push_back(mesh);
+            members["mesh:" + logical].push_back(key);
+        }
     }
-    for(const auto& [key,sections]:groups)result.groups.push_back({key,ComputeDistanceFieldGeometryIdentity(sections),members[key]});
-    result.identity=Digest(SourceJson(result).dump());return result;
+    for (const auto& [key, sections] : groups)
+        result.groups.push_back({key, ComputeDistanceFieldGeometryIdentity(sections), members[key]});
+    result.identity = Digest(SourceJson(result).dump());
+    return result;
 }
+} // namespace
+
+DistanceFieldSourceDescription DescribeDistanceFieldSource(const ImportedScene& scene,
+                                                           const std::map<std::string, MeshArtifactData>& meshes)
+{
+    std::unordered_set<std::string_view> deformed;
+    for (const auto& mesh : scene.meshes)
+        if (mesh.morphTargetCount)
+            deformed.emplace(mesh.sourceKey);
+    for (const auto& node : scene.nodes)
+        if (!node.skinKey.empty())
+            deformed.emplace(node.meshKey);
+
+    const auto resolve = [&](const auto&, const auto& logical, const auto& mesh)
+    {
+        const auto opaque = [&](uint32_t material)
+        {
+            return material >= scene.materials.size() || scene.materials[material].alphaMode != "BLEND";
+        };
+        std::vector<uint32_t> sections;
+        for (uint32_t i = 0; i < mesh.subMeshes.size(); ++i)
+            if (opaque(mesh.subMeshes[i].sourceMaterialIndex))
+                sections.push_back(i);
+        const bool participates = !deformed.contains(logical) && (mesh.subMeshes.empty() ? opaque(mesh.materialIndex) : !sections.empty());
+        if (!participates || sections.size() == mesh.subMeshes.size())
+            sections.clear();
+        return std::pair{participates, std::move(sections)};
+    };
+    return DescribeGeometry(meshes, resolve);
+}
+
+void RecordDistanceFieldSections(const DistanceFieldSourceDescription& source, std::vector<Core::ArtifactPayload>& payloads)
+{
+    std::unordered_map<std::string_view, const DistanceFieldSourceMesh*> records;
+    for (const auto& mesh : source.meshes)
+        records.emplace(mesh.key, &mesh);
+    for (auto& payload : payloads)
+    {
+        if (payload.artifactType != Core::ArtifactType::Mesh)
+            continue;
+        const auto found = records.find(payload.subAssetKey);
+        if (found == records.end())
+            continue;
+        const auto& record = *found->second;
+        payload.dependencies.push_back({Core::AssetDependencyKind::RuntimeComponentCapability,
+                                        std::string(kFieldInput),
+                                        Json::array({record.participates, record.sections}).dump()});
+    }
+}
+
+std::optional<DistanceFieldSourceDescription> RecoverDistanceFieldSource(
+    const Core::ArtifactManifest& manifest, const std::map<std::string, MeshArtifactData>& meshes)
+{
+    using Selection = std::pair<bool, std::vector<uint32_t>>;
+    std::map<std::string, Selection> bindings;
+    try
+    {
+        for (const auto& entry : manifest.subAssets)
+        {
+            if (entry.artifactType != Core::ArtifactType::Mesh || entry.loaderId == "hlod-proxy")
+                continue;
+            const auto mesh = meshes.find(entry.subAssetKey);
+            if (mesh == meshes.end() || !entry.dependencies)
+                return {};
+            const auto matches = [](const auto& item)
+            {
+                return item.kind == Core::AssetDependencyKind::RuntimeComponentCapability && item.value == kFieldInput;
+            };
+            const auto& dependencies = *entry.dependencies;
+            const auto dependency = std::find_if(dependencies.begin(), dependencies.end(), matches);
+            if (dependency == dependencies.end() || std::any_of(dependency + 1, dependencies.end(), matches))
+                return {};
+            const auto data = Json::parse(dependency->hashOrVersion);
+            if (!data.is_array() || data.size() != 2 || !data[0].is_boolean() || !data[1].is_array())
+                return {};
+            Selection selection{data[0].get<bool>(), {}};
+            for (const auto& item : data[1])
+            {
+                if (!selection.first || !item.is_number_unsigned())
+                    return {};
+                const auto ordinal = item.get<uint64_t>();
+                if (ordinal >= mesh->second.subMeshes.size() || (!selection.second.empty() && ordinal <= selection.second.back()))
+                    return {};
+                selection.second.push_back(static_cast<uint32_t>(ordinal));
+            }
+            if (!bindings.emplace(entry.subAssetKey, std::move(selection)).second)
+                return {};
+        }
+    }
+    catch (const Json::exception&)
+    {
+        return {};
+    }
+    if (bindings.size() != meshes.size() || bindings.empty())
+        return {};
+    auto result = DescribeGeometry(meshes, [&](const auto& key, const auto&, const auto&)
+                                   { return std::move(bindings.at(key)); });
+    if (std::any_of(result.meshes.begin(), result.meshes.end(), [](const auto& mesh)
+                    { return mesh.geometryIdentity.empty(); }))
+        return {};
+    return result;
+}
+
 std::vector<uint8_t> SerializeDistanceFieldSourcePayload(const DistanceFieldSourceDescription& source)
 {
     auto json=SourceJson(source);json["identity"]=Digest(json.dump());const auto text=json.dump();

@@ -688,6 +688,9 @@ TEST(StaticMeshLODTests, OptionalCacheFailurePreservesTheCookedPayload)
     EXPECT_NE(std::find(uncached.diagnostics.begin(), uncached.diagnostics.end(), "static-mesh-lod-cache-write-failed"), uncached.diagnostics.end());
     const auto mesh = NLS::Render::DeserializeMeshArtifact(uncached.artifactBytes);
     ASSERT_TRUE(mesh);
+    const auto expectedLOD0 = NLS::Render::SerializeMeshArtifactPayload(*mesh);
+    EXPECT_EQ(NLS::Render::SerializeMeshArtifactPayload(published.cookedLOD0), expectedLOD0);
+    EXPECT_EQ(NLS::Render::SerializeMeshArtifactPayload(reused.cookedLOD0), expectedLOD0);
     EXPECT_EQ(mesh->indices.size(), request.importedLOD0.indices.size());
     EXPECT_EQ(mesh->vertices.size(), request.importedLOD0.vertices.size());
 }

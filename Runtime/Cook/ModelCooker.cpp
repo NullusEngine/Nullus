@@ -1691,7 +1691,7 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
                 return false;
             }
             bytes.assign(container->payloadData, container->payloadData + container->payloadSize);
-            mesh = std::move(lod.importedLOD0);
+            mesh = std::move(cooked.cookedLOD0);
         }
         else
         {

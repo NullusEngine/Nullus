@@ -12,8 +12,6 @@
 #include "Core/EditorTaskProgressService.h"
 #include "Debug/Logger.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
-#include "ModelImport/IModelParser.h"
-#include "Rendering/Resources/Parsers/EModelParserFlags.h"
 #include "Core/Filesystem/FileSystemQuery.h"
 
 namespace NLS::Editor
@@ -93,8 +91,7 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
     if(const auto* entry=manifest->FindSubAsset(df::DistanceFieldSourceKey))input=df::DeserializeDistanceFieldSource(Read(resolve(*entry)));
     if(!input)
     {
-        // Migration reads metadata once. Geometry always comes from published LOD0,
-        // so material conversion, texture import and rendering LOD builds are skipped.
+        // Reject an obsolete source without mixing it with the published LOD0.
         const auto bytes=Read(sourcePath);
         bool sourceMatches=false;
         for(const auto& dependency:manifest->dependencies)
@@ -105,30 +102,48 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
                     : ca::BuildArtifactStorageFileName(bytes.data(),bytes.size()));
         if(!sourceMatches)return fail("The source model changed. Import its geometry before migrating distance field metadata.");
         ++result.legacySourceReads;
-        const auto format = Render::ModelFormatForPath(sourcePath);
-        Render::ModelReadRequest requestData{sourcePath, meta->id, sourcePath.stem().string(), Render::ReadSceneImportSettings(meta->settings)};
-        requestData.purpose = Render::ModelReadPurpose::Metadata;
-        if (format == Render::SceneModelSourceFormat::Gltf)
-            requestData.bytes = bytes;
-        auto readResult = Render::ReadModelSource(requestData);
-        if (!readResult.document)
-            return fail(readResult.error);
-        auto& scene = readResult.document->scene;
         std::map<std::string,Render::MeshArtifactData> meshes;
-        for(const auto& artifact:manifest->subAssets)if(artifact.artifactType==ca::ArtifactType::Mesh)
+        for (const auto& artifact : manifest->subAssets)
+            if (artifact.artifactType == ca::ArtifactType::Mesh && artifact.loaderId != "hlod-proxy")
+            {
+                if (cancel.IsCancellationRequested())
+                    return fail("Distance field build cancelled");
+                auto bundle = Render::LoadMeshArtifactBundle(resolve(artifact));
+                if (!bundle || bundle->lodResources.empty())
+                    return fail("The model's published LOD0 could not be loaded");
+                meshes.emplace(artifact.subAssetKey, std::move(bundle->lodResources.front().mesh));
+            }
+        input = df::RecoverDistanceFieldSource(*manifest, meshes);
+        if (!input)
         {
-            if(cancel.IsCancellationRequested())return fail("Distance field build cancelled");
-            auto bundle=Render::LoadMeshArtifactBundle(resolve(artifact));
-            if(!bundle || bundle->lodResources.empty())return fail("The model's published LOD0 could not be loaded");
-            meshes.emplace(artifact.subAssetKey,std::move(bundle->lodResources.front().mesh));
+            if (cancel.IsCancellationRequested())
+                return fail("Distance field build cancelled");
+            if (!NLS::Editor::AssetDatabase::ReimportAsset(request.assetPath, databaseRoots))
+                return fail("Could not rebuild the model's distance field inputs.");
+            if (cancel.IsCancellationRequested())
+                return fail("Distance field build cancelled");
+            manifest = NLS::Core::ReadProjectArtifactManifest(request.projectRoot, meta->id);
+            const auto* entry = manifest ? manifest->FindSubAsset(df::DistanceFieldSourceKey) : nullptr;
+            if (!entry)
+                return fail("Reimport did not publish a distance field source.");
+            input = df::DeserializeDistanceFieldSource(Read(resolve(*entry)));
+            if (!input)
+                return fail("Invalid distance field source after reimport.");
+            expectedSource = df::DistanceFieldSourceManifestIdentity(*manifest);
+            ++result.publications;
         }
-        input=df::DescribeDistanceFieldSource(scene,meshes);
-        const std::vector<ca::ArtifactPayload> description{df::DistanceFieldSourcePayload(*input)};
-        const auto publicationStart=Clock::now();
-        auto patched = NLS::Editor::AssetDatabase::PublishDistanceFieldArtifactPatch(request.assetPath, expectedSource, fingerprint, expectedSettings, description, {}, &cancel, databaseRoots);
-        result.publicationMs+=std::chrono::duration<double,std::milli>(Clock::now()-publicationStart).count();
-        if(!patched)return fail("Distance field source changed while its metadata was being migrated");
-        manifest=std::move(patched);expectedSource=df::DistanceFieldSourceManifestIdentity(*manifest);++result.publications;
+        else
+        {
+            const std::vector<ca::ArtifactPayload> description{df::DistanceFieldSourcePayload(*input)};
+            const auto publicationStart = Clock::now();
+            auto patched = NLS::Editor::AssetDatabase::PublishDistanceFieldArtifactPatch(request.assetPath, expectedSource, fingerprint, expectedSettings, description, {}, &cancel, databaseRoots);
+            result.publicationMs += std::chrono::duration<double, std::milli>(Clock::now() - publicationStart).count();
+            if (!patched)
+                return fail("Distance field source changed while its metadata was being migrated");
+            manifest = std::move(patched);
+            expectedSource = df::DistanceFieldSourceManifestIdentity(*manifest);
+            ++result.publications;
+        }
     }
     if(!settings.Enabled())
     {

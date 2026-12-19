@@ -33,6 +33,8 @@ struct StaticMeshCookResult
     bool cacheHit = false;
     std::string buildIdentity;
     std::vector<uint8_t> artifactBytes;
+    /// Exact LOD0 used for this artifact, including the cache-hit path.
+    MeshArtifactData cookedLOD0;
     std::vector<std::string> diagnostics;
 };
 

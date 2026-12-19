@@ -53,6 +53,20 @@ struct DistanceFieldModelBuildResult
 
 NLS_STATIC_MESH_BUILD_API DistanceFieldSourceDescription DescribeDistanceFieldSource(
     const ImportedScene& scene, const std::map<std::string, MeshArtifactData>& meshes);
+/**
+ * @brief Save the effective opaque section selection with each published mesh.
+ * @param source Validated model bake inputs.
+ * @param payloads Mesh payloads for this import.
+ */
+NLS_STATIC_MESH_BUILD_API void RecordDistanceFieldSections(const DistanceFieldSourceDescription& source, std::vector<Core::ArtifactPayload>& payloads);
+/**
+ * @brief Reconstruct bake inputs from the same publication as the LOD0 data.
+ * @param manifest Published model manifest.
+ * @param meshes Published non-proxy mesh data keyed by sub-asset key.
+ * @return Empty if any mesh lacks a valid section selection.
+ */
+NLS_STATIC_MESH_BUILD_API std::optional<DistanceFieldSourceDescription> RecoverDistanceFieldSource(
+    const Core::ArtifactManifest& manifest, const std::map<std::string, MeshArtifactData>& meshes);
 NLS_STATIC_MESH_BUILD_API std::vector<uint8_t> SerializeDistanceFieldSource(const DistanceFieldSourceDescription& source);
 NLS_STATIC_MESH_BUILD_API std::vector<uint8_t> SerializeDistanceFieldSourcePayload(const DistanceFieldSourceDescription& source);
 NLS_STATIC_MESH_BUILD_API std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSource(std::span<const uint8_t> bytes);

@@ -575,7 +575,9 @@ bool FileSystem::Copy(const std::string& from, const std::string& to, const Copy
 
 bool FileSystem::SetPermissions(const std::string& path, const uint32_t mode, std::string* diagnostics)
 {
-    std::filesystem::perms permissions = std::filesystem::perms::unknown;
+    // perms::unknown is an all-bits mask, so accumulating from it can only stay unknown. Build the set
+    // from none and treat an empty result as "the mode named no portable bit".
+    std::filesystem::perms permissions = std::filesystem::perms::none;
     // Translate only the bits the standard vocabulary can express. Anything else is dropped rather than
     // approximated: a caller asking for a specific mode must not be told a different one was applied.
     if ((mode & 0400u) != 0u) permissions |= std::filesystem::perms::owner_read;
@@ -588,7 +590,7 @@ bool FileSystem::SetPermissions(const std::string& path, const uint32_t mode, st
     if ((mode & 0002u) != 0u) permissions |= std::filesystem::perms::others_write;
     if ((mode & 0001u) != 0u) permissions |= std::filesystem::perms::others_exec;
 
-    if (permissions == std::filesystem::perms::unknown || permissions == std::filesystem::perms::none)
+    if (permissions == std::filesystem::perms::none)
     {
         if (diagnostics != nullptr)
             *diagnostics = "no portable permission bits were requested from mode " + std::to_string(mode);

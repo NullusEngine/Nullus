@@ -194,8 +194,18 @@ bool LocalFileSystemHandler::IsDir(const FileEntryData& data) const
 
 bool LocalFileSystemHandler::CreateAsDir(FileEntryData& data)
 {
+    const fs::path path(data.m_path);
     std::error_code error;
-    fs::create_directories(fs::path(data.m_path), error);
+    // A path that a file already occupies is "taken", not "missing". libstdc++ reports ENOTDIR from the
+    // directory probe underneath create_directories, which Translate maps to NotFound; check the case
+    // explicitly so callers can still tell AlreadyExists from a genuine miss.
+    if (fs::exists(path, error) && !fs::is_directory(path, error))
+    {
+        Fail(data, kFileSystemErrorAlreadyExists);
+        return false;
+    }
+    error.clear();
+    fs::create_directories(path, error);
     if (error)
     {
         Fail(data, Translate(error));

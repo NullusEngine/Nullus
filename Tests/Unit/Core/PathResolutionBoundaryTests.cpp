@@ -21,13 +21,16 @@ public:
     {
         m_root = fs::temp_directory_path() /
             ("nullus_pathboundary_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        // The escape target is a SIBLING of the root: a link to a directory inside the root would resolve
+        // back under it and the containment check would have nothing to reject.
+        m_outside = m_root.string() + "_outside";
         fs::create_directories(m_root / "inside");
-        fs::create_directories(m_root / "outside");
+        fs::create_directories(m_outside);
         std::ofstream(m_root / "inside" / "file.txt") << "inside";
-        std::ofstream(m_root / "outside" / "secret.txt") << "secret";
+        std::ofstream(m_outside / "secret.txt") << "secret";
 
         std::error_code error;
-        fs::create_directory_symlink(m_root / "outside", m_root / "link", error);
+        fs::create_directory_symlink(m_outside, m_root / "link", error);
         m_symlinkCreated = !error;
     }
 
@@ -37,6 +40,7 @@ public:
         // Remove the LINK first, so cleanup cannot traverse it.
         fs::remove(m_root / "link", ignored);
         fs::remove_all(m_root, ignored);
+        fs::remove_all(m_outside, ignored);
     }
 
     SymlinkEscapeFixture(const SymlinkEscapeFixture&) = delete;
@@ -47,6 +51,7 @@ public:
 
 private:
     fs::path m_root;
+    fs::path m_outside;
     bool m_symlinkCreated = false;
 };
 } // namespace

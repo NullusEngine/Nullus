@@ -32,7 +32,7 @@ public:
 
     [[nodiscard]] const fs::path& Root() const { return m_root; }
 
-    /// A template directory with the given id, optionally carrying a manifest and a Content folder.
+    /// A template directory with the given id, optionally carrying a manifest and a content folder.
     fs::path MakeTemplate(const std::string& id, const std::string& manifest, const bool withContent)
     {
         const fs::path directory = m_root / "templates" / id;
@@ -40,7 +40,9 @@ public:
         if (!manifest.empty())
             std::ofstream(directory / "template.json") << manifest;
         if (withContent)
-            fs::create_directories(directory / "Content");
+            // Lowercase: GetContentPath() reads "content", and the shipped templates under
+            // App/Assets/Templates use that spelling. A case-sensitive host would not find "Content".
+            fs::create_directories(directory / "content");
         return directory;
     }
 

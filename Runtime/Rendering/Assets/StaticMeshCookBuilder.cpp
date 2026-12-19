@@ -8,6 +8,8 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <limits>
+#include <locale>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -23,10 +25,8 @@ constexpr const char* kStaticMeshCookIdentityDependency = "static-mesh-lod-build
 
 std::string MeshContentIdentity(const MeshArtifactData& mesh)
 {
-    const auto bytes = SerializeMeshArtifact(mesh);
-    return bytes.empty()
-        ? std::string("empty")
-        : NLS::Core::ComputeSerializedFilePayloadHash(bytes);
+    const auto bytes = SerializeMeshArtifactPayload(mesh);
+    return bytes.empty() ? std::string("empty") : NLS::Core::BuildArtifactStorageFileName(bytes.data(), bytes.size());
 }
 
 std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path)
@@ -176,6 +176,9 @@ std::vector<uint8_t> BuildStoredCookArtifact(
         {NLS::Core::AssetDependencyKind::RuntimeComponentCapability,
          request.reducerId,
          std::to_string(request.reducerVersion)}};
+    if (request.sourceContentHash.empty())
+        std::erase_if(metadata.dependencies, [](const auto& dependency)
+                      { return dependency.kind == NLS::Core::AssetDependencyKind::SourceFileHash || dependency.kind == NLS::Core::AssetDependencyKind::SourceAssetGuid; });
     return NLS::Core::WriteSerializedFile(std::move(metadata), payload);
 }
 }
@@ -185,6 +188,8 @@ std::string BuildStaticMeshCookIdentity(
     const StaticMeshLODSettingsRegistry& settings)
 {
     std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream.precision(std::numeric_limits<float>::max_digits10);
     stream
         << "sourceAsset=" << request.sourceAssetIdentity
         << "|sourceHash=" << request.sourceContentHash
@@ -224,13 +229,13 @@ StaticMeshCookResult BuildStaticMeshCookArtifact(
 {
     StaticMeshCookResult result;
     result.buildIdentity = BuildStaticMeshCookIdentity(request, settings);
-    if (request.outputPath.empty())
+    if (request.requireOutputFile && request.outputPath.empty())
     {
         result.diagnostics.push_back("static-mesh-cook-output-path-missing");
         return result;
     }
 
-    if (NLS::Core::FilesystemQuery::Exists(request.outputPath).value)
+    if (!request.outputPath.empty() && NLS::Core::FilesystemQuery::IsRegularFile(request.outputPath).value)
     {
         auto cachedBytes = ReadFileBytes(request.outputPath);
         if (IsValidCookedArtifact(cachedBytes, result.buildIdentity))
@@ -261,11 +266,15 @@ StaticMeshCookResult BuildStaticMeshCookArtifact(
         result.diagnostics.push_back("static-mesh-cook-serialization-failed");
         return result;
     }
-    if (!WriteFileAtomically(request.outputPath, result.artifactBytes))
+    if (!request.outputPath.empty() && !WriteFileAtomically(request.outputPath, result.artifactBytes))
     {
-        result.artifactBytes.clear();
-        result.diagnostics.push_back("static-mesh-cook-publish-failed");
-        return result;
+        if (request.requireOutputFile)
+        {
+            result.artifactBytes.clear();
+            result.diagnostics.push_back("static-mesh-cook-publish-failed");
+            return result;
+        }
+        result.diagnostics.push_back("static-mesh-lod-cache-write-failed");
     }
 
     result.success = true;

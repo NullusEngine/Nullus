@@ -23,6 +23,8 @@ struct StaticMeshCookRequest
     std::string reducerId = "meshoptimizer";
     uint32_t reducerVersion = 1u;
     std::filesystem::path outputPath;
+    /// False when the caller publishes artifactBytes independently of this derived cache.
+    bool requireOutputFile = true;
 };
 
 struct StaticMeshCookResult

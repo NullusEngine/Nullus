@@ -801,9 +801,6 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
     if (!RecordModelInputs(options, source, model, output.dependencies, error))
         return false;
 
-    // Assimp exposes glTF material textures as generic channels. Map those
-    // channels back to the named PBR slots the shared material converter
-    // serializes into ShaderLab materials.
     for (auto& material : scene.materials)
     {
         const auto findChannel = [&material](const std::string_view name)
@@ -1664,15 +1661,37 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
                     1.0f,
                     {}});
             }
-            const auto lodBuild = NLS::Render::BuildStaticMeshLODArtifact(lodSource, mesh);
-            if (!lodBuild.success || lodBuild.bundle.lodResources.empty())
+            NLS::Render::StaticMeshCookRequest lod;
+            lod.sourceAsset = std::move(lodSource);
+            lod.importedLOD0 = std::move(mesh);
+            lod.sourceAssetIdentity = meta.id.ToString() + "/" + subAsset.key;
+            lod.targetPlatform = options.target.artifactPlatform;
+            lod.importerId = meta.importerId;
+            lod.importerVersion = input.importerVersion;
+            lod.postprocessorVersion = 2u;
+            // The geometry digest covers the vertex streams, indices and source/material slots.
+            // A texture or animation edit must not invalidate unchanged geometry.
+            lod.requireOutputFile = false;
+            if (!request.cacheDirectory.empty())
+                lod.outputPath = request.cacheDirectory / "LOD" / Core::BuildArtifactStorageFileName(lod.sourceAssetIdentity + "/" + lod.targetPlatform);
+            auto cooked = NLS::Render::BuildStaticMeshCookArtifact(lod);
+            if (!cooked.success)
             {
                 error = "static mesh LOD build failed for '" + subAsset.key + "'";
+                if (!cooked.diagnostics.empty())
+                    error += ": " + cooked.diagnostics.front();
                 return false;
             }
-            bytes = lodBuild.bundle.lodResources.size() == 1u
-                ? NLS::Render::SerializeMeshArtifactPayload(mesh)
-                : NLS::Render::SerializeMeshArtifactBundle(lodBuild.bundle);
+            for (const auto& diagnostic : cooked.diagnostics)
+                output.diagnostics.push_back({CookSeverity::Warning, diagnostic, subAsset.key, source.string()});
+            const auto container = Core::ReadSerializedFileView(cooked.artifactBytes, ArtifactType::Mesh, 3u, Core::SerializedFilePayloadValidation::VerifyHash);
+            if (!container)
+            {
+                error = "Invalid static mesh cook payload for " + subAsset.key;
+                return false;
+            }
+            bytes.assign(container->payloadData, container->payloadData + container->payloadSize);
+            mesh = std::move(lod.importedLOD0);
         }
         else
         {

@@ -1,3 +1,4 @@
+#include <Guid.h>
 #include <gtest/gtest.h>
 
 #include "Rendering/Assets/StaticMeshLODSettings.h"
@@ -659,6 +660,53 @@ TEST(StaticMeshLODTests, BundleRoundTripPreservesMinimumLOD)
 
     ASSERT_TRUE(loaded.has_value());
     EXPECT_EQ(loaded->minLOD, 1u);
+}
+
+TEST(StaticMeshLODTests, OptionalCacheFailurePreservesTheCookedPayload)
+{
+    StaticMeshCookRequest request;
+    request.importedLOD0 = MakeSubdividedCube(2u, 0u);
+    request.sourceAssetIdentity = "asset:optional-cache";
+    request.targetPlatform = "editor";
+    request.requireOutputFile = false;
+    const auto root = std::filesystem::temp_directory_path() / ("model-lod-" + NLS::Guid::New().ToString());
+    std::filesystem::create_directories(root);
+    request.outputPath = root / "occupied" / "mesh";
+    std::ofstream(root / "occupied") << "file in place of cache directory";
+    const auto uncached = BuildStaticMeshCookArtifact(request);
+    request.requireOutputFile = true;
+    request.outputPath = root / "writable" / "mesh";
+    const auto published = BuildStaticMeshCookArtifact(request);
+    const auto reused = BuildStaticMeshCookArtifact(request);
+    std::filesystem::remove_all(root);
+    ASSERT_TRUE(published.success);
+    ASSERT_TRUE(reused.cacheHit);
+    EXPECT_EQ(uncached.artifactBytes, published.artifactBytes);
+    EXPECT_EQ(reused.artifactBytes, published.artifactBytes);
+    ASSERT_TRUE(uncached.success);
+    EXPECT_FALSE(uncached.cacheHit);
+    EXPECT_NE(std::find(uncached.diagnostics.begin(), uncached.diagnostics.end(), "static-mesh-lod-cache-write-failed"), uncached.diagnostics.end());
+    const auto mesh = NLS::Render::DeserializeMeshArtifact(uncached.artifactBytes);
+    ASSERT_TRUE(mesh);
+    EXPECT_EQ(mesh->indices.size(), request.importedLOD0.indices.size());
+    EXPECT_EQ(mesh->vertices.size(), request.importedLOD0.vertices.size());
+}
+
+TEST(StaticMeshLODTests, CachedSectionsTrackSourceBindingsAndAuthoredLevels)
+{
+    StaticMeshCookRequest request;
+    request.sourceAssetIdentity = "asset:section-cache";
+    request.targetPlatform = "editor";
+    request.importedLOD0 = MakeSubdividedCube(2u, 0u);
+    const auto half = static_cast<uint32_t>(request.importedLOD0.indices.size() / 2);
+    request.importedLOD0.subMeshes = {{0, half, 0, 7}, {half, half, 1, 7}};
+    request.sourceAsset.sourceModels = {{StaticMeshLODSourceKind::Imported, 1.f, {}}, {StaticMeshLODSourceKind::Authored, .5f, request.importedLOD0}};
+    const auto first = NLS::Render::BuildStaticMeshCookIdentity(request);
+    request.importedLOD0.subMeshes[1].sourceMaterialIndex = 9;
+    EXPECT_NE(first, NLS::Render::BuildStaticMeshCookIdentity(request));
+    request.importedLOD0.subMeshes[1].sourceMaterialIndex = 7;
+    request.sourceAsset.sourceModels[1].mesh.vertices.at(0).position[0] += 1.f;
+    EXPECT_NE(first, NLS::Render::BuildStaticMeshCookIdentity(request));
 }
 
 TEST(StaticMeshLODTests, StaticMeshCookUsesSharedBuilderAndPlatformScopedCache)

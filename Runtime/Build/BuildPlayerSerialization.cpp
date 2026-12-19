@@ -1,16 +1,7 @@
 #include "BuildDependencyCollector.h"
 
 #include "Assets/ArtifactReader.h"
-#include "Assets/AudioWaveform.h"
-#include "Assets/SerializedFile.h"
-#include "Assets/SpriteArtifact.h"
-#include "Rendering/Assets/TextureFileIcon.h"
-#include "Engine/Assets/RuntimeAssetDatabase.h"
-#include "Engine/Serialize/ObjectGraphArtifact.h"
-#include "ECS/Serialization/WorldArchive.h"
-#include "Serialize/BinaryTransfer.h"
-#include "UI/Documents/VisualTreeAssetCodec.h"
-#include "VFX/CompiledSystem.h"
+#include "PlayerArtifactTransfer.h"
 
 #include <algorithm>
 #include <fstream>
@@ -24,18 +15,17 @@ namespace NLS::Build
 {
 namespace
 {
-using Core::ArtifactType;
 using Engine::RuntimeAssetManifestEntry;
 using Engine::RuntimeAssetRef;
 using Engine::RuntimeAssetRefHash;
 
 std::string PlayerFileName(const RuntimeAssetManifestEntry& entry, size_t ordinal)
 {
-    if (entry.artifactType == ArtifactType::Scene || entry.artifactType == ArtifactType::ECSScene)
+    const auto& transfer = GetPlayerArtifactTransfer(entry.artifactType);
+    if (transfer.level)
         return "levels/" + std::to_string(ordinal);
     const auto folder = entry.sourcePath.find("/Resources/") != std::string::npos ? "resources/" : "sharedassets/";
-    const auto extension = entry.artifactType == ArtifactType::Shader ? ".shader" : "";
-    return folder + std::to_string(ordinal) + extension;
+    return folder + std::to_string(ordinal) + std::string(transfer.extension);
 }
 
 void StorePlayerFile(const std::filesystem::path& path, const std::string& hash, const std::vector<uint8_t>& bytes)
@@ -62,150 +52,6 @@ void StorePlayerFile(const std::filesystem::path& path, const std::string& hash,
         if (Core::BuildArtifactStorageFileNameFromFile(path) != hash)
             throw std::runtime_error("Cannot commit player cache file " + path.generic_string());
     }
-}
-
-void TransferGraph(Core::SerializedFile& file, const std::function<Engine::ObjectIdentifier(const Engine::ObjectIdentifier&)>& remap,
-                   const std::function<Core::AssetReference(const Core::AssetReference&)>& remapAsset)
-{
-    auto graph = Engine::ReadObjectGraphArtifact(file.payload);
-    if (!graph)
-        throw std::invalid_argument("Invalid scene or prefab graph.");
-    Engine::ObjectGraphReferenceRemap ids;
-    int64_t next = 2;
-    const auto root = std::find_if(graph->objects.begin(), graph->objects.end(), [&](const auto& object)
-                                   { return object.id == graph->root; });
-    if (root != graph->objects.end())
-        ids.localIdentifiers.emplace(root->localIdentifierInFile, 1);
-    else
-        next = 1;
-    for (const auto& record : graph->objects)
-    {
-        if (!ids.localIdentifiers.contains(record.localIdentifierInFile))
-            ids.localIdentifiers.emplace(record.localIdentifierInFile, next++);
-    }
-    for (const auto& instance : graph->prefabInstances)
-        for (const auto& record : instance.addedObjects)
-            if (!ids.localIdentifiers.contains(record.localIdentifierInFile))
-                ids.localIdentifiers.emplace(record.localIdentifierInFile, next++);
-    Engine::ObjectGraphReferenceRemapper::Apply(*graph, ids);
-    Core::ArtifactPayload artifact;
-    artifact.artifactType = file.metadata.artifactType;
-    std::string error;
-    if (!Engine::WriteObjectGraphArtifact(*graph, artifact, error, remap, remapAsset))
-        throw std::invalid_argument(error);
-    file.payload.assign(artifact.payload.begin(), artifact.payload.end());
-    file.metadata.objects = std::move(artifact.objects);
-    file.metadata.types.resize(1u);
-    file.metadata.types.insert(file.metadata.types.end(), artifact.objectTypes.begin(), artifact.objectTypes.end());
-}
-
-void TransferVisualTree(Core::SerializedFile& file, const std::function<Core::AssetReference(const Core::AssetReference&)>& remap)
-{
-    auto asset = UI::VisualTreeAssetCodec::Decode({reinterpret_cast<const char*>(file.payload.data()), file.payload.size()});
-    if (!asset)
-        throw std::invalid_argument("Invalid cooked visual tree.");
-    auto styles = asset->GetStyleSheets();
-    for (auto& style : styles)
-        style = remap(Core::AssetReference::Parse(style)).path;
-    asset->SetStyleSheets(std::move(styles));
-    asset->SetDependencies({});
-    asset->SetTemplates({});
-    const auto transfer = [&](auto& resource)
-    {
-        if (resource.IsNull())
-            return;
-        const auto target = remap({resource.GetAssetIdString(), resource.GetSubAssetKey(), resource.GetResourcePath()});
-        resource.SetAssetId({});
-        resource.SetResourcePath(target.path);
-        resource.SetSubAssetKey(target.subAssetKey);
-    };
-    std::vector<UI::VisualElementAsset*> pending;
-    if (asset->GetRoot())
-        pending.push_back(asset->GetRoot());
-    while (!pending.empty())
-    {
-        auto* node = pending.back();
-        pending.pop_back();
-        transfer(node->texture);
-        transfer(node->font);
-        for (const auto& child : node->children)
-            pending.push_back(child.get());
-    }
-    const auto encoded = UI::VisualTreeAssetCodec::Encode(*asset);
-    file.payload.assign(encoded.begin(), encoded.end());
-    file.metadata.objects.clear();
-}
-
-void TransferVfx(Core::SerializedFile& file, const std::function<Core::AssetReference(const Core::AssetReference&)>& remap)
-{
-    VFX::CompiledSystem system;
-    std::string error;
-    if (!VFX::DeserializeCompiledSystem({reinterpret_cast<const char*>(file.payload.data()), file.payload.size()}, system, error))
-        throw std::invalid_argument(error);
-    if (system.packaged)
-        throw std::invalid_argument("Expected a development VFX program.");
-    for (auto& emitter : system.asset.emitters)
-    {
-        VFX::VisitRendererReferences(emitter, [&](VFX::AssetReference& reference, bool active)
-                                     {
-            if (!active)
-                reference = {};
-            if (reference.Empty())
-                return;
-            const auto target = remap({reference.guid, {}, {}, reference.localId});
-            reference = {{}, target.localId, target.path}; });
-    }
-    system.packaged = true;
-    const auto bytes = VFX::SerializeCompiledSystem(system, false);
-    file.payload.assign(bytes.begin(), bytes.end());
-    file.metadata.objects.clear();
-}
-
-void TransferEcs(Core::SerializedFile& file, const std::function<void(ECS::ResourceDependency&)>& remap)
-{
-    auto document = ECS::WorldArchive::Parse({reinterpret_cast<const char*>(file.payload.data()), file.payload.size()});
-    std::map<std::pair<std::string, std::string>, std::string> identities;
-    std::unordered_map<std::string, std::string> unique;
-    for (auto& resource : document.resources)
-    {
-        const auto source = std::make_pair(resource.guid, resource.subAssetKey);
-        remap(resource);
-        identities.emplace(source, resource.guid);
-        auto [item, added] = unique.emplace(source.first, resource.guid);
-        if (!added && item->second != resource.guid)
-            item->second.clear();
-    }
-    const auto rewrite = [&](const auto& self, ECS::ComponentJson& value) -> void
-    {
-        if (value.is_object())
-        {
-            const auto guid = value.find("guid");
-            if (guid != value.end() && guid->is_string())
-            {
-                const auto source = guid->get<std::string>();
-                const auto key = value.value("sub_asset_key", std::string{});
-                const auto exact = identities.find({source, key});
-                const auto only = unique.find(source);
-                if (exact != identities.end())
-                    *guid = exact->second;
-                else if (only != unique.end())
-                {
-                    if (!key.empty() || only->second.empty())
-                        throw std::invalid_argument("Missing or ambiguous ECS sub-asset " + source + "#" + key);
-                    *guid = only->second;
-                }
-            }
-        }
-        if (value.is_structured())
-            for (auto& child : value)
-                self(self, child);
-    };
-    for (auto& entity : document.entities)
-        for (auto& component : entity.components)
-            rewrite(rewrite, component.value);
-    const auto serialized = ECS::WorldArchive::Encode(document);
-    file.payload.assign(serialized.begin(), serialized.end());
-    file.metadata.objects.clear();
 }
 
 std::vector<RuntimeAssetRef> OrderedDependencies(
@@ -290,7 +136,7 @@ bool BuildDependencyCollector::SerializeForPlayer(
             if (std::find(result.manifest.roots.begin(), result.manifest.roots.end(), reference) == result.manifest.roots.end())
                 result.manifest.roots.push_back(reference);
             const auto type = entries[index].artifactType;
-            if (type == ArtifactType::Prefab || type == ArtifactType::Model)
+            if (GetPlayerArtifactTransfer(type).includeSiblings)
                 for (auto sibling : siblings.at(root.assetId))
                     enqueue(sibling);
         }
@@ -306,7 +152,7 @@ bool BuildDependencyCollector::SerializeForPlayer(
             if (outputIndex.contains(targets[index]))
                 return;
             if (!writing.insert(index).second)
-                throw std::invalid_argument("Cyclic content hash dependency in ECS resource " + entries[index].sourcePath);
+                throw std::invalid_argument("Cyclic content hash dependency in resource " + entries[index].sourcePath);
             const auto& original = entries[index];
             transferring = original.sourcePath + "#" + original.subAssetKey;
             const auto* input = inputs.at(original.artifactPath);
@@ -351,67 +197,22 @@ bool BuildDependencyCollector::SerializeForPlayer(
                 const auto ref = external(static_cast<size_t>(target - entries.data()));
                 return Engine::ObjectIdentifier::Packaged(ref.filePath, ref.localIdentifierInFile);
             };
-            if (entry.artifactType == ArtifactType::Scene || entry.artifactType == ArtifactType::Prefab)
-                TransferGraph(*file, mapIdentifier, mapReference);
-            else if (entry.artifactType == ArtifactType::ECSScene || entry.artifactType == ArtifactType::ECSPrefab)
+            const auto mapResource = [&](Core::AssetId id, const std::string& key, std::string& hash)
             {
-                TransferEcs(*file, [&](ECS::ResourceDependency& resource)
-                            {
-                    const auto guid = Guid::TryParse(resource.guid);
-                    if (!guid || !guid->IsValid())
-                        throw std::invalid_argument("Invalid ECS resource " + resource.guid);
-                    const auto target = lookup({Core::AssetId(*guid), resource.subAssetKey});
-                    if (!resource.hashOrVersion.empty() && resource.hashOrVersion != entries[target].contentHash)
-                        throw std::invalid_argument("Stale ECS resource " + resource.guid + "#" + resource.subAssetKey);
-                    const auto ref = external(target);
-                    resource.guid = ref.filePath;
-                    if (resource.hashOrVersion.empty() && writing.contains(target))
-                        return;
+                const auto target = lookup({id, key});
+                if (!hash.empty() && hash != entries[target].contentHash)
+                    throw std::invalid_argument("Stale resource " + id.ToString() + "#" + key);
+                const auto ref = external(target);
+                if (!hash.empty() || !writing.contains(target))
+                {
                     self(self, target);
                     transferring = original.sourcePath + "#" + original.subAssetKey;
-                    resource.hashOrVersion = result.manifest.entries.at(outputIndex.at(ref)).contentHash; });
-            }
-            else if (entry.artifactType == ArtifactType::VfxSystem)
-                TransferVfx(*file, mapReference);
-            else if (entry.artifactType == ArtifactType::VisualTreeAsset)
-                TransferVisualTree(*file, mapReference);
-            else if (entry.artifactType == ArtifactType::Texture && metadata.FindObject(Render::TextureFileIcon::ObjectId))
-            {
-                const auto size = Render::TexturePayloadSize(metadata, file->payload.size());
-                if (!size)
-                    throw std::invalid_argument("Invalid texture icon range.");
-                file->payload.resize(static_cast<size_t>(size));
-                metadata.objects.clear();
-                metadata.types.resize(1u);
-            }
-            else if (entry.artifactType == ArtifactType::Audio && metadata.objects.size() > 1u)
-            {
-                const auto stream = Core::EncodedAudioBytes(*file);
-                if (stream.empty())
-                    throw std::invalid_argument("Invalid audio object table.");
-                file->payload.resize(stream.size());
-                metadata.objects.clear();
-                metadata.types.resize(1u);
-            }
-            else if (entry.artifactType == ArtifactType::Sprite)
-            {
-                auto sprite = Core::DeserializeSpriteArtifact(file->payload, readError);
-                if (!sprite)
-                    throw std::invalid_argument(readError);
-                const auto texture = mapReference({sprite->textureAssetId.ToString(), sprite->textureSubAssetKey, {}});
-                sprite->textureAssetId = {};
-                sprite->textureFile = texture.path;
-                file->payload = Core::SerializeSpriteArtifact(*sprite);
-                if (file->payload.empty())
-                    throw std::invalid_argument("Invalid packaged sprite.");
-                metadata.objects.clear();
-            }
-            else
-            {
-                if (Core::IsBinaryTransfer(file->payload))
-                    file->payload = Core::TransferBinaryForPlayer(file->payload, original.assetId, entry.filePath, mapReference);
-                metadata.objects.clear();
-            }
+                    hash = result.manifest.entries.at(outputIndex.at(ref)).contentHash;
+                }
+                return ref.filePath;
+            };
+            const auto& transfer = GetPlayerArtifactTransfer(entry.artifactType);
+            transfer.rewrite(*file, {entry.filePath, mapReference, mapIdentifier, mapResource});
             for (const auto& dep : original.dependencies)
                 external(lookup(dep));
             metadata.externals.clear();
@@ -442,7 +243,7 @@ bool BuildDependencyCollector::SerializeForPlayer(
                 StorePlayerFile(output.hostPath, hash, bytes);
                 result.artifacts.push_back(std::move(output));
             }
-            if (entry.artifactType == ArtifactType::Prefab)
+            if (transfer.prefab)
                 result.manifest.prefabEntries.push_back({entry.Reference(), entry.artifactPath, entry.dependencies});
             outputIndex.emplace(entry.Reference(), result.manifest.entries.size());
             result.manifest.entries.push_back(std::move(entry));

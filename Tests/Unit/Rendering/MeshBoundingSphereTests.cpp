@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Core/ServiceLocator.h"
+#include "Cook/ModelCooker.h"
 #include "Core/ResourceManagement/MeshManager.h"
 #include "Guid.h"
 #include "Assets/ArtifactManifest.h"
@@ -780,12 +781,11 @@ TEST(MeshManagerTests, BuiltinSourcePathPrefersProjectLibraryCacheBeforeBundledA
     std::filesystem::remove_all(root);
 }
 
-TEST(MeshManagerTests, BuiltinSourcePathLazilyWritesProjectLibraryArtifactWhenCacheIsMissing)
+TEST(MeshManagerTests, BuiltinMeshRequiresPreparationAndLoadsWithoutItsSource)
 {
     EnsureMeshTestDriver();
 
-    const auto root = std::filesystem::temp_directory_path() /
-        ("nullus_builtin_model_lazy_cache_" + NLS::Guid::New().ToString());
+    const auto root = std::filesystem::temp_directory_path() / ("nullus_builtin_model_prepared_" + NLS::Guid::New().ToString());
     const auto projectAssets = root / "Project" / "Assets";
     const auto engineAssets = root / "EngineAssets";
     const auto sourceModelPath = engineAssets / "Models" / "Triangle.obj";
@@ -808,6 +808,14 @@ TEST(MeshManagerTests, BuiltinSourcePathLazilyWritesProjectLibraryArtifactWhenCa
     NLS::Core::MeshManager::ProvideAssetPaths(
         WithTrailingSlash(projectAssets),
         WithTrailingSlash(engineAssets));
+    {
+        NLS::Core::MeshManager unprepared;
+        EXPECT_EQ(unprepared[":Models/Triangle.obj"], nullptr);
+        EXPECT_FALSE(std::filesystem::exists(projectArtifactPath));
+    }
+    std::string error;
+    ASSERT_TRUE(NLS::Cook::PrepareBuiltinMeshes(engineAssets, root / "Project", &error)) << error;
+    ASSERT_TRUE(std::filesystem::remove(sourceModelPath));
     NLS::Core::MeshManager manager;
 
     auto* mesh = manager[":Models/Triangle.obj"];
@@ -820,7 +828,7 @@ TEST(MeshManagerTests, BuiltinSourcePathLazilyWritesProjectLibraryArtifactWhenCa
     std::filesystem::remove_all(root);
 }
 
-TEST(MeshManagerTests, BuiltinSourcePathUsesBundledArtifactBeforeLazyGeneration)
+TEST(MeshManagerTests, BuiltinSourcePathUsesBundledArtifactWithoutProjectCache)
 {
     EnsureMeshTestDriver();
 

@@ -72,19 +72,33 @@ foreach(relative_path IN LISTS previous_files)
     endif()
 endforeach()
 
+# Group by destination directory and copy each group with one file(COPY). CMake skips a
+# file whose destination carries the source timestamp, so the second and later consumers
+# of a shared output directory copy nothing; one process per file made every consumer
+# re-read the whole runtime and pushed the last of them past the lock timeout.
+set(copy_keys)
 foreach(relative_path IN LISTS staged_files)
     get_filename_component(relative_directory "${relative_path}" DIRECTORY)
-    if(NOT relative_directory STREQUAL "")
-        file(MAKE_DIRECTORY "${DEST_DIR}/${relative_directory}")
+    if(relative_directory STREQUAL "")
+        # A bare file name needs its own key: CMake lists drop empty elements, which would
+        # silently skip every runtime file that sits directly in the destination directory.
+        set(directory_key "root")
+        set(copy_directory_root "")
+    else()
+        string(REPLACE "/" "_" directory_key "${relative_directory}")
+        set(copy_directory_${directory_key} "${relative_directory}")
     endif()
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${STAGE_DIR}/${relative_path}"
-            "${DEST_DIR}/${relative_path}"
-        RESULT_VARIABLE copy_result)
-    if(NOT copy_result EQUAL 0)
-        message(FATAL_ERROR "Failed to deploy runtime file: ${relative_path}")
+    list(APPEND copy_sources_${directory_key} "${STAGE_DIR}/${relative_path}")
+    list(APPEND copy_keys "${directory_key}")
+endforeach()
+list(REMOVE_DUPLICATES copy_keys)
+foreach(directory_key IN LISTS copy_keys)
+    set(copy_destination "${DEST_DIR}")
+    if(NOT copy_directory_${directory_key} STREQUAL "")
+        set(copy_destination "${DEST_DIR}/${copy_directory_${directory_key}}")
     endif()
+    file(MAKE_DIRECTORY "${copy_destination}")
+    file(COPY ${copy_sources_${directory_key}} DESTINATION "${copy_destination}")
 endforeach()
 
 set(manifest_contents "")

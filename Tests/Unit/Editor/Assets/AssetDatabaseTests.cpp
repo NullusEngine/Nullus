@@ -4888,18 +4888,13 @@ TEST(AssetDatabaseTests, ImportedModelMeshArtifactSplitsMultiplePrimitives)
     for (const auto& record : importedAssets)
         if (record.artifactType == NLS::Core::ArtifactType::Mesh)
             meshRecords.push_back(&record);
-    // Each glTF primitive publishes its own mesh artifact, in primitive order.
-    ASSERT_EQ(meshRecords.size(), 2u);
-    for (const auto* meshRecord : meshRecords)
-    {
-        const auto meshArtifact = NLS::Render::LoadMeshArtifact(meshRecord->artifactPath);
-        ASSERT_TRUE(meshArtifact.has_value());
-        EXPECT_EQ(meshArtifact->vertices.size(), 3u);
-        EXPECT_EQ(meshArtifact->indices.size(), 3u);
-        EXPECT_EQ(meshArtifact->indices[0], 0u);
-        EXPECT_EQ(meshArtifact->indices[1], 1u);
-        EXPECT_EQ(meshArtifact->indices[2], 2u);
-    }
+    // A static mesh keeps one artifact for the whole mesh: the primitives are material sections over
+    // shared buffers, and only skinned or morph meshes need an artifact per primitive.
+    ASSERT_EQ(meshRecords.size(), 1u);
+    const auto meshArtifact = NLS::Render::LoadMeshArtifact(meshRecords.front()->artifactPath);
+    ASSERT_TRUE(meshArtifact.has_value());
+    EXPECT_EQ(meshArtifact->vertices.size(), 6u);
+    EXPECT_EQ(meshArtifact->indices.size(), 6u);
 
     std::filesystem::remove_all(root);
 }
@@ -5010,17 +5005,17 @@ TEST(AssetDatabaseTests, ReimportAssetRefreshesStaleNativeMeshArtifact)
     for (const auto& record : reimportedAssets)
         if (record.artifactType == NLS::Core::ArtifactType::Mesh)
             reimportedMeshes.push_back(&record);
-    // Both primitives publish refreshed mesh artifacts after reimport.
-    ASSERT_EQ(reimportedMeshes.size(), 2u);
-    for (const auto* reimportedMesh : reimportedMeshes)
+    // A static mesh keeps one artifact for the whole mesh, refreshed in place by the reimport. Only
+    // skinned or morph meshes split into one artifact per primitive.
+    ASSERT_EQ(reimportedMeshes.size(), 1u);
     {
         const auto reimportedMeshRecord = NLS::Editor::AssetDatabase::LoadSubAssetAtPath(
-            "Assets/Models/Reimported.gltf", reimportedMesh->subAssetKey, databaseRoots);
+            "Assets/Models/Reimported.gltf", reimportedMeshes.front()->subAssetKey, databaseRoots);
         ASSERT_TRUE(reimportedMeshRecord.has_value());
         const auto reimportedMeshArtifact = NLS::Render::LoadMeshArtifact(reimportedMeshRecord->artifactPath);
         ASSERT_TRUE(reimportedMeshArtifact.has_value());
-        EXPECT_EQ(reimportedMeshArtifact->vertices.size(), 3u);
-        EXPECT_EQ(reimportedMeshArtifact->indices.size(), 3u);
+        EXPECT_EQ(reimportedMeshArtifact->vertices.size(), 6u);
+        EXPECT_EQ(reimportedMeshArtifact->indices.size(), 6u);
     }
 
     std::filesystem::remove_all(root);

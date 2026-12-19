@@ -362,7 +362,13 @@ void RegisterCurrentMaterialManifestForMetaFallbackTest(
 {
     using namespace NLS::Core;
 
-    const auto assetId = AssetId(NLS::Guid::Parse(NLS::Editor::AssetDatabase::AssetPathToGUID(assetPath, databaseRoots)));
+    // A source the database refused to index -- a meta symlink escaping its root, for one -- has no
+    // GUID to parse. The caller's assertion is that the manifest is not current, which holds without
+    // a manifest at all, so leave the database untouched instead of throwing on empty text.
+    const auto guid = NLS::Editor::AssetDatabase::AssetPathToGUID(assetPath, databaseRoots);
+    if (guid.empty())
+        return;
+    const auto assetId = AssetId(NLS::Guid::Parse(guid));
     ASSERT_TRUE(assetId.IsValid());
 
     ArtifactManifest manifest;

@@ -845,6 +845,34 @@ bool AnyTextContains(const std::vector<std::string>& texts, const std::string& n
     });
 }
 
+/// @brief True when any text belonging to an element named @p prefix contains @p needle.
+/// @note The panel renders whole-frame summaries (the slowest scope, for instance) beside
+/// the hierarchy rows, and those name a scope regardless of what the tree hides, so a
+/// visibility assertion has to look at the rows only.
+bool AnyRowTextContains(const NLS::UI::UIElement& element, const std::string& prefix, const std::string& needle)
+{
+    const std::string& name = element.GetName();
+    if (name.rfind(prefix, 0u) == 0u)
+    {
+        if (const auto* button = dynamic_cast<const NLS::UI::Button*>(&element))
+        {
+            if (button->GetText().find(needle) != std::string::npos)
+                return true;
+        }
+        if (const auto* label = dynamic_cast<const NLS::UI::Label*>(&element))
+        {
+            if (label->GetText().find(needle) != std::string::npos)
+                return true;
+        }
+    }
+    for (const auto& child : element.GetChildren())
+    {
+        if (AnyRowTextContains(*child, prefix, needle))
+            return true;
+    }
+    return false;
+}
+
 NLS::UI::UIElement* FindByName(NLS::UI::UIElement& element, const std::string& name)
 {
     if (element.GetName() == name)
@@ -904,7 +932,7 @@ TEST(ProfilerPanelTest, HierarchyCollapseHidesChildren)
     std::vector<std::string> texts;
     std::vector<std::string> names;
     CollectTexts(*content, texts, names);
-    ASSERT_TRUE(AnyTextContains(texts, "Inner"));
+    ASSERT_TRUE(AnyRowTextContains(*content, "hier/", "Inner"));
 
     panel.ToggleHierarchyCollapsed("Main Thread", "Outer");
     EXPECT_TRUE(panel.IsHierarchyCollapsed("Main Thread", "Outer"));
@@ -913,8 +941,8 @@ TEST(ProfilerPanelTest, HierarchyCollapseHidesChildren)
     ASSERT_NE(collapsed, nullptr);
     texts.clear();
     CollectTexts(*collapsed, texts, names);
-    EXPECT_FALSE(AnyTextContains(texts, "Inner"));
-    EXPECT_TRUE(AnyTextContains(texts, "Outer"));
+    EXPECT_FALSE(AnyRowTextContains(*collapsed, "hier/", "Inner"));
+    EXPECT_TRUE(AnyRowTextContains(*collapsed, "hier/", "Outer"));
 }
 
 TEST(ProfilerFrameAnalysisTest, TimeRangeAggregationClipsSpansToRange)

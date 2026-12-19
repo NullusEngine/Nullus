@@ -99,6 +99,13 @@ jobs:
           restore-keys: |
             ccache-macos-
 
+      - name: Install ccache
+        timeout-minutes: 10
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+
       - name: Build
         timeout-minutes: 240
         shell: bash
@@ -114,6 +121,10 @@ jobs:
           NLS_CMAKE_OPTIONS="-DNLS_BUILD_TESTS=ON ${launcher}" \
             NLS_BUILD_TARGETS="NullusRegressionTests ReflectionTest" \
             NLS_BUILD_JOBS=3 ./build_macos.sh release 2>&1 | tee "build_macOS.log"
+
+      - name: Report ccache statistics
+        if: always()
+        run: ccache --show-stats || true
 
       - name: Dump build log on failure
         if: failure()

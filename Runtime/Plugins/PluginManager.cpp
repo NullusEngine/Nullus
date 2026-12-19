@@ -31,7 +31,7 @@ nlohmann::json ReadJson(const std::filesystem::path& path)
             NLS::Core::FilesystemQuery::FileSize(path);
         if (!metadataSize.Ok() || metadataSize.value > 8 * 1024 * 1024) throw std::runtime_error("plugin/project metadata size limit exceeded");
     }
-    std::ifstream stream(path); if (!stream) throw std::runtime_error("cannot read " + path.generic_string());
+    std::ifstream stream(path); if (!stream) throw std::runtime_error("cannot read " + NLS::Core::FilesystemQuery::ToUtf8Path(path));
     return nlohmann::json::parse(stream);
 }
 bool Includes(const std::vector<std::string>& values, const std::string& value)
@@ -46,7 +46,7 @@ Core::PluginContentRoots ContentRootsFor(const std::vector<PluginManifest>& sele
     {
         if (kind==HostKind::Game && mount.editorOnly) continue;
         const auto physical=ResolvePluginPath(plugin.root,mount.path);
-        if (!NLS::Core::FilesystemQuery::IsDirectory(physical).value) throw std::runtime_error("plugin content directory missing: "+physical.generic_string());
+        if (!NLS::Core::FilesystemQuery::IsDirectory(physical).value) throw std::runtime_error("plugin content directory missing: "+NLS::Core::FilesystemQuery::ToUtf8Path(physical));
         std::set<std::string> aliases;
         for (const auto& file : std::filesystem::recursive_directory_iterator(physical))
         {
@@ -87,7 +87,7 @@ void PluginCatalog::Discover(const std::filesystem::path& root)
     std::sort(manifests.begin(), manifests.end());
     for (const auto& path : manifests)
         try { Add(PluginManifest::Read(path)); }
-        catch (const std::exception& e) { m_diagnostics.push_back(path.generic_string() + ": " + e.what()); }
+        catch (const std::exception& e) { m_diagnostics.push_back(NLS::Core::FilesystemQuery::ToUtf8Path(path) + ": " + e.what()); }
 }
 PluginManager::PluginManager(PluginHost& host, HostKind kind) : m_host(host), m_kind(kind) {}
 void PluginManager::AddSourceFactory(const std::string& target, std::function<std::unique_ptr<IModule>()> factory,std::string inputHash)
@@ -224,7 +224,7 @@ bool PluginManager::LoadSelection(const std::vector<ResolveRequest>& requests, c
                 }
                 if (module.scriptBackend.empty()) for (const auto& dependency : module.runtimeDependencies)
                 {
-                    auto name=std::filesystem::u8path(dependency).filename().string();
+                    auto name=NLS::Core::FilesystemQuery::ToUtf8Path(std::filesystem::u8path(dependency).filename());
                     std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c) { return c>='A'&&c<='Z' ? c+'a'-'A' : c; });
                     const auto hash=HashPluginFile(ResolvePluginPath(plugin.root,dependency));
                     const auto [entry,inserted]=privateLibraries.emplace(name,hash);

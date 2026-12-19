@@ -1,6 +1,7 @@
 #include "Manifest.h"
 #include "SDK/NullusPlugin.h"
 #include "Core/Assets/PluginAssetPath.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include <Json/json.hpp>
 #include <algorithm>
 #include <charconv>
@@ -229,7 +230,7 @@ PluginManifest PluginManifest::Parse(const std::string& text, const std::filesys
 PluginManifest PluginManifest::Read(const std::filesystem::path& path)
 {
     if (std::filesystem::file_size(path)>8*1024*1024) throw std::invalid_argument("plugin manifest size limit exceeded");
-    std::ifstream stream(path, std::ios::binary); if (!stream) throw std::runtime_error("cannot open plugin manifest: " + path.generic_string());
+    std::ifstream stream(path, std::ios::binary); if (!stream) throw std::runtime_error("cannot open plugin manifest: " + NLS::Core::FilesystemQuery::ToUtf8Path(path));
     std::string text((std::istreambuf_iterator<char>(stream)), {});
     if (text.size() > 8 * 1024 * 1024) throw std::runtime_error("plugin manifest exceeds size limit");
     auto manifest = Parse(text, path.parent_path()); const auto source=std::filesystem::weakly_canonical(path.parent_path()).generic_u8string();

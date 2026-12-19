@@ -193,5 +193,11 @@ QueryResult<FileTimestamp> LastWriteTime(const std::filesystem::path& path, std:
             fileTime.time_since_epoch()).count()));
     return result;
 }
+
+std::string ToUtf8Path(const std::filesystem::path& path)
+{
+    const auto utf8 = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+}
 } // namespace FilesystemQuery
 } // namespace NLS::Core

@@ -28,9 +28,9 @@ std::string Read(const std::filesystem::path& path)
 }
 void Write(const std::filesystem::path& path, const std::string& text)
 {
-    NLS::Core::GetFileSystem().CreatePath(path.parent_path().generic_string());
+    NLS::Core::GetFileSystem().CreatePath(NLS::Core::FilesystemQuery::ToUtf8Path(path.parent_path()));
     std::ofstream file(path, std::ios::binary | std::ios::trunc); file.write(text.data(), text.size()); file.close();
-    if (!file) throw std::runtime_error("cannot write runtime plugin file: " + path.generic_string());
+    if (!file) throw std::runtime_error("cannot write runtime plugin file: " + NLS::Core::FilesystemQuery::ToUtf8Path(path));
 }
 bool Includes(const std::vector<std::string>& list, const std::string& value)
 { return list.empty() || std::find(list.begin(), list.end(), value) != list.end(); }
@@ -101,13 +101,13 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
         auto copy = [&](const std::filesystem::path& source, const std::filesystem::path& relative) {
             const auto before = HashPluginFile(source); const auto destination = installRoot / relative;
             if (std::filesystem::is_symlink(source)) throw std::runtime_error("plugin deployment refuses symbolic links");
-            NLS::Core::GetFileSystem().CreatePath(destination.parent_path().generic_string());
+            NLS::Core::GetFileSystem().CreatePath(NLS::Core::FilesystemQuery::ToUtf8Path(destination.parent_path()));
             // Fail-fast preserved: the throwing copy_file used to abort the deployment here, and it still does --
             // only the message now carries what the facade recorded.
             std::string copyDiagnostics;
-            if (!NLS::Core::GetFileSystem().Copy(source.string(), destination.string(),
+            if (!NLS::Core::GetFileSystem().Copy(NLS::Core::FilesystemQuery::ToUtf8Path(source), NLS::Core::FilesystemQuery::ToUtf8Path(destination),
                     NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
-                throw std::runtime_error("plugin deployment could not copy '" + source.string() + "': " +
+                throw std::runtime_error("plugin deployment could not copy '" + NLS::Core::FilesystemQuery::ToUtf8Path(source) + "': " +
                     copyDiagnostics);
             if (HashPluginFile(destination) != before || HashPluginFile(source) != before) throw std::runtime_error("plugin changed while freezing deployment");
             runtime["files"][Utf8(relative)] = before;
@@ -143,7 +143,7 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
                 std::set<std::string> declaredDependencies;
                 for (const auto& dependency : module.runtimeDependencies)
                 {
-                    auto name=std::filesystem::u8path(dependency).filename().string();
+                    auto name=NLS::Core::FilesystemQuery::ToUtf8Path(std::filesystem::u8path(dependency).filename());
                     std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c) { return c>='A'&&c<='Z' ? c+'a'-'A' : c; });
                     declaredDependencies.insert(std::move(name));
                 }
@@ -219,8 +219,8 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
             }
             const auto relativeManifest = prefix / "plugin.json";
             Write(installRoot / relativeManifest,portable.dump(2));
-            runtime["files"][relativeManifest.generic_string()] = HashPluginFile(installRoot / relativeManifest);
-            runtime["plugins"].push_back({{"id",plugin.id},{"version",plugin.version.String()},{"manifest",relativeManifest.generic_string()}});
+            runtime["files"][NLS::Core::FilesystemQuery::ToUtf8Path(relativeManifest)] = HashPluginFile(installRoot / relativeManifest);
+            runtime["plugins"].push_back({{"id",plugin.id},{"version",plugin.version.String()},{"manifest",NLS::Core::FilesystemQuery::ToUtf8Path(relativeManifest)}});
         }
         {
             Platform::InterprocessFileLock lock(project / "Packages/.write.lock");

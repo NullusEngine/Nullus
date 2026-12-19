@@ -16,8 +16,7 @@ namespace
 {
 std::string NormalizePathText(const std::filesystem::path& path)
 {
-    const auto utf8 = path.lexically_normal().generic_u8string();
-    std::string text(reinterpret_cast<const char*>(utf8.data()),utf8.size());
+    std::string text = FilesystemQuery::ToUtf8Path(path.lexically_normal());
     while (text.size() > 1u && text.back() == '/')
         text.pop_back();
     return text;
@@ -141,14 +140,14 @@ bool DirectoryContentSource::ReadAt(
     if (!stream)
     {
         if (diagnostics != nullptr)
-            *diagnostics = "content: cannot open '" + hostPath.string() + "'";
+            *diagnostics = "content: cannot open '" + NormalizePathText(hostPath) + "'";
         return false;
     }
     stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!stream)
     {
         if (diagnostics != nullptr)
-            *diagnostics = "content: seek failed for '" + hostPath.string() + "'";
+            *diagnostics = "content: seek failed for '" + NormalizePathText(hostPath) + "'";
         return false;
     }
     if (byteCount > 0u)
@@ -157,7 +156,7 @@ bool DirectoryContentSource::ReadAt(
         if (stream.gcount() != static_cast<std::streamsize>(byteCount))
         {
             if (diagnostics != nullptr)
-                *diagnostics = "content: short read for '" + hostPath.string() + "'";
+                *diagnostics = "content: short read for '" + NormalizePathText(hostPath) + "'";
             return false;
         }
     }
@@ -271,11 +270,36 @@ std::vector<std::string> ContentSourceTable::GetMountRoots() const
 std::optional<ContentSourceTable::Resolution> ContentSourceTable::Resolve(
     const std::filesystem::path& hostPath) const
 {
+    // Mounts are keyed by the path the plugin manager recorded, which came from weakly_canonical.
+    // A caller that holds the raw project path -- a test temp directory behind an 8.3 short name or a
+    // junction, for one -- would otherwise miss every mount, so retry once through the same
+    // canonicalisation before giving up. Canonicalising outside the lock keeps the filesystem call
+    // off the critical section.
     const auto normalized = NormalizePathText(hostPath);
+    std::string normalizedCanonical;
+    std::error_code error;
+    const auto canonical = std::filesystem::weakly_canonical(hostPath, error);
+    if (!error && !canonical.empty())
+    {
+        normalizedCanonical = NormalizePathText(canonical);
+        if (normalizedCanonical == normalized)
+            normalizedCanonical.clear();
+    }
+
+    std::lock_guard lock(m_mutex);
+    if (auto resolved = ResolveNormalized(normalized))
+        return resolved;
+    if (normalizedCanonical.empty())
+        return std::nullopt;
+    return ResolveNormalized(normalizedCanonical);
+}
+
+std::optional<ContentSourceTable::Resolution> ContentSourceTable::ResolveNormalized(
+    const std::string& normalized) const
+{
     if (normalized.empty())
         return std::nullopt;
 
-    std::lock_guard lock(m_mutex);
     const std::pair<std::string, std::shared_ptr<const IContentSource>>* best = nullptr;
     for (const auto& mount : m_mounts)
     {
@@ -320,7 +344,9 @@ std::optional<ContentSourceTable::Resolution> ContentSourceTable::ResolveContent
     // Runtime manifests may carry the portable artifact path
     // ("Library/Artifacts/<shard>/<hash>") or the packaged artifact key
     // ("Artifacts/<shard>/<hash>"). Try both before giving up.
-    const auto portable = TryMakePortableContentArtifactPath(hostOrLogicalPath.generic_string());
+    // NormalizePathText reads the path as UTF-8; generic_string() would narrow it through the ANSI
+    // code page instead, which throws for a name the page cannot represent (a decomposed accent, say).
+    const auto portable = TryMakePortableContentArtifactPath(NormalizePathText(hostOrLogicalPath));
     if (!portable.empty())
     {
         if (auto resolved = Resolve(std::filesystem::path(portable)); resolved.has_value())
@@ -425,8 +451,8 @@ bool MountContentDirectory(
     {
         if (diagnostics != nullptr)
             *diagnostics = directoryStatus.error == NLS::Core::kFileSystemErrorNotFound
-                ? "content: directory missing '" + directory.string() + "'"
-                : "content: directory unreadable '" + directory.string() + "' (" +
+                ? "content: directory missing '" + NormalizePathText(directory) + "'"
+                : "content: directory unreadable '" + NormalizePathText(directory) + "' (" +
                     NLS::Core::FilesystemQuery::DescribeError(directoryStatus.error) + ")";
         return false;
     }

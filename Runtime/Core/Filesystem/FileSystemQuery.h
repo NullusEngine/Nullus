@@ -89,5 +89,14 @@ namespace FilesystemQuery
 
 /// A human-readable name for logging and assertion messages.
 [[nodiscard]] NLS_CORE_API const char* DescribeError(FileSystemError error);
+
+/**
+* The path as UTF-8 text, which is the encoding every path-taking string parameter expects.
+*
+* `path::string()` and `path::generic_string()` narrow through the ANSI code page on Windows, so a name
+* the page cannot represent -- a decomposed accent, for one -- throws instead of returning text. Use
+* this for both diagnostics and for the strings handed to FileSystem and ContentSourceTable.
+*/
+[[nodiscard]] NLS_CORE_API std::string ToUtf8Path(const std::filesystem::path& path);
 } // namespace FilesystemQuery
 } // namespace NLS::Core

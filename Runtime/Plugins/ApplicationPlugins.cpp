@@ -1,5 +1,6 @@
 #include "ApplicationPlugins.h"
 #include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include <cstdio>
 
 namespace NLS::Plugins
@@ -53,7 +54,7 @@ ApplicationPlugins::ApplicationPlugins(HostKind kind, const std::filesystem::pat
     m_lifecycle.advance = [this](LoadingPhase phase) {
         if (phase >= LoadingPhase::PostEngine)
         {
-            for (const auto& [root, source] : m_mounts) Core::ContentSourceTable::Get().Mount(root.generic_string(), source);
+            for (const auto& [root, source] : m_mounts) Core::ContentSourceTable::Get().Mount(NLS::Core::FilesystemQuery::ToUtf8Path(root), source);
             m_host.SetResourceReader([this](const std::string& path, std::vector<uint8_t>& output) {
                 auto normalized = Core::NormalizePluginAssetPath(path);
                 if (normalized.rfind("Assets/Plugins/", 0) != 0) return false;
@@ -91,12 +92,12 @@ void ApplicationPlugins::RefreshMounts(bool includeLibrary)
         // source, including each plugin's private Library cache. Do not scan or
         // alias this mutable cache; artifacts appear after import completes.
         const auto library=m_manager.ProjectRoot()/"Library";
-        NLS::Core::GetFileSystem().CreatePath(library.generic_string());
+        NLS::Core::GetFileSystem().CreatePath(NLS::Core::FilesystemQuery::ToUtf8Path(library));
         mounts.emplace_back(library,std::make_shared<Core::DirectoryContentSource>(library));
     }
     for (const auto& [root,source] : m_mounts) Core::ContentSourceTable::Get().Unmount(root,source.get());
     m_mounts=std::move(mounts);
-    for (const auto& [root,source] : m_mounts) Core::ContentSourceTable::Get().Mount(root.generic_string(),source);
+    for (const auto& [root,source] : m_mounts) Core::ContentSourceTable::Get().Mount(NLS::Core::FilesystemQuery::ToUtf8Path(root),source);
 }
 bool ApplicationPlugins::CompleteProjectSwitch()
 {

@@ -138,6 +138,9 @@ private:
     ContentSourceTable() = default;
     ~ContentSourceTable();
 
+    // The mount lookup for an already-normalized path. The caller holds m_mutex.
+    std::optional<Resolution> ResolveNormalized(const std::string& normalized) const;
+
     mutable std::mutex m_mutex;
     NLS::Vector<std::pair<std::string, std::shared_ptr<const IContentSource>>, NLS::Base::AllocationCategory::Engine> m_mounts;
 };

@@ -1668,7 +1668,10 @@ void Editor::Editor::SetupUI()
             if (hit == scene)
                 accepted = scene->HandleExternalAssetDrag(payload, delivered, local);
             else
+            {
                 scene->HandleExternalAssetDrag(nullptr, false);
+                scene->AdvanceModelDragPrewarm(delivered ? nullptr : payload);
+            }
         }
         for (const auto& entry : m_panelsManager.GetRegistry().GetPanels())
         {

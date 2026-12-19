@@ -884,6 +884,28 @@ void SceneView::PreloadDraggedModel(const EditorAssetDragPayload& payload)
         ScheduleSceneViewImportedPrefabPreloadOnce(payload);
 }
 
+void SceneView::AdvanceModelDragPrewarm(const EditorAssetDragPayload* payload)
+{
+    std::string path;
+    std::string subAssetKey;
+    NLS::Core::AssetId assetId;
+    auto type = NLS::Core::AssetType::Unknown;
+    if (!payload || (payload->generatedBrowserSubAsset && !payload->generatedModelPrefab) || !TryCacheSceneViewImportedPrefabPayload(*payload, path, subAssetKey, assetId, type) || type != NLS::Core::AssetType::ModelScene)
+    {
+        m_modelDragPrewarm.Reset();
+        return;
+    }
+
+    EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
+    const auto key = bridge.TryFindImportedPrefabHotCacheKey(path, subAssetKey, assetId, type);
+    if (!key)
+    {
+        m_modelDragPrewarm.Reset();
+        return;
+    }
+    m_modelDragPrewarm.Advance(NLS_SERVICE(EditorActions), *key);
+}
+
 void SceneView::OnDisplayWindowMenu(UI::GenericMenu& menu)
 {
     menu.AddItem("2D", [this]
@@ -1063,7 +1085,7 @@ void SceneView::UpdateActivePrefabDragInstance(
                 result.dragDrop.instance ? &*result.dragDrop.instance : nullptr,
                 result.dragDrop.sharedArtifact ? result.dragDrop.sharedArtifact.get() : (result.dragDrop.artifact ? &*result.dragDrop.artifact : nullptr),
                 NLS::Editor::GetEditorAssetDragPayloadPath(payload),
-                {},
+                m_modelDragPrewarm.Take(NLS_SERVICE(EditorActions), *m_activeDraggedPrefabHotCacheKey),
                 resolutionOptions));
         }
     }

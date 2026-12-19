@@ -138,6 +138,12 @@ namespace NLS::Editor
          */
         static void PreloadDraggedModel(const EditorAssetDragPayload& payload);
 
+        /**
+         * @brief Prepares renderer dependencies while the pointer travels outside this view.
+         * @param payload Active asset, or null when the gesture ends.
+         */
+        void AdvanceModelDragPrewarm(const EditorAssetDragPayload* payload);
+
         // DragAndDrop delivery into a Scene View. The editor's global drag service calls this
         // while a payload hovers the view and once with `delivered` on release. `localPointer` is
         // panel-content space; without it the legacy window mouse position is used.
@@ -519,6 +525,7 @@ namespace NLS::Editor
         SceneViewSelectionCapture m_selectionCapture;
         bool m_requestPickingFrame = true;
         bool m_requestPickingFrameForClick = false;
+        PrefabDragPrewarm m_modelDragPrewarm;
         std::optional<NLS::Editor::EditorAssetDragPayload> m_activeDraggedPrefabPayload;
         std::string m_activeDraggedPrefabPayloadKey;
         std::string m_activeDraggedPrefabAssetPath;

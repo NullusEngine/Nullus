@@ -231,13 +231,6 @@ std::string JoinDiagnosticCodes(const NLS::Editor::AssetDragDropResult& result)
     return output;
 }
 
-std::shared_ptr<NLS::Render::Mesh> CreateTestTransientMesh()
-{
-    return std::shared_ptr<NLS::Render::Mesh>(
-        reinterpret_cast<NLS::Render::Mesh*>(static_cast<uintptr_t>(0x1)),
-        [](NLS::Render::Mesh*) {});
-}
-
 bool HasCommand(
     const std::vector<NLS::Editor::EditorAssetCommandDescriptor>& commands,
     const std::string& commandId,
@@ -1310,31 +1303,63 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, SceneLoadS
     EXPECT_TRUE(NLS::Editor::CanEvictSceneLoadSharedMeshArtifactLoad(true));
 }
 
-NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabResourceHandoffPreservesLoadedTransientMeshesForCommit)
+TEST(EditorAssetDragDropTests, MovingHandoffKeepsUploadedMeshAliveUntilAbandoned)
 {
     NLS::Editor::RendererResourcePrewarmRequest request;
+    using namespace NLS::Core;
+    ResourceLifetimeRegistry registry;
+    const ScopedServiceOverride<ResourceLifetimeRegistry> lifetime(registry);
+    const std::string path = TestArtifactPath("handoff-mesh");
     request.ownerToken = "prefab:handoff";
+    registry.Acquire({request.ownerToken, ResourceLifetimeResourceType::Mesh, path, 0u, ResourceLifetimeOwnerKind::AsyncPrewarm});
+    registry.Acquire({"scene", ResourceLifetimeResourceType::Mesh, path, 0u, ResourceLifetimeOwnerKind::SceneInstance});
     auto load = std::make_shared<NLS::Editor::PrefabInstanceMeshArtifactLoadState>();
-    auto transientMesh = CreateTestTransientMesh();
+    auto transientMesh = std::make_shared<NLS::Render::Mesh>(
+        nullptr, 0u, NLS::Render::Bounds{}, NLS::Render::BoundingSphere{}, nullptr);
     {
         std::lock_guard lock(load->mutex);
         load->completed = true;
         load->accepted = true;
         load->transientMesh = transientMesh;
     }
-    request.meshLoadsByPath.emplace("Library/Artifacts/db/db7ffec2d25e80c7b075bc30a992e27e5f392f809146715c3cdf514a6fba8beb", load);
+    request.meshLoadsByPath.emplace(path, load);
 
-    auto handoff = NLS::Editor::CollectPrefabInstancePreviewResourceHandoff(std::move(request));
-
-    ASSERT_EQ(handoff.prewarm.meshLoadsByPath.size(), 1u);
-    auto handedLoad = handoff.prewarm.meshLoadsByPath.begin()->second;
-    ASSERT_NE(handedLoad, nullptr);
-    std::lock_guard lock(handedLoad->mutex);
-    EXPECT_EQ(handedLoad->transientMesh, transientMesh)
-        << "Mouse-release commit must adopt the loaded handoff mesh; clearing it here makes the formal instance invisible until a slow reload finishes.";
+    {
+        const auto handedOff = [&]
+        {
+            auto transfer = NLS::Editor::CollectPrefabInstancePreviewResourceHandoff(request);
+            return NLS::Editor::PrefabInstancePreviewResourceHandoff(std::move(transfer));
+        }();
+        EXPECT_TRUE(request.meshLoadsByPath.empty());
+        EXPECT_TRUE(request.ownerToken.empty());
+        ASSERT_EQ(handedOff.prewarm.meshLoadsByPath.at(path), load);
+        EXPECT_EQ(load->transientMesh, transientMesh);
+        EXPECT_FALSE(load->cancelled->load());
+        EXPECT_EQ(registry.GetActiveOwnerCount(ResourceLifetimeResourceType::Mesh, path), 2u);
+    }
+    EXPECT_TRUE(load->cancelled->load());
+    EXPECT_EQ(registry.GetActiveOwnerCount(ResourceLifetimeResourceType::Mesh, path), 1u);
+    registry.ReleaseOwner("scene");
+    EXPECT_EQ(registry.GetActiveOwnerCount(ResourceLifetimeResourceType::Mesh, path), 0u);
 }
 
-NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabResourceHandoffPromotesPendingMaterialTextureLoadsForCommit)
+TEST(EditorAssetDragDropTests, AdoptedMeshReadSurvivesHandoffDestruction)
+{
+    NLS::Editor::RendererResourcePrewarmRequest preview;
+    const auto path = TestArtifactPath("pending-mesh");
+    const auto load = std::make_shared<NLS::Editor::PrefabInstanceMeshArtifactLoadState>();
+    preview.meshLoadsByPath.emplace(path, load);
+
+    NLS::Editor::RendererResourcePrewarmRequest scene;
+    {
+        auto transfer = NLS::Editor::CollectPrefabInstancePreviewResourceHandoff(preview);
+        scene = std::exchange(transfer.prewarm, {});
+    }
+    EXPECT_FALSE(load->cancelled->load());
+    EXPECT_EQ(scene.meshLoadsByPath.at(path), load);
+}
+
+NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, AbandoningHandoffPreservesIndependentMaterialAndTextureRequests)
 {
     const ScopedEditorAssetDragDropJobSystem jobSystem;
     ASSERT_TRUE(jobSystem.IsAvailable());
@@ -1401,19 +1426,21 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabReso
     ASSERT_TRUE(materialManager.IsAsyncArtifactLoadPending(materialPath));
     ASSERT_TRUE(textureManager.IsAsyncArtifactLoadPending(texturePath));
 
-    NLS::Editor::PrefabInstancePreviewResourceHandoff handoff;
-    handoff.prewarm.materialLoadsByPath.insert(materialPath);
-    handoff.prewarm.textureLoadsByPath.insert(texturePath);
+    {
+        NLS::Editor::RendererResourcePrewarmRequest preview;
+        const auto material = materialManager.TryRequestAsyncArtifactForPreview(materialPath, false);
+        const auto texture = textureManager.TryRequestAsyncArtifactForPreview(texturePath, false);
+        ASSERT_TRUE(material && material->pending);
+        ASSERT_TRUE(texture && texture->pending);
+        preview.materialLoadsByPath.insert(materialPath);
+        preview.textureLoadsByPath.insert(texturePath);
+        const auto handoff = NLS::Editor::CollectPrefabInstancePreviewResourceHandoff(preview);
+        EXPECT_TRUE(preview.materialLoadsByPath.empty());
+        EXPECT_TRUE(preview.textureLoadsByPath.empty());
+    }
 
-    NLS::Editor::PromotePrefabInstancePreviewResourceHandoffForCommit(handoff);
-
-    materialManager.CancelAsyncArtifact(materialPath);
-    textureManager.CancelAsyncArtifact(texturePath);
-
-    EXPECT_TRUE(materialManager.IsAsyncArtifactLoadPending(materialPath))
-        << "Mouse-release commit must promote preview material loads to scene-owned shared interest before preview cleanup can cancel them.";
-    EXPECT_TRUE(textureManager.IsAsyncArtifactLoadPending(texturePath))
-        << "Mouse-release commit must promote preview texture loads to scene-owned shared interest before preview cleanup can cancel them.";
+    EXPECT_TRUE(materialManager.IsAsyncArtifactLoadPending(materialPath));
+    EXPECT_TRUE(textureManager.IsAsyncArtifactLoadPending(texturePath));
 
     for (size_t attempt = 0; attempt < 64u; ++attempt)
     {
@@ -1434,6 +1461,7 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabReso
     ASSERT_FALSE(textureStillPending)
         << "Texture artifact load should complete before the test-local TextureManager is destroyed.";
 
+    EXPECT_NE(materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath), nullptr);
     materialManager.UnloadResources();
     textureManager.UnloadResources();
     std::filesystem::remove_all(root);

@@ -511,20 +511,18 @@ struct RendererResourceLiveObjectIndex
     std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*> objectsBySourceId;
 };
 
-struct RendererResourceResolutionState
+struct RendererResourceResolutionState : NLS::Editor::RendererResourcePrewarmRequest
 {
-    std::string ownerToken;
+    ResourceLifetimeOwnerKind ownerKind = ResourceLifetimeOwnerKind::SceneInstance;
     NLS::Editor::ImportJobId job;
     NLS::Engine::Scene* scene = nullptr;
     NLS::Core::AssetId prefabAssetId;
     std::string prefabSubAssetKey;
     std::deque<RendererResourceResolutionTask> remainingTasks;
     std::deque<RendererResourceResolutionTask> inFlightTasks;
-    std::unordered_map<std::string, std::shared_ptr<MeshArtifactLoadState>> meshLoadsByPath;
-    std::unordered_set<std::string> materialLoadsByPath;
-    std::unordered_set<std::string> textureLoadsByPath;
     std::vector<std::string> materialPrewarmPaths;
     size_t nextMaterialPrewarmPath = 0u;
+    size_t nextTexturePrewarmMaterial = 0u;
     std::mutex asyncLoadsMutex;
     mutable std::mutex lifecycleMutex;
     std::atomic_bool cancelled = false;
@@ -1030,51 +1028,49 @@ struct RendererResourceInstanceStats
         }
     }
 
-void CancelRendererResourceMaterialAndTextureInterests(RendererResourceResolutionState& state)
-{
-    std::unordered_set<std::string> materialLoads;
-    std::unordered_set<std::string> textureLoads;
+    void ReleaseRendererRequests(
+        const std::unordered_set<std::string>& materialLoads,
+        const std::unordered_set<std::string>& textureLoads)
     {
-        std::lock_guard lock(state.asyncLoadsMutex);
-        materialLoads = std::move(state.materialLoadsByPath);
-        textureLoads = std::move(state.textureLoadsByPath);
-        state.materialLoadsByPath.clear();
-        state.textureLoadsByPath.clear();
+        if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
+        {
+            auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
+            for (const auto& path : materialLoads)
+                materialManager.CancelAsyncArtifact(path, false);
+        }
+        if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
+        {
+            auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
+            for (const auto& path : textureLoads)
+                textureManager.CancelAsyncArtifact(path, false);
+        }
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
+    void CancelRendererResourceMaterialAndTextureInterests(RendererResourceResolutionState& state)
     {
-        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
-        for (const auto& path : materialLoads)
-            materialManager.CancelAsyncArtifact(path, false);
-    }
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
-    {
-        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
-        for (const auto& path : textureLoads)
-            textureManager.CancelAsyncArtifact(path, false);
-    }
-}
-
-void AcquireRendererResourceOwner(
-    const std::string& ownerToken,
-    const ResourceLifetimeResourceType type,
-    const std::string& path)
-{
-    if (ownerToken.empty() || path.empty() ||
-        !NLS::Core::ServiceLocator::Contains<ResourceLifetimeRegistry>())
-    {
-        return;
+        std::unordered_set<std::string> materialLoads;
+        std::unordered_set<std::string> textureLoads;
+        {
+            std::lock_guard lock(state.asyncLoadsMutex);
+            materialLoads.swap(state.materialLoadsByPath);
+            textureLoads.swap(state.textureLoadsByPath);
+        }
+        ReleaseRendererRequests(materialLoads, textureLoads);
     }
 
-    NLS_SERVICE(ResourceLifetimeRegistry).Acquire(
-        NLS::Core::ResourceLifetimeAcquireRequest {
-            ownerToken,
-            type,
-            path,
-            0u,
-            ResourceLifetimeOwnerKind::SceneInstance });
-}
+    void AcquireRendererResourceOwner(
+        const std::string& ownerToken,
+        const ResourceLifetimeResourceType type,
+        const std::string& path,
+        const ResourceLifetimeOwnerKind kind = ResourceLifetimeOwnerKind::SceneInstance)
+    {
+        if (ownerToken.empty() || path.empty() || !NLS::Core::ServiceLocator::Contains<ResourceLifetimeRegistry>())
+        {
+            return;
+        }
+
+        NLS_SERVICE(ResourceLifetimeRegistry).Acquire(NLS::Core::ResourceLifetimeAcquireRequest{ownerToken, type, path, 0u, kind});
+    }
 
 void AcquirePrefabInstanceResourceOwners(
     const std::string& ownerToken,
@@ -1101,100 +1097,23 @@ void ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(const std::string& o
         ownerToken);
 }
 
-void CancelPreviewResourceHandoff(NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
+} // namespace
+
+NLS::Editor::PrefabInstancePreviewResourceHandoff::~PrefabInstancePreviewResourceHandoff()
 {
-    for (auto& entry : handoff.prewarm.meshLoadsByPath)
+    for (auto& entry : prewarm.meshLoadsByPath)
     {
         if (entry.second && entry.second->cancelled)
             entry.second->cancelled->store(true, std::memory_order_release);
     }
-    handoff.prewarm.meshLoadsByPath.clear();
-
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
-    {
-        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
-        for (const auto& path : handoff.prewarm.materialLoadsByPath)
-            materialManager.CancelAsyncArtifact(path);
-    }
-    handoff.prewarm.materialLoadsByPath.clear();
-
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
-    {
-        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
-        for (const auto& path : handoff.prewarm.textureLoadsByPath)
-            textureManager.CancelAsyncArtifact(path);
-    }
-    handoff.prewarm.textureLoadsByPath.clear();
-    handoff.prewarm.prewarmedResources.clear();
-    if (NLS::Core::ServiceLocator::Contains<ResourceLifetimeRegistry>())
-    {
-        NLS_SERVICE(ResourceLifetimeRegistry)
-            .ReleaseOwner(handoff.prewarm.ownerToken);
-    }
-    handoff.prewarm.ownerToken.clear();
-}
-
-void PromotePreviewResourceHandoffForCommit(
-    const NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
-{
-    for (const auto& entry : handoff.prewarm.meshLoadsByPath)
-    {
-        if (entry.second && entry.second->cancelled)
-            entry.second->cancelled->store(false, std::memory_order_release);
-    }
-
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
-    {
-        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
-        for (const auto& path : handoff.prewarm.materialLoadsByPath)
-            materialManager.RequestAsyncArtifact(path, false);
-    }
-
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
-    {
-        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
-        for (const auto& path : handoff.prewarm.textureLoadsByPath)
-            textureManager.RequestAsyncArtifact(path, false);
-    }
-}
-
-}
-
-void NLS::Editor::PromotePrefabInstancePreviewResourceHandoffForCommit(
-    const NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
-{
-    PromotePreviewResourceHandoffForCommit(handoff);
+    if (!prewarm.materialLoadsByPath.empty() || !prewarm.textureLoadsByPath.empty())
+        ReleaseRendererRequests(prewarm.materialLoadsByPath, prewarm.textureLoadsByPath);
+    if (!prewarm.ownerToken.empty())
+        ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(prewarm.ownerToken);
 }
 
 namespace
 {
-
-class PreviewResourceHandoffCancelGuard
-{
-public:
-    explicit PreviewResourceHandoffCancelGuard(NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
-        : m_handoff(&handoff)
-    {
-    }
-
-    PreviewResourceHandoffCancelGuard(const PreviewResourceHandoffCancelGuard&) = delete;
-    PreviewResourceHandoffCancelGuard& operator=(const PreviewResourceHandoffCancelGuard&) = delete;
-
-    ~PreviewResourceHandoffCancelGuard()
-    {
-        if (m_armed && m_handoff)
-            CancelPreviewResourceHandoff(*m_handoff);
-    }
-
-    void Disarm()
-    {
-        m_armed = false;
-    }
-
-private:
-    NLS::Editor::PrefabInstancePreviewResourceHandoff* m_handoff = nullptr;
-    bool m_armed = true;
-};
 
 void RegisterRendererResourceResolutionState(const std::shared_ptr<RendererResourceResolutionState>& state)
 {
@@ -2514,7 +2433,7 @@ void PrewarmRendererResourceMaterialArtifacts(
 
     auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
     size_t remainingSlots = maxPendingLoads;
-    const auto pendingLoads = CountPendingRendererResourceMaterialPrewarmPaths(state, materialManager);
+    const auto pendingLoads = state.materialLoadsByPath.size() < maxPendingLoads ? state.materialLoadsByPath.size() : CountPendingRendererResourceMaterialPrewarmPaths(state, materialManager);
     if (pendingLoads >= remainingSlots)
         return;
     remainingSlots -= pendingLoads;
@@ -2526,55 +2445,24 @@ void PrewarmRendererResourceMaterialArtifacts(
             break;
         const auto pathIndex = state.nextMaterialPrewarmPath++;
         const auto& materialPath = state.materialPrewarmPaths[pathIndex];
-        if (materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath) != nullptr || materialManager.IsAsyncArtifactLoadFailed(materialPath))
-        {
+        if (state.materialLoadsByPath.contains(materialPath) && materialManager.IsAsyncArtifactLoadPending(materialPath))
             continue;
-        }
-
-        std::optional<NLS::Core::MaterialManager::AsyncPreviewRequestResult>
-            requestResult;
-        const bool requested = TrackRendererResourceAsyncInterest(
-            state,
-            state.materialLoadsByPath,
-            materialPath,
-            !materialManager.IsAsyncArtifactLoadPending(materialPath),
-            [&state, &materialManager, &materialPath, &requestResult]
-            {
-                AcquireRendererResourceOwner(
-                    state.ownerToken,
-                    ResourceLifetimeResourceType::Material,
-                    materialPath);
-                requestResult = materialManager.TryRequestAsyncArtifact(materialPath, false);
-            });
-        if (materialManager.IsAsyncArtifactLoadPending(materialPath))
+        const auto result = state.ownerKind == ResourceLifetimeOwnerKind::AsyncPrewarm ? materialManager.TryRequestAsyncArtifactForPreview(materialPath, false) : materialManager.TryRequestAsyncArtifact(materialPath, false);
+        if (!result)
         {
-            if (requested && state.stats)
-                ++state.stats->prewarmedMaterialPaths;
-            --remainingSlots;
-        }
-        else if (requestResult.has_value() &&
-            (requestResult->resource != nullptr || requestResult->failed))
-        {
-            // A completed cache hit or a terminal failure is not a queue
-            // admission failure. Advance past it so one malformed/obsolete
-            // path cannot strand all later material prewarms.
-            continue;
-        }
-        else if (requestResult.has_value())
-        {
-            // The manager returned an engaged non-pending miss. Leave the
-            // path retryable for task binding, but keep prewarming subsequent
-            // paths in this frame.
-            continue;
-        }
-        else
-        {
-            // nullopt means the manager could not acquire its non-blocking
-            // request/index lock. Retry this path on the next frame without
-            // preventing the task queue from making progress now.
             state.nextMaterialPrewarmPath = pathIndex;
             break;
         }
+        if (!result->pending)
+            continue;
+        {
+            std::lock_guard lock(state.asyncLoadsMutex);
+            state.materialLoadsByPath.insert(materialPath);
+        }
+        AcquireRendererResourceOwner(state.ownerToken, ResourceLifetimeResourceType::Material, materialPath, state.ownerKind);
+        if (state.stats)
+            ++state.stats->prewarmedMaterialPaths;
+        --remainingSlots;
     }
 }
 
@@ -2647,7 +2535,7 @@ void PrewarmRendererResourceMaterialTextures(
     const std::chrono::steady_clock::time_point deadline)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::PrewarmTextures");
-    if (state.materialPrewarmPaths.empty())
+    if (state.nextTexturePrewarmMaterial >= state.nextMaterialPrewarmPath)
         return;
     if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>() || !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
@@ -2659,53 +2547,47 @@ void PrewarmRendererResourceMaterialTextures(
         return;
 
     auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
-    const auto pendingLoads = CountPendingTrackedRendererResourceTextureLoads(state);
+    const auto pendingLoads = state.textureLoadsByPath.size() < maxPendingLoads ? state.textureLoadsByPath.size() : CountPendingTrackedRendererResourceTextureLoads(state);
     if (pendingLoads >= maxPendingLoads)
         return;
     size_t remainingSlots = maxPendingLoads - pendingLoads;
 
     auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
-    for (const auto& materialPath : state.materialPrewarmPaths)
+    for (; state.nextTexturePrewarmMaterial < state.nextMaterialPrewarmPath; ++state.nextTexturePrewarmMaterial)
     {
         if (remainingSlots == 0u)
             return;
-
+        const auto& materialPath = state.materialPrewarmPaths[state.nextTexturePrewarmMaterial];
         auto* material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath);
         if (material == nullptr || !material->IsValid())
+        {
+            if (materialManager.IsAsyncArtifactLoadPending(materialPath))
+                return;
             continue;
-
+        }
         for (const auto& [_, texturePath] : material->GetTextureResourcePaths())
         {
             if (remainingSlots == 0u)
                 return;
             if (texturePath.empty() || state.textureLoadsByPath.contains(texturePath))
                 continue;
-            if (textureManager.GetArtifactResource(texturePath, false) != nullptr || textureManager.IsAsyncArtifactLoadFailed(texturePath))
-            {
-                continue;
-            }
 
-        const bool requested = TrackRendererResourceAsyncInterest(
-            state,
-            state.textureLoadsByPath,
-            texturePath,
-            !textureManager.IsAsyncArtifactLoadPending(texturePath),
-            [&state, &textureManager, &texturePath]
+            const auto result = state.ownerKind == ResourceLifetimeOwnerKind::AsyncPrewarm ? textureManager.TryRequestAsyncArtifactForPreview(texturePath, false) : textureManager.TryRequestAsyncArtifact(texturePath, false);
+            if (!result)
+                return;
+            if (result->pending)
             {
-                    AcquireRendererResourceOwner(
-                        state.ownerToken,
-                        ResourceLifetimeResourceType::Texture,
-                        texturePath);
-                    (void)textureManager.RequestAsyncArtifact(texturePath, false);
-                });
-            if (textureManager.IsAsyncArtifactLoadPending(texturePath))
-            {
-                if (requested && state.stats)
+                {
+                    std::lock_guard lock(state.asyncLoadsMutex);
+                    state.textureLoadsByPath.insert(texturePath);
+                }
+                AcquireRendererResourceOwner(state.ownerToken, ResourceLifetimeResourceType::Texture, texturePath, state.ownerKind);
+                if (state.stats)
                     ++state.stats->prewarmedTexturePaths;
                 --remainingSlots;
-                if (!state.shareSceneLoadFrameBudget && std::chrono::steady_clock::now() >= deadline)
-                    return;
             }
+            if (!state.shareSceneLoadFrameBudget && std::chrono::steady_clock::now() >= deadline)
+                return;
         }
     }
 }
@@ -3008,6 +2890,24 @@ bool TransientMeshBuffersAreUploaded(const NLS::Render::Mesh& mesh)
     return true;
 }
 
+void CreateRendererResourceMesh(
+    RendererResourceResolutionTask& task,
+    const NLS::Render::MeshArtifactBundle& data)
+{
+    NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::CreateTransientMesh");
+    task.createdMesh = NLS::Render::Mesh::CreateFromArtifact(data);
+    if (!task.createdMesh || !TransientMeshBuffersAreUploaded(*task.createdMesh))
+    {
+        task.failed = true;
+        return;
+    }
+    for (const auto& lod : data.lodResources)
+    {
+        task.uploadedBytes += lod.mesh.vertices.size() * sizeof(NLS::Render::Vertex);
+        task.uploadedBytes += lod.mesh.indices.size() * sizeof(uint32_t);
+    }
+}
+
 bool BindDeferredMeshPath(
     NLS::Engine::MeshFilter& meshFilter,
     NLS::Engine::MeshRenderer& meshRenderer,
@@ -3111,18 +3011,9 @@ bool BindDeferredMeshPath(
             markPending("mesh-waiting-for-upload-batch");
             return false;
         }
-        NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::CreateTransientMesh");
-        task.createdMesh = NLS::Render::Mesh::CreateFromArtifact(*data);
-        if (!task.createdMesh || !TransientMeshBuffersAreUploaded(*task.createdMesh))
-        {
-            task.failed = true;
+        CreateRendererResourceMesh(task, *data);
+        if (task.failed)
             return true;
-        }
-        for (const auto& lod : data->lodResources)
-        {
-            task.uploadedBytes += lod.mesh.vertices.size() * sizeof(NLS::Render::Vertex);
-            task.uploadedBytes += lod.mesh.indices.size() * sizeof(uint32_t);
-        }
         meshFilter.SetResolvedTransientMeshFromReference(task.createdMesh);
     }
     else
@@ -3226,7 +3117,7 @@ bool TryCollectCachedRuntimeMaterialBinding(
                 texture = textureManager->GetArtifactResource(texturePath, false);
                 cachedRuntimeTexturesByPath.emplace(textureCacheKey, texture);
             }
-            if (!texture)
+            if (!texture || !texture->GetTextureHandle())
             {
                 if (failureReason)
                     *failureReason = "texture not cached: " + texturePath;
@@ -3863,6 +3754,158 @@ std::deque<RendererResourceResolutionTask> BuildRendererResourceResolutionTaskQu
     return tasks;
 }
 
+struct BatchCreatedMeshRecord
+{
+    NLS::Engine::MeshFilter* filter;
+    std::shared_ptr<NLS::Render::Mesh> mesh;
+    std::shared_ptr<MeshArtifactLoadState> load;
+    std::string path;
+
+    void Publish() const
+    {
+        auto registered = NLS_SERVICE(NLS::Core::MeshManager).RegisterSharedResourceIfAbsent(path, mesh);
+        if (registered != mesh && filter)
+            filter->SetResolvedTransientMeshFromReference(registered);
+        std::lock_guard lock(load->mutex);
+        load->transientMesh = std::move(registered);
+        load->data.reset();
+    }
+
+    void Detach() const
+    {
+        if (filter && filter->GetResolvedTransientMesh() == mesh)
+        {
+            filter->SetResolvedTransientMeshFromReference(nullptr);
+            filter->SetModelPathHint(path);
+        }
+    }
+};
+
+// Finish the batch before publishing renderer readiness, including on early exits.
+struct InitialUploadBatchGuard
+{
+    std::shared_ptr<NLS::Render::RHIDevice> device;
+    bool active = false;
+    RendererResourceResolutionState& state;
+    std::vector<BatchCreatedMeshRecord>& createdMeshes;
+
+    ~InitialUploadBatchGuard() { Finish(); }
+
+    void Finish()
+    {
+        if (!active)
+            return;
+        active = false;
+        const bool submitted = device->EndInitialBufferUploadBatch();
+        // Siblings retain the decoded data until every buffer in this submission is usable.
+        if (!submitted || state.failed || !std::all_of(createdMeshes.begin(), createdMeshes.end(), [](const auto& record)
+                                                       { return TransientMeshBuffersAreUploaded(*record.mesh); }))
+        {
+            for (const auto& record : createdMeshes)
+                record.Detach();
+            state.failed = true;
+            if (!submitted)
+                NLS_LOG_ERROR("Failed to submit the initial mesh upload batch.");
+            return;
+        }
+        for (const auto& record : createdMeshes)
+            record.Publish();
+    }
+};
+
+bool BeginRendererMeshUploadBatch(
+    NLS::Editor::EditorActions& actions,
+    InitialUploadBatchGuard& uploadBatchGuard,
+    std::unordered_set<const MeshArtifactLoadState*>& batchedLoads)
+{
+    auto& state = uploadBatchGuard.state;
+    if (actions.GetContext().driver != nullptr)
+    {
+        // Only meshes reserved in this batch may allocate from its placed heap.
+        std::vector<uint64_t> batchBufferSizes;
+        uint64_t batchBytes = 0u;
+        const size_t maxBatchMeshes = std::min<size_t>(state.streamingBudget.meshBindsPerFrame, state.shareSceneLoadFrameBudget ? 128u : 8u);
+        const uint64_t maxBatchBytes = state.shareSceneLoadFrameBudget ? 32u * 1024u * 1024u : state.streamingBudget.gpuRingBufferBytes;
+        const auto collectReadyMeshSizes = [&](const std::deque<RendererResourceResolutionTask>& tasks)
+        {
+            for (const auto& task : tasks)
+            {
+                if (batchedLoads.size() >= maxBatchMeshes)
+                    return false;
+                if (!task.meshLoad || batchedLoads.contains(task.meshLoad.get()))
+                    continue;
+                std::lock_guard loadLock(task.meshLoad->mutex);
+                if (!task.meshLoad->completed || task.meshLoad->failed || !task.meshLoad->data)
+                    continue;
+                // The first oversized mesh must get an unbatched turn before later small ones.
+                if (!NLS::Editor::AppendPrefabMeshUploadBuffers(
+                        *task.meshLoad->data, maxBatchBytes, batchBufferSizes, batchBytes))
+                    return false;
+                batchedLoads.insert(task.meshLoad.get());
+            }
+            return true;
+        };
+        if (collectReadyMeshSizes(state.inFlightTasks))
+            collectReadyMeshSizes(state.remainingTasks);
+
+        uploadBatchGuard.device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*actions.GetContext().driver);
+        uploadBatchGuard.active = uploadBatchGuard.device != nullptr && !batchBufferSizes.empty() && uploadBatchGuard.device->BeginInitialBufferUploadBatch(batchBufferSizes);
+        if (uploadBatchGuard.active && state.stats != nullptr)
+        {
+            ++state.stats->gpuUploadBatches;
+            state.stats->gpuBatchedBuffers += batchBufferSizes.size();
+        }
+    }
+    return uploadBatchGuard.active;
+}
+
+void UploadDragPreviewMeshes(NLS::Editor::EditorActions& actions, RendererResourceResolutionState& state)
+{
+    if (state.remainingTasks.empty() || state.failed)
+        return;
+    NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::UploadDragMeshes");
+    std::vector<BatchCreatedMeshRecord> created;
+    InitialUploadBatchGuard batch{{}, false, state, created};
+    std::unordered_set<const MeshArtifactLoadState*> reserved;
+    if (!BeginRendererMeshUploadBatch(actions, batch, reserved))
+        return;
+
+    for (auto& task : state.remainingTasks)
+    {
+        if (reserved.empty() || state.failed)
+            break;
+        if (!task.meshLoad || !reserved.erase(task.meshLoad.get()))
+            continue;
+        std::shared_ptr<const NLS::Render::MeshArtifactBundle> data;
+        {
+            std::lock_guard lock(task.meshLoad->mutex);
+            data = task.meshLoad->data;
+        }
+        if (!data || IsMeshTaskAlreadyCached(task))
+            continue;
+        CreateRendererResourceMesh(task, *data);
+        if (task.failed)
+        {
+            state.failed = true;
+            break;
+        }
+        AcquireRendererResourceOwner(state.ownerToken, ResourceLifetimeResourceType::Mesh, task.modelPath, state.ownerKind);
+        created.push_back({nullptr, std::move(task.createdMesh), task.meshLoad, task.modelPath});
+    }
+    batch.Finish();
+    if (state.failed)
+        return;
+
+    const auto published = [](const RendererResourceResolutionTask& task)
+    {
+        if (!task.meshLoad)
+            return false;
+        std::lock_guard lock(task.meshLoad->mutex);
+        return task.meshLoad->transientMesh != nullptr;
+    };
+    std::erase_if(state.remainingTasks, published);
+}
+
 void RunRendererResourceResolutionStep(
     NLS::Editor::EditorActions& actions,
     const std::shared_ptr<RendererResourceResolutionState>& state)
@@ -3895,34 +3938,8 @@ void RunRendererResourceResolutionStep(
     std::chrono::steady_clock::duration gpuUploadTime{};
     size_t gpuUploadBytesThisStep = 0u;
     size_t gpuBindsThisStep = 0u;
-    bool batchGpuUploadActive = false;
-    struct BatchCreatedMeshRecord
-    {
-        NLS::Engine::MeshFilter* filter;
-        std::shared_ptr<NLS::Render::Mesh> mesh;
-        std::shared_ptr<MeshArtifactLoadState> load;
-        std::string path;
-
-        void Publish() const
-        {
-            auto registered = NLS_SERVICE(NLS::Core::MeshManager).RegisterSharedResourceIfAbsent(path, mesh);
-            if (registered != mesh && filter)
-                filter->SetResolvedTransientMeshFromReference(registered);
-            std::lock_guard lock(load->mutex);
-            load->transientMesh = std::move(registered);
-            load->data.reset();
-        }
-
-        void Detach() const
-        {
-            if (filter && filter->GetResolvedTransientMesh() == mesh)
-            {
-                filter->SetResolvedTransientMeshFromReference(nullptr);
-                filter->SetModelPathHint(path);
-            }
-        }
-    };
     std::vector<BatchCreatedMeshRecord> batchCreatedMeshes;
+    bool batchGpuUploadActive = false;
     auto accountMeshGpuUpload = [&](const RendererResourceResolutionTask& task)
     {
         if (!task.createdMesh)
@@ -4298,80 +4315,9 @@ void RunRendererResourceResolutionStep(
                 std::chrono::steady_clock::now() - stepStart).count());
     }
 
-    // Finish the batch before publishing renderer readiness, including on early exits.
-    struct InitialUploadBatchGuard
-    {
-        std::shared_ptr<NLS::Render::RHIDevice> device;
-        bool active = false;
-        RendererResourceResolutionState& state;
-        std::vector<BatchCreatedMeshRecord>& createdMeshes;
-
-        ~InitialUploadBatchGuard() { Finish(); }
-
-        void Finish()
-        {
-            if (!active)
-                return;
-            active = false;
-            const bool submitted = device->EndInitialBufferUploadBatch();
-            // Siblings retain the decoded data until every buffer in this submission is usable.
-            if (!submitted || state.failed || !std::all_of(createdMeshes.begin(), createdMeshes.end(), [](const auto& record)
-                                                           { return TransientMeshBuffersAreUploaded(*record.mesh); }))
-            {
-                for (const auto& record : createdMeshes)
-                    record.Detach();
-                state.failed = true;
-                if (!submitted)
-                    NLS_LOG_ERROR("Failed to submit the initial mesh upload batch.");
-                return;
-            }
-            for (const auto& record : createdMeshes)
-                record.Publish();
-        }
-    };
     InitialUploadBatchGuard uploadBatchGuard{{}, false, *state, batchCreatedMeshes};
     std::unordered_set<const MeshArtifactLoadState*> batchedLoads;
-    if (actions.GetContext().driver != nullptr)
-    {
-        // Only meshes reserved in this batch may allocate from its placed heap.
-        std::vector<uint64_t> batchBufferSizes;
-        uint64_t batchBytes = 0u;
-        const size_t maxBatchMeshes = std::min<size_t>(state->streamingBudget.meshBindsPerFrame, state->shareSceneLoadFrameBudget ? 128u : 8u);
-        const uint64_t maxBatchBytes = state->shareSceneLoadFrameBudget ? 32u * 1024u * 1024u : state->streamingBudget.gpuRingBufferBytes;
-        const auto collectReadyMeshSizes = [&](const std::deque<RendererResourceResolutionTask>& tasks)
-        {
-            for (const auto& task : tasks)
-            {
-                if (batchedLoads.size() >= maxBatchMeshes)
-                    return false;
-                if (!task.meshLoad || batchedLoads.contains(task.meshLoad.get()))
-                    continue;
-                std::lock_guard loadLock(task.meshLoad->mutex);
-                if (!task.meshLoad->completed || task.meshLoad->failed || !task.meshLoad->data)
-                    continue;
-                // The first oversized mesh must get an unbatched turn before later small ones.
-                if (!NLS::Editor::AppendPrefabMeshUploadBuffers(
-                        *task.meshLoad->data, maxBatchBytes, batchBufferSizes, batchBytes))
-                    return false;
-                batchedLoads.insert(task.meshLoad.get());
-            }
-            return true;
-        };
-        if (collectReadyMeshSizes(state->inFlightTasks))
-            collectReadyMeshSizes(state->remainingTasks);
-
-        uploadBatchGuard.device =
-            NLS::Render::DriverRendererAccess::GetExplicitDevice(*actions.GetContext().driver);
-        uploadBatchGuard.active = uploadBatchGuard.device != nullptr &&
-            !batchBufferSizes.empty() &&
-            uploadBatchGuard.device->BeginInitialBufferUploadBatch(batchBufferSizes);
-        batchGpuUploadActive = uploadBatchGuard.active;
-        if (batchGpuUploadActive && state->stats != nullptr)
-        {
-            ++state->stats->gpuUploadBatches;
-            state->stats->gpuBatchedBuffers += batchBufferSizes.size();
-        }
-    }
+    batchGpuUploadActive = BeginRendererMeshUploadBatch(actions, uploadBatchGuard, batchedLoads);
 
     const auto runTask = [&](RendererResourceResolutionTask task)
     {
@@ -4636,6 +4582,113 @@ void RunRendererResourceResolutionStep(
     tracker.ReportProgress(state->job, NLS::Editor::ImportPhase::Postprocess, 1.0, "Renderer resources ready");
     tracker.FinishJob(state->job, NLS::Editor::ImportJobTerminalStatus::Succeeded, {});
 }
+} // namespace
+
+struct NLS::Editor::PrefabDragPrewarm::State
+{
+    std::string identity;
+    RendererResourceResolutionState reads;
+
+    bool Matches(const EditorActions::SceneMutationToken& scene, const UnifiedPrefabLoadKey& key) const
+    {
+        return identity == key.runtimeCacheIdentity && reads.sceneToken.mainSceneGeneration == scene.mainSceneGeneration && reads.sceneToken.prefabStageGeneration == scene.prefabStageGeneration;
+    }
+};
+
+NLS::Editor::PrefabDragPrewarm::PrefabDragPrewarm() = default;
+
+NLS::Editor::PrefabDragPrewarm::~PrefabDragPrewarm()
+{
+    Reset();
+}
+
+void NLS::Editor::PrefabDragPrewarm::Reset()
+{
+    if (!m_state)
+        return;
+    PrefabInstancePreviewResourceHandoff cancelled = CollectPrefabInstancePreviewResourceHandoff(m_state->reads);
+    m_state.reset();
+}
+
+NLS::Editor::PrefabInstancePreviewResourceHandoff NLS::Editor::PrefabDragPrewarm::Take(
+    EditorActions& actions,
+    const UnifiedPrefabLoadKey& key)
+{
+    if (!m_state || !m_state->Matches(actions.CaptureSceneMutationToken(), key))
+    {
+        Reset();
+        return {};
+    }
+    auto pending = CollectPrefabInstancePreviewResourceHandoff(m_state->reads);
+    m_state.reset();
+    return pending;
+}
+
+void NLS::Editor::PrefabDragPrewarm::Advance(EditorActions& actions, const UnifiedPrefabLoadKey& key)
+{
+    NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::DragPrewarm");
+    const auto scene = actions.CaptureSceneMutationToken();
+    if (!key.rendererArtifactReadinessRequired || key.runtimeCacheIdentity.empty())
+    {
+        Reset();
+        return;
+    }
+    if (m_state && !m_state->Matches(scene, key))
+        Reset();
+
+    const auto budget = GetInteractivePrefabRendererResourceStreamingBudget();
+    const auto deadline = std::chrono::steady_clock::now() + budget.frameBudget;
+    if (!m_state)
+    {
+        const auto dependencies = TryGetImportedPrefabRendererDependencyTemplates(key);
+        if (!dependencies || dependencies->empty())
+            return;
+
+        m_state = std::make_unique<State>();
+        m_state->identity = key.runtimeCacheIdentity;
+        auto& state = m_state->reads;
+        state.sceneToken = scene;
+        state.streamingBudget = budget;
+        state.ownerKind = ResourceLifetimeOwnerKind::AsyncPrewarm;
+        state.ownerToken = "drag:" + NLS::Guid::New().ToString();
+        std::unordered_set<std::string> meshes;
+        std::unordered_set<std::string> materials;
+        for (const auto& item : *dependencies)
+        {
+            if (!item.meshPath.empty() && meshes.insert(NormalizePreviewResourcePathKey(item.meshPath)).second)
+            {
+                RendererResourceResolutionTask task;
+                task.modelPath = item.meshPath;
+                if (!IsMeshTaskAlreadyCached(task))
+                    state.remainingTasks.push_back(std::move(task));
+            }
+            for (const auto& path : item.materialPaths)
+                if (!path.empty() && materials.insert(path).second)
+                    state.materialPrewarmPaths.push_back(path);
+        }
+    }
+
+    auto& reads = m_state->reads;
+    if (reads.remainingTasks.empty() && reads.nextTexturePrewarmMaterial == reads.materialPrewarmPaths.size() && reads.textureLoadsByPath.empty())
+        return;
+
+    PrewarmRendererResourceMeshArtifacts(actions, reads);
+    // Consume completed materials first so new reads cannot starve their textures.
+    const auto materialDeadline = reads.remainingTasks.empty() ? deadline : deadline - budget.gpuUploadBudget;
+    const auto expired = [materialDeadline]
+    {
+        return std::chrono::steady_clock::now() >= materialDeadline;
+    };
+    if (!reads.materialLoadsByPath.empty() && !expired())
+        actions.GetContext().materialManager.PumpAsyncLoadsForPaths(reads.materialLoadsByPath, budget.materialPrewarmsPerFrame, expired);
+    if (!expired())
+        PrewarmRendererResourceMaterialTextures(reads, materialDeadline);
+    if (!expired())
+        PrewarmRendererResourceMaterialArtifacts(reads, materialDeadline);
+    if (!reads.textureLoadsByPath.empty() && !expired())
+        actions.GetContext().textureManager.PumpAsyncLoadsForPaths(reads.textureLoadsByPath, 1u, expired);
+    if (std::chrono::steady_clock::now() < deadline)
+        UploadDragPreviewMeshes(actions, reads);
 }
 
 bool NLS::Editor::BindCachedRendererResourceMaterialTexture(
@@ -7097,7 +7150,6 @@ Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPref
     std::optional<Maths::Vector3> placementOverride,
     PrefabInstancePreviewResourceHandoff previewResourceHandoff)
 {
-    PreviewResourceHandoffCancelGuard previewHandoffGuard(previewResourceHandoff);
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
     const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
@@ -7145,7 +7197,6 @@ Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPref
             path,
             std::move(previewResourceHandoff),
             resolutionOptions);
-        previewHandoffGuard.Disarm();
     }
     if (focusOnCreation)
         SelectGameObject(instance);
@@ -7166,11 +7217,9 @@ Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPref
         NLS_LOG_ERROR(
             "Failed to create GameObject from shared imported prefab because the shared artifact is missing: " +
             NLS::Editor::GetEditorAssetDragPayloadPath(payload));
-        CancelPreviewResourceHandoff(previewResourceHandoff);
         return nullptr;
     }
 
-    PreviewResourceHandoffCancelGuard previewHandoffGuard(previewResourceHandoff);
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
     const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
@@ -7216,7 +7265,6 @@ Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPref
             path,
             std::move(previewResourceHandoff),
             resolutionOptions);
-        previewHandoffGuard.Disarm();
     }
     if (focusOnCreation)
         SelectGameObject(instance);
@@ -7310,7 +7358,6 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
     PrefabInstancePreviewResourceHandoff previewResourceHandoff,
     PrefabInstanceAssetResolutionOptions options)
 {
-    PreviewResourceHandoffCancelGuard previewHandoffGuard(previewResourceHandoff);
     if (!instance)
     {
         NLS_LOG_WARNING("Skipped renderer resource resolution: missing prefab instance for " + label);
@@ -7382,8 +7429,10 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
     const auto sceneOwnerToken = NLS::Editor::BuildPrefabInstanceResourceOwnerToken(*instance);
     const auto queueOwnersBegin = std::chrono::steady_clock::now();
     AcquirePrefabInstanceResourceOwners(sceneOwnerToken, *prefab);
-    PromotePrefabInstancePreviewResourceHandoffForCommit(previewResourceHandoff);
+    for (const auto& path : previewResourceHandoff.prewarm.textureLoadsByPath)
+        AcquireRendererResourceOwner(sceneOwnerToken, ResourceLifetimeResourceType::Texture, path);
     ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(previewResourceHandoff.prewarm.ownerToken);
+    previewResourceHandoff.prewarm.ownerToken.clear();
 
     const auto resolvedStats = CountResolvedRendererResources(*instance->instanceRoot);
     if (options.shareSceneLoadFrameBudget &&
@@ -7396,9 +7445,9 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
             std::to_string(resolvedStats.boundMaterialSlotRenderers) + "/" +
             std::to_string(resolvedStats.materialSlotRenderers));
     }
-    if (resolvedStats.meshRenderers > 0u &&
-        resolvedStats.boundMeshes == resolvedStats.meshRenderers &&
-        resolvedStats.boundMaterialSlotRenderers == resolvedStats.materialSlotRenderers)
+    const bool renderersBound = resolvedStats.meshRenderers > 0u && resolvedStats.boundMeshes == resolvedStats.meshRenderers && resolvedStats.boundMaterialSlotRenderers == resolvedStats.materialSlotRenderers;
+    const auto textures = renderersBound ? BuildLiveRendererResourceTextureReadinessSnapshot(instance->instanceRoot) : RendererResourceResolutionTextureReadinessSnapshot{};
+    if (renderersBound && textures.loadedTextureSlots == textures.textureSlots)
     {
         RefreshPrefabInstanceRendererOwnersFromLiveRoot(sceneOwnerToken, *instance->instanceRoot);
         NLS_LOG_INFO(
@@ -7597,12 +7646,13 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
             firstInvalidForwardPath + " texturePaths=0");
     }
 
-    std::string cachedBindFailureReason;
     const auto cachedBindResult = TryBindAvailablePrefabInstanceCachedRendererResources(
         meshTasks,
         materialTasks,
         liveObjects,
         sceneOwnerToken);
+    stats->boundMeshTasks += cachedBindResult.boundMeshTasks;
+    stats->completedMaterialTasks += cachedBindResult.boundMaterialTasks;
     const auto queueCachedBindEnd = std::chrono::steady_clock::now();
     if (options.shareSceneLoadFrameBudget)
     {
@@ -7640,8 +7690,6 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
         if (liveScene)
             liveScene->MarkRenderContentChanged();
         MarkRendererResourceResolutionSucceeded(*this, *instance->instanceRoot, instance->prefabAssetId);
-        CancelPreviewResourceHandoff(previewResourceHandoff);
-        previewHandoffGuard.Disarm();
         return;
     }
 
@@ -7697,8 +7745,9 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
     state->prefabSubAssetKey = instance->prefabSubAssetKey;
     state->remainingTasks = std::move(tasks);
     state->meshLoadsByPath = std::move(adoptedPreviewMeshLoads);
-    state->materialLoadsByPath = std::move(previewResourceHandoff.prewarm.materialLoadsByPath);
-    state->textureLoadsByPath = std::move(previewResourceHandoff.prewarm.textureLoadsByPath);
+    previewResourceHandoff.prewarm.meshLoadsByPath.clear();
+    state->materialLoadsByPath.swap(previewResourceHandoff.prewarm.materialLoadsByPath);
+    state->textureLoadsByPath.swap(previewResourceHandoff.prewarm.textureLoadsByPath);
     InitializeRendererResourceMaterialPrewarmPaths(*state, state->remainingTasks);
     state->liveObjects = std::move(liveObjects);
     state->stats = std::move(stats);
@@ -7723,7 +7772,6 @@ void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
     PrewarmRendererResourceMeshArtifacts(*this, *state);
     if (state->shareSceneLoadFrameBudget)
         PrewarmRendererResourceMaterialArtifacts(*state);
-    previewHandoffGuard.Disarm();
     DelayAction(
         [this, state]
         {

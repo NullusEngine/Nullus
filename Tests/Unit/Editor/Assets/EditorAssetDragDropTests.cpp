@@ -1161,6 +1161,30 @@ TEST(EditorAssetDragDropTests, ModelDropsShareTheSourceButKeepIndependentObjectA
     EXPECT_TRUE(secondRoot->IsAlive());
 }
 
+TEST(EditorAssetDragDropTests, MaterialHintsCannotRevealAnUnresolvedPreviewMesh)
+{
+    NLS::Engine::Scene scene;
+    auto& object = scene.CreateGameObject("Preview", "Scene");
+    auto* filter = object.AddComponent<NLS::Engine::MeshFilter>();
+    auto* renderer = object.AddComponent<NLS::Engine::MeshRenderer>();
+    ASSERT_NE(filter, nullptr);
+    ASSERT_NE(renderer, nullptr);
+    renderer->SetTransientRenderingSuppressed(true);
+    filter->SetModelPathHint("Assets/Preview.fbx");
+    renderer->SetMaterialPathHints({"Assets/Preview.mat"});
+    EXPECT_FALSE(NLS::Editor::TryRevealResolvedMeshRenderer(object));
+    EXPECT_TRUE(renderer->IsTransientRenderingSuppressed());
+    EXPECT_FALSE(filter->HasResolvedTransientMesh());
+
+    auto mesh = std::make_shared<NLS::Render::Mesh>(
+        nullptr, 0u, NLS::Render::Bounds{}, NLS::Render::BoundingSphere{}, nullptr);
+    filter->SetResolvedTransientMeshFromReference(mesh);
+    EXPECT_TRUE(NLS::Editor::TryRevealResolvedMeshRenderer(object));
+    EXPECT_FALSE(renderer->IsTransientRenderingSuppressed());
+    EXPECT_FALSE(NLS::Editor::TryRevealResolvedMeshRenderer(object));
+    EXPECT_EQ(filter->GetResolvedTransientMesh(), mesh);
+}
+
 TEST(EditorAssetDragDropTests, UploadReservationIsAtomicAcrossAllMeshLevels)
 {
     NLS::Render::MeshArtifactBundle bundle;
@@ -1236,7 +1260,7 @@ TEST(EditorAssetDragDropTests, GpuUploadBudgetIsIndependentSliceInEveryTier)
         << "Zero budget and zero ring capacity disable the GPU slice legs.";
 }
 
-NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, RendererResourceQueueInterleavesMatchingMeshAndMaterialTasks)
+TEST(EditorAssetDragDropTests, RendererResourceQueueInterleavesMatchingMeshAndMaterialTasks)
 {
     using namespace NLS::Editor;
 

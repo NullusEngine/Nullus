@@ -711,6 +711,14 @@ bool BaseSceneRenderer::TryLoadOneMissingMaterialTexture(Material& material)
 			material.SetOwnedTexture2D(uniformName, pin.Share());
 			return true;
 		}
+
+        std::string key = material.GetAssetData() ? material.GetAssetData()->identity.Key() : std::to_string(reinterpret_cast<uintptr_t>(&material));
+        key += "#" + uniformName + "=" + texturePath;
+        // Keep polling our own request, but never race a pending texture manager upload.
+        const auto existing = m_pendingMaterialTextureLoads.find(key);
+        if ((existing == m_pendingMaterialTextureLoads.end() || !existing->second.request) && textureManager.IsAsyncArtifactLoadPending(texturePath))
+            return false;
+
         if (!Core::ServiceLocator::Contains<AssetLoadService>())
             return false;
         auto* assets = &Core::ServiceLocator::Get<AssetLoadService>();
@@ -729,10 +737,6 @@ bool BaseSceneRenderer::TryLoadOneMissingMaterialTexture(Material& material)
 		if (reference.Empty())
 			reference = Core::AssetReference::Parse(texturePath);
 
-		std::string key = material.GetAssetData()
-			? material.GetAssetData()->identity.Key()
-			: std::to_string(reinterpret_cast<uintptr_t>(&material));
-		key += "#" + uniformName + "=" + texturePath;
 		auto& pending = m_pendingMaterialTextureLoads[key];
 		if (pending.snapshot != snapshot)
 		{

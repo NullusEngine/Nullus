@@ -85,6 +85,13 @@ namespace NLS::Editor
 
     PrefabInstanceAssetResolutionOptions BuildSceneLoadPrefabResourceResolutionOptions(
         bool prioritizeMeshArtifactLoadsUntilSaturated = false);
+    /**
+     * @brief Reveals a suppressed renderer only when its mesh is already bound.
+     * @param object Live prefab object to inspect without resolving its asset references.
+     * @return True when this call made the renderer visible.
+     */
+    bool TryRevealResolvedMeshRenderer(Engine::GameObject& object);
+
     bool ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
         bool rootRenderingSuppressedUntilRendererResourcesReady,
         bool allowProgressiveRevealBeforeAllResourcesReady);

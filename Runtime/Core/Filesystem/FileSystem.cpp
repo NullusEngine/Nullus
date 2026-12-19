@@ -142,7 +142,7 @@ FileSystemHandler* FileSystem::GetHandlerForPath(const char* path) const
     if (path == nullptr || path[0] == '\0')
         return EnsureLocalHandler();
 
-    if (ContentSourceTable::Get().ResolveContentPath(std::filesystem::path(path)).has_value())
+    if (ContentSourceTable::Get().ResolveContentPath(FilesystemQuery::FromUtf8Path(path)).has_value())
     {
         // The mount table serves this path, but it hands back a resolution rather than a handler. The local
         // handler is still what the facade talks to: ContentSourceTable supplies the bytes underneath, which is the
@@ -175,7 +175,7 @@ std::string FileSystem::CurrentDirectory() const
     const std::filesystem::path current = std::filesystem::current_path(error);
     if (error)
         return {};
-    return current.string();
+    return FilesystemQuery::ToUtf8NativePath(current);
 }
 
 std::string FileSystem::ChangeCurrentDirectory(const std::string& newCurrentDirectory)
@@ -183,7 +183,7 @@ std::string FileSystem::ChangeCurrentDirectory(const std::string& newCurrentDire
     const std::string previous = CurrentDirectory();
 
     std::error_code error;
-    std::filesystem::current_path(std::filesystem::path(newCurrentDirectory), error);
+    std::filesystem::current_path(FilesystemQuery::FromUtf8Path(newCurrentDirectory), error);
     if (error)
     {
         // Return the unchanged path so a caller can tell the change did not happen, rather than silently
@@ -236,7 +236,7 @@ std::string FileSystem::GetApplicationFolder() const
     const std::string applicationPath = GetApplicationPath();
     if (applicationPath.empty())
         return {};
-    return std::filesystem::path(applicationPath).parent_path().string();
+    return FilesystemQuery::ToUtf8NativePath(FilesystemQuery::FromUtf8Path(applicationPath).parent_path());
 }
 
 void FileSystem::SetApplicationPath(const std::string& path)
@@ -440,7 +440,7 @@ bool FileSystem::CreateSingleDirectory(const std::string& path, std::string* dia
     const std::filesystem::path parent = target.parent_path();
     if (!parent.empty())
     {
-        const StatusResult parentExists = FilesystemQuery::IsDirectory(parent.string());
+        const StatusResult parentExists = FilesystemQuery::IsDirectory(FilesystemQuery::ToUtf8NativePath(parent));
         if (!parentExists.Ok() && parentExists.error != kFileSystemErrorNotFound)
         {
             if (diagnostics != nullptr)
@@ -457,7 +457,7 @@ bool FileSystem::CreateSingleDirectory(const std::string& path, std::string* dia
         {
             if (diagnostics != nullptr)
                 *diagnostics = parentMissing
-                    ? "parent directory does not exist: " + parent.string()
+                    ? "parent directory does not exist: " + FilesystemQuery::ToUtf8NativePath(parent)
                     : std::string("cannot determine whether the parent exists: ") +
                         FilesystemQuery::DescribeError(parentExists.error);
             return false;
@@ -598,7 +598,7 @@ bool FileSystem::SetPermissions(const std::string& path, const uint32_t mode, st
     }
 
     std::error_code error;
-    std::filesystem::permissions(std::filesystem::path(path), permissions,
+    std::filesystem::permissions(FilesystemQuery::FromUtf8Path(path), permissions,
         std::filesystem::perm_options::replace, error);
 
     if (error == std::errc::function_not_supported || error == std::errc::operation_not_supported)

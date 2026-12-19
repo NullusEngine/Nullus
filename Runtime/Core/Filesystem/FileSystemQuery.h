@@ -98,5 +98,29 @@ namespace FilesystemQuery
 * this for both diagnostics and for the strings handed to FileSystem and ContentSourceTable.
 */
 [[nodiscard]] NLS_CORE_API std::string ToUtf8Path(const std::filesystem::path& path);
+
+/**
+ * @brief The path as UTF-8 text, keeping the platform's native separators.
+ *
+ * `ToUtf8Path` normalizes separators to '/', which is what mount tables and manifests compare.
+ * Paths handed back to callers that compare them with `path::string()` need the native form instead,
+ * so both conversions stay code-page independent while matching the shape the caller expects.
+ *
+ * @param path Path to convert.
+ * @return The same path as UTF-8 text with native separators.
+ */
+[[nodiscard]] NLS_CORE_API std::string ToUtf8NativePath(const std::filesystem::path& path);
+
+/**
+ * @brief Build a path from UTF-8 text without going through the ANSI code page.
+ *
+ * `std::filesystem::u8path` and `path::u8path` narrow through the active code page on some MSVC
+ * releases, so a decomposed accent throws on a runner whose page cannot represent it. Constructing
+ * from a `u8string` is the code-page-independent route.
+ *
+ * @param utf8 Path text encoded as UTF-8.
+ * @return The same path, with its native encoding applied by the platform.
+ */
+[[nodiscard]] NLS_CORE_API std::filesystem::path FromUtf8Path(const std::string& utf8);
 } // namespace FilesystemQuery
 } // namespace NLS::Core

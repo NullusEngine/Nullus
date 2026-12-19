@@ -349,13 +349,13 @@ std::optional<ContentSourceTable::Resolution> ContentSourceTable::ResolveContent
     const auto portable = TryMakePortableContentArtifactPath(NormalizePathText(hostOrLogicalPath));
     if (!portable.empty())
     {
-        if (auto resolved = Resolve(std::filesystem::path(portable)); resolved.has_value())
+        if (auto resolved = Resolve(FilesystemQuery::FromUtf8Path(portable)); resolved.has_value())
             return resolved;
     }
     if (const auto normalized = NormalizePathText(hostOrLogicalPath);
         normalized.rfind("Artifacts/", 0u) == 0u)
     {
-        if (auto resolved = Resolve(std::filesystem::path(normalized)); resolved.has_value())
+        if (auto resolved = Resolve(FilesystemQuery::FromUtf8Path(normalized)); resolved.has_value())
             return resolved;
     }
 

@@ -199,5 +199,17 @@ std::string ToUtf8Path(const std::filesystem::path& path)
     const auto utf8 = path.generic_u8string();
     return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 }
+
+std::string ToUtf8NativePath(const std::filesystem::path& path)
+{
+    const auto utf8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+}
+
+std::filesystem::path FromUtf8Path(const std::string& utf8)
+{
+    const auto* bytes = reinterpret_cast<const char8_t*>(utf8.data());
+    return std::filesystem::path(std::u8string(bytes, utf8.size()));
+}
 } // namespace FilesystemQuery
 } // namespace NLS::Core

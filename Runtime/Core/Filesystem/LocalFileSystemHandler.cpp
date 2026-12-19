@@ -1,5 +1,7 @@
 #include "LocalFileSystemHandler.h"
 
+#include "FileSystemQuery.h"
+
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +19,13 @@ namespace NLS::Core
 namespace
 {
 namespace fs = std::filesystem;
+
+// fs::path(const char*) narrows through the ANSI code page on Windows, so an entry whose name the
+// page cannot represent throws instead of resolving. Every stored path is UTF-8.
+fs::path PathFromEntry(const char* text)
+{
+    return FilesystemQuery::FromUtf8Path(text);
+}
 
 /// Translate std::filesystem's error_code into the VFS's enum, keeping the distinction the caller acts on.
 FileSystemError Translate(const std::error_code& error)
@@ -151,19 +160,19 @@ std::string LocalFileSystemHandler::ToAbsolute(const char* relative)
     if (relative == nullptr || relative[0] == '\0')
         return std::string();
 
-    const fs::path path(relative);
+    const fs::path path = FilesystemQuery::FromUtf8Path(relative);
     std::error_code error;
     const fs::path absolute = fs::absolute(path, error);
     if (error)
         return std::string(relative);   // return what we were given rather than a wrong answer
-    return absolute.lexically_normal().string();
+    return FilesystemQuery::ToUtf8NativePath(absolute.lexically_normal());
 }
 
 bool LocalFileSystemHandler::IsAbsoluteFilePath(const char* path)
 {
     if (path == nullptr || path[0] == '\0')
         return false;
-    return fs::path(path).is_absolute();
+    return PathFromEntry(path).is_absolute();
 }
 
 void LocalFileSystemHandler::InitializeFileEntry(FileEntryData& data)
@@ -187,7 +196,7 @@ void LocalFileSystemHandler::DestroyFileEntry(FileEntryData& data)
 bool LocalFileSystemHandler::IsDir(const FileEntryData& data) const
 {
     std::error_code error;
-    const bool isDir = fs::is_directory(fs::path(data.m_path), error);
+    const bool isDir = fs::is_directory(PathFromEntry(data.m_path), error);
     (void)error;
     return isDir;
 }
@@ -256,7 +265,7 @@ bool LocalFileSystemHandler::Delete(FileEntryData& data, bool recursively)
 bool LocalFileSystemHandler::Exists(const FileEntryData& data) const
 {
     std::error_code error;
-    const bool exists = fs::exists(fs::path(data.m_path), error);
+    const bool exists = fs::exists(PathFromEntry(data.m_path), error);
     if (error)
         return false;
     return exists;
@@ -282,7 +291,7 @@ bool LocalFileSystemHandler::Enumerate(const char* path, FileEntryInfoList* outL
         return false;
 
     auto append = [&](const fs::directory_entry& entry) {
-        const std::string name = entry.path().filename().string();
+        const std::string name = FilesystemQuery::ToUtf8Path(entry.path().filename());
         const bool isDir = entry.is_directory();
         const bool isHidden = Hidden(entry.path());
         if (SkipByFlags(isDir, isHidden, name, flags))
@@ -293,7 +302,7 @@ bool LocalFileSystemHandler::Enumerate(const char* path, FileEntryInfoList* outL
             return;
 
         FileEntryInfo info;
-        const std::string full = entry.path().string();
+        const std::string full = FilesystemQuery::ToUtf8NativePath(entry.path());
         if (full.size() >= NLS_MAX_FILENAME_PATH)
             return;   // cannot fit the inline buffer; skipped rather than truncated into a different path
         std::memcpy(info.m_path, full.c_str(), full.size() + 1);
@@ -342,7 +351,7 @@ bool LocalFileSystemHandler::Parent(const FileEntryData& data, std::string& outP
     const fs::path parent = path.parent_path();
     if (parent.empty())
         return false;
-    outPath = parent.string();
+    outPath = FilesystemQuery::ToUtf8NativePath(parent);
     return true;
 }
 
@@ -364,21 +373,21 @@ const char* LocalFileSystemHandler::Filename(const FileEntryData& data) const
 bool LocalFileSystemHandler::IsHidden(const FileEntryData& data) const
 {
     std::error_code error;
-    if (!fs::exists(fs::path(data.m_path), error) || error)
+    if (!fs::exists(PathFromEntry(data.m_path), error) || error)
         return false;
-    return Hidden(fs::path(data.m_path));
+    return Hidden(PathFromEntry(data.m_path));
 }
 
 bool LocalFileSystemHandler::IsSymLink(const FileEntryData& data) const
 {
     std::error_code error;
-    return fs::is_symlink(fs::symlink_status(fs::path(data.m_path), error)) && !error;
+    return fs::is_symlink(fs::symlink_status(PathFromEntry(data.m_path), error)) && !error;
 }
 
 bool LocalFileSystemHandler::IsReadOnly(const FileEntryData& data) const
 {
     std::error_code error;
-    const auto status = fs::status(fs::path(data.m_path), error);
+    const auto status = fs::status(PathFromEntry(data.m_path), error);
     if (error)
         return false;
     // "read only" here means the OWNER may not write, which is what the attribute reflects on Windows and what the
@@ -390,7 +399,7 @@ bool LocalFileSystemHandler::IsReadOnly(const FileEntryData& data) const
 FileTimestamp LocalFileSystemHandler::LastModified(const FileEntryData& data) const
 {
     std::error_code error;
-    const auto when = fs::last_write_time(fs::path(data.m_path), error);
+    const auto when = fs::last_write_time(PathFromEntry(data.m_path), error);
     if (error)
         return FileTimestamp{};
     FileTimestamp converted;
@@ -410,14 +419,14 @@ bool LocalFileSystemHandler::IsLocked(const FileEntryData& data)
 bool LocalFileSystemHandler::SetFlags(FileEntryData& data, uint32_t attributeMask, uint32_t attributeValue)
 {
 #if defined(_WIN32)
-    DWORD attributes = ::GetFileAttributesW(fs::path(data.m_path).wstring().c_str());
+    DWORD attributes = ::GetFileAttributesW(PathFromEntry(data.m_path).wstring().c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES)
     {
         Fail(data, Translate(std::error_code(::GetLastError(), std::system_category())));
         return false;
     }
     attributes = (attributes & ~attributeMask) | (attributeValue & attributeMask);
-    if (!::SetFileAttributesW(fs::path(data.m_path).wstring().c_str(), attributes))
+    if (!::SetFileAttributesW(PathFromEntry(data.m_path).wstring().c_str(), attributes))
     {
         Fail(data, Translate(std::error_code(::GetLastError(), std::system_category())));
         return false;
@@ -617,7 +626,7 @@ bool LocalFileSystemHandler::ToLocal(const FileEntryData& data, std::string& loc
         Fail(const_cast<FileEntryData&>(data), Translate(error));
         return false;
     }
-    localPath = path.string();
+    localPath = FilesystemQuery::ToUtf8NativePath(path);
     offset = 0u;
     size = bytes;
     return true;
@@ -677,7 +686,7 @@ bool LocalFileSystemHandler::Open(FileEntryData& data, FilePermission permission
     stream->file.open(std::string(data.m_path), mode);
     if (!stream->file.is_open())
     {
-        const bool missing = !fs::exists(fs::path(data.m_path));
+        const bool missing = !fs::exists(PathFromEntry(data.m_path));
         Fail(data, missing ? kFileSystemErrorNotFound : kFileSystemErrorAccessDenied);
 
         // kSilentReturnOnOpenFail is the caller saying "I will handle absence myself"; returning false without a
@@ -886,7 +895,7 @@ bool LocalFileSystemHandler::SetLength(FileEntryData& data, uint64_t newSize)
     // Truncation is supported by the stream; EXTENSION is not portable through it, so it is refused rather than
     // silently ignored -- a caller that asked for a larger file and got a smaller one would not know why.
     std::error_code sizeError;
-    const auto current = fs::file_size(fs::path(data.m_path), sizeError);
+    const auto current = fs::file_size(PathFromEntry(data.m_path), sizeError);
     if (sizeError)
     {
         Fail(data, Translate(sizeError));
@@ -900,7 +909,7 @@ bool LocalFileSystemHandler::SetLength(FileEntryData& data, uint64_t newSize)
 
     stream->file.close();
     std::error_code truncateError;
-    fs::resize_file(fs::path(data.m_path), static_cast<std::size_t>(newSize), truncateError);
+    fs::resize_file(PathFromEntry(data.m_path), static_cast<std::size_t>(newSize), truncateError);
     if (truncateError)
     {
         Fail(data, Translate(truncateError));
@@ -915,7 +924,7 @@ bool LocalFileSystemHandler::SetLength(FileEntryData& data, uint64_t newSize)
 uint64_t LocalFileSystemHandler::Size(const FileEntryData& data) const
 {
     std::error_code error;
-    const auto bytes = fs::file_size(fs::path(data.m_path), error);
+    const auto bytes = fs::file_size(PathFromEntry(data.m_path), error);
     if (error)
         return 0u;
     return bytes;

@@ -3,6 +3,7 @@
 #include "Plugins/PluginManager.h"
 #include "Plugins/ApplicationPlugins.h"
 #include "Packages/PackageManager.h"
+#include "Filesystem/FileSystemQuery.h"
 #include "Guid.h"
 #include <Json/json.hpp>
 #include <fstream>
@@ -200,7 +201,7 @@ TEST(PluginContent, DecomposedFilenameIsReadThroughCanonicalMountAndRetainedAfte
     DeploymentFixture fixture;
     const auto plugin=fixture.project / "Plugins/RuntimeSample";
     const std::string canonical="Caf\xc3\xa9.txt", physical="Cafe\xcc\x81.txt";
-    std::ofstream(plugin / "Content" / std::filesystem::u8path(physical)) << "normalized payload";
+    std::ofstream(plugin / "Content" / NLS::Core::FilesystemQuery::FromUtf8Path(physical)) << "normalized payload";
     std::ifstream input(plugin / "plugin.json"); auto manifest=nlohmann::json::parse(input); input.close();
     manifest["content"][0]["runtimeKeep"].push_back(canonical);
     std::ofstream(plugin / "plugin.json") << manifest.dump(2);
@@ -210,7 +211,7 @@ TEST(PluginContent, DecomposedFilenameIsReadThroughCanonicalMountAndRetainedAfte
     {
         ApplicationPlugins application(NLS::Core::HostKind::Editor,fixture.project);
         ASSERT_EQ(application.Manager().ContentRoots().roots.size(),1u);
-        logical=application.Manager().ContentRoots().roots[0].logicalPath / std::filesystem::u8path(canonical);
+        logical=application.Manager().ContentRoots().roots[0].logicalPath / NLS::Core::FilesystemQuery::FromUtf8Path(canonical);
         std::vector<uint8_t> bytes; ASSERT_TRUE(table.ReadAll(logical,bytes));
         EXPECT_EQ(std::string(bytes.begin(),bytes.end()),"normalized payload");
         held=table.Resolve(logical); ASSERT_TRUE(held);
@@ -219,7 +220,7 @@ TEST(PluginContent, DecomposedFilenameIsReadThroughCanonicalMountAndRetainedAfte
     std::vector<uint8_t> bytes; ASSERT_TRUE(held->source->ReadAll(held->relativePath,bytes));
     EXPECT_EQ(std::string(bytes.begin(),bytes.end()),"normalized payload"); held.reset();
     std::string error; ASSERT_TRUE(StageRuntimePlugins(fixture.project,fixture.output,HostPlatform(),HostArchitecture(),&error)) << error;
-    EXPECT_TRUE(std::filesystem::is_regular_file(fixture.output / "Plugins/org.nullus.sample.runtime/Content" / std::filesystem::u8path(canonical)));
+    EXPECT_TRUE(std::filesystem::is_regular_file(fixture.output / "Plugins/org.nullus.sample.runtime/Content" / NLS::Core::FilesystemQuery::FromUtf8Path(canonical)));
 }
 #if defined(_WIN32) && defined(_DEBUG)
 TEST(RuntimeDeployment, ShippingRejectsActualDebugRuntimeImports)

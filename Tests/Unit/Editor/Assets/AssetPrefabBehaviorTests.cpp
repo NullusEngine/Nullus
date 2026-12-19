@@ -525,6 +525,10 @@ TEST(AssetPrefabBehaviorTests, ManifestDependencyFreshnessCachesSourceFileConten
         << "Repeated prefab freshness checks should reuse the cached content hash when the source file stamp is unchanged.";
     EXPECT_TRUE(current);
 
+    auto replacedMeta = meta;
+    replacedMeta.id = AssetId::New();
+    EXPECT_FALSE(ManifestDependenciesAreCurrentForTesting(manifest, replacedMeta, projectRoot, assetPath));
+
     const std::string changedSourceText = sourceText + " ";
     WriteTextFileForTest(assetPath, changedSourceText);
     std::error_code error;

@@ -9,9 +9,7 @@
 #include "Assets/EditorAssetPath.h"
 #include "Assets/AssetPipelineVersions.h"
 #include "Assets/AssetTypeRegistry.h"
-#include "Assets/ImporterRegistry.h"
 #include "Assets/ImportedAssetDB.h"
-#include "Serialize/AssetDefinitionSerializer.h"
 #include "Cook/CookTypes.h"
 #include "Debug/Logger.h"
 #include "Guid.h"
@@ -667,17 +665,6 @@ void LogStartupIndexPatchSkipped(std::string_view reason)
 std::filesystem::path GetStartupAssetPreimportStampPath(const std::filesystem::path& projectRoot)
 {
     return NLS::Core::NormalizeAssetPath(projectRoot) / kStartupAssetPreimportStampPath;
-}
-
-std::string StartupCompilerRevisions(NLS::Core::AssetType type, const std::filesystem::path& path)
-{
-    const auto* descriptor = NLS::Core::FindAssetTypeDescriptor(type);
-    if (!descriptor || !descriptor->Has(NLS::Core::AssetTypeCapability::SharedCompiler))
-        return {};
-    const auto* importer = NLS::Core::ImporterRegistry::Instance().SelectImporter(*descriptor, path);
-    if (!importer)
-        return {};
-    return ";cook=" + importer->revision + ";reflection=" + std::to_string(NLS::Core::AssetDefinitionSerializer::EncodingRevision);
 }
 
 // The importer-side component of one asset's input key. Only the inputs
@@ -1494,7 +1481,7 @@ void AssignStartupSourceInputHashes(
         canonical += settingsHash;
         canonical += ";importer=";
         canonical += StartupImporterComponentForAssetType(assetType);
-        canonical += StartupCompilerRevisions(assetType, assetPath);
+        canonical += NLS::Cook::AssetCompiler::CookRevisionKey(assetPath);
         canonical += ";deps=";
         canonical += dependencyPart;
 

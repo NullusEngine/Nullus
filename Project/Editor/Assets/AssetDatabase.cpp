@@ -517,11 +517,6 @@ std::string ReadSubAssetDisplayNameForSnapshot(
     return ReadSubAssetDisplayNameFromArtifact(artifact.artifactPath, artifact.artifactType);
 }
 
-bool ParseModelTextureMappingDependencyValue(
-    const std::string& value,
-    std::string& query,
-    std::string& mode);
-
 std::vector<const NLS::Core::ImportedArtifact*> FindTextureArtifactsForMapping(
     const NLS::Core::ArtifactManifest& manifest,
     const std::string& targetPlatform)
@@ -553,62 +548,6 @@ bool HasCurrentPhysicsCookingDependency(const NLS::Core::ArtifactManifest& manif
     return std::any_of(manifest.dependencies.begin(), manifest.dependencies.end(), [](const auto& dependency)
                        { return dependency.kind == NLS::Core::AssetDependencyKind::PostprocessorVersion && dependency.value == "nullus-physics-cooking" && dependency.hashOrVersion == NLS::Engine::PhysicsCookingFingerprint(); });
 }
-bool HasCurrentExternalTextureBuildPipelineDependency(
-    const NLS::Core::ArtifactManifest& manifest,
-    const NLS::Core::AssetType assetType)
-{
-    const bool requiresCurrentTexturePipeline = assetType == NLS::Core::AssetType::Texture;
-    if (!requiresCurrentTexturePipeline && assetType != NLS::Core::AssetType::ModelScene)
-        return true;
-
-    const bool hasTextureArtifact = std::any_of(
-        manifest.subAssets.begin(),
-        manifest.subAssets.end(),
-        [](const NLS::Core::ImportedArtifact& artifact)
-        {
-            return artifact.artifactType == NLS::Core::ArtifactType::Texture;
-        });
-    const bool hasProjectTextureMappingDependency = std::any_of(
-        manifest.dependencies.begin(),
-        manifest.dependencies.end(),
-        [](const NLS::Core::AssetDependencyRecord& dependency)
-        {
-            if (dependency.kind != NLS::Core::AssetDependencyKind::PathToGuidMapping)
-                return false;
-
-            std::string query;
-            std::string mode;
-            return ParseModelTextureMappingDependencyValue(dependency.value, query, mode);
-        });
-    if (!requiresCurrentTexturePipeline && !hasTextureArtifact && !hasProjectTextureMappingDependency)
-        return true;
-
-    return HasDependency(
-        manifest,
-        NLS::Core::AssetDependencyKind::PostprocessorVersion,
-        NLS::Core::kExternalTextureBuildPipelineDependencyName,
-        std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion));
-}
-
-bool ParseModelTextureMappingDependencyValue(
-    const std::string& value,
-    std::string& query,
-    std::string& mode)
-{
-    constexpr std::string_view prefix = "project|";
-    if (value.rfind(prefix.data(), 0u) != 0u)
-        return false;
-
-    const auto payload = value.substr(prefix.size());
-    const auto separator = payload.rfind('|');
-    if (separator == std::string::npos)
-        return false;
-
-    query = payload.substr(0u, separator);
-    mode = payload.substr(separator + 1u);
-    return !query.empty() && (mode == "source-path" || mode == "name-search");
-}
-
 std::filesystem::path ResolvePhysicalArtifactFileInsideRoot(
     const std::filesystem::path& artifactRoot,
     const std::filesystem::path& rawPath)

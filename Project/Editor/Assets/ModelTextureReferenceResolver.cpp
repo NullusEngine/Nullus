@@ -1,6 +1,7 @@
 #include "Assets/ModelTextureReferenceResolver.h"
 
 #include "Assets/ModelTextureTextCodec.h"
+#include "Assets/AssetPipelineVersions.h"
 
 #include <algorithm>
 #include <map>
@@ -194,6 +195,48 @@ std::vector<ModelTextureSourceReference> AssignModelTextureStableKeys(
     }
 
     return sources;
+}
+
+bool ParseModelTextureMappingDependencyValue(
+    const std::string& value,
+    std::string& query,
+    std::string& mode)
+{
+    constexpr std::string_view prefix = "project|";
+    if (value.rfind(prefix.data(), 0u) != 0u)
+        return false;
+
+    const auto payload = value.substr(prefix.size());
+    const auto separator = payload.rfind('|');
+    if (separator == std::string::npos)
+        return false;
+
+    query = payload.substr(0u, separator);
+    mode = payload.substr(separator + 1u);
+    return !query.empty() && (mode == "source-path" || mode == "name-search");
+}
+
+bool HasCurrentExternalTextureBuildPipelineDependency(const Core::ArtifactManifest& manifest, Core::AssetType assetType)
+{
+    if (assetType == Core::AssetType::ModelScene)
+    {
+        const bool embedded = std::any_of(manifest.subAssets.begin(), manifest.subAssets.end(), [](const auto& artifact)
+                                          { return artifact.artifactType == Core::ArtifactType::Texture; });
+        const bool mapped = std::any_of(manifest.dependencies.begin(), manifest.dependencies.end(), [](const auto& dependency)
+                                        {
+            std::string query;
+            std::string mode;
+            return dependency.kind == Core::AssetDependencyKind::PathToGuidMapping && ParseModelTextureMappingDependencyValue(dependency.value, query, mode); });
+        if (!embedded && !mapped)
+            return true;
+    }
+    else if (assetType != Core::AssetType::Texture)
+        return true;
+
+    return std::any_of(manifest.dependencies.begin(), manifest.dependencies.end(), [](const auto& dependency)
+                       { return dependency.kind == Core::AssetDependencyKind::PostprocessorVersion
+                                && dependency.value == Core::kExternalTextureBuildPipelineDependencyName
+                                && dependency.hashOrVersion == std::to_string(Core::kExternalTextureBuildPipelineVersion); });
 }
 
 std::string MakeModelTextureMappingDependencyValue(

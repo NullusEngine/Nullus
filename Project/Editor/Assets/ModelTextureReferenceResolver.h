@@ -2,6 +2,7 @@
 
 #include "Assets/AssetImporterSettings.h"
 #include "Assets/AssetMeta.h"
+#include "Assets/ArtifactManifest.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -109,6 +110,22 @@ void ApplyModelTextureFallback(ResolvedModelTextureReference& result);
 std::string MakeModelTextureStableKey(const ModelTextureSourceReference& source);
 std::vector<ModelTextureSourceReference> AssignModelTextureStableKeys(
     std::vector<ModelTextureSourceReference> sources);
+/// @brief Parses a project texture lookup recorded by the model importer.
+/// @param value Persisted dependency value.
+/// @param query Receives the source path or texture name.
+/// @param mode Receives the lookup mode.
+/// @return True for a supported lookup with a nonempty query.
+bool ParseModelTextureMappingDependencyValue(
+    const std::string& value,
+    std::string& query,
+    std::string& mode);
+
+/// @brief Checks texture pipeline versions for native manifests and mapped model textures.
+/// @param manifest Published dependencies and generated artifacts.
+/// @param assetType Type of the source asset.
+/// @return True if the pipeline is current or no texture processing was required.
+[[nodiscard]] bool HasCurrentExternalTextureBuildPipelineDependency(const Core::ArtifactManifest& manifest, Core::AssetType assetType);
+
 std::string MakeModelTextureMappingDependencyValue(
     const std::string& query,
     const std::string& mode);

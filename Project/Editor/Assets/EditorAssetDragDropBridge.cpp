@@ -458,11 +458,6 @@ size_t& ModelTextureMappingDependencySourcePathFallbackCountForTestingStorage()
 }
 #endif
 
-bool ParseModelTextureMappingDependencyValue(
-    const std::string& value,
-    std::string& query,
-    std::string& mode);
-
 std::string BuildModelTextureMappingDependencyProjectStamp(
     const std::filesystem::path& projectRoot,
     const std::string& dependencyValue,
@@ -797,25 +792,6 @@ void StorePersistentModelTextureMappingArtifactDatabaseTextureIndex(
     (void)WriteJsonAtomically(
         ModelTextureMappingArtifactDatabaseTextureIndexCachePath(projectRoot),
         root);
-}
-
-bool ParseModelTextureMappingDependencyValue(
-    const std::string& value,
-    std::string& query,
-    std::string& mode)
-{
-    constexpr std::string_view prefix = "project|";
-    if (value.rfind(prefix.data(), 0u) != 0u)
-        return false;
-
-    const auto payload = value.substr(prefix.size());
-    const auto separator = payload.rfind('|');
-    if (separator == std::string::npos)
-        return false;
-
-    query = payload.substr(0u, separator);
-    mode = payload.substr(separator + 1u);
-    return !query.empty() && (mode == "source-path" || mode == "name-search");
 }
 
 std::string NormalizeModelTextureMappingLookupKey(const std::filesystem::path& path)
@@ -2590,45 +2566,6 @@ std::string ToEditorAssetPathFromProjectRoot(
     return NormalizeEditorAssetPath(relative);
 }
 
-bool HasDependency(
-    const NLS::Core::ArtifactManifest& manifest,
-    const NLS::Core::AssetDependencyKind kind,
-    const std::string_view value,
-    const std::string_view hashOrVersion)
-{
-    return std::any_of(
-        manifest.dependencies.begin(),
-        manifest.dependencies.end(),
-        [kind, value, hashOrVersion](const NLS::Core::AssetDependencyRecord& dependency)
-        {
-            return dependency.kind == kind && dependency.value == value && dependency.hashOrVersion == hashOrVersion;
-        });
-}
-
-bool HasCurrentExternalTextureBuildPipelineDependency(
-    const NLS::Core::ArtifactManifest& manifest,
-    const NLS::Core::AssetType assetType)
-{
-    if (assetType != NLS::Core::AssetType::ModelScene)
-        return true;
-
-    const bool hasTextureArtifact = std::any_of(
-        manifest.subAssets.begin(),
-        manifest.subAssets.end(),
-        [](const NLS::Core::ImportedArtifact& artifact)
-        {
-            return artifact.artifactType == NLS::Core::ArtifactType::Texture;
-        });
-    if (!hasTextureArtifact)
-        return true;
-
-    return HasDependency(
-        manifest,
-        NLS::Core::AssetDependencyKind::PostprocessorVersion,
-        NLS::Core::kExternalTextureBuildPipelineDependencyName,
-        std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion));
-}
-
 std::string BuildManifestContentStamp(const NLS::Core::ArtifactManifest& manifest);
 std::string BuildDependencyManifestStamp(const NLS::Core::ArtifactManifest& manifest);
 
@@ -2681,6 +2618,7 @@ std::string BuildManifestValidationStamp(
     combined += "|source=" + BuildSourceFileHashCacheFileStamp(absoluteAssetPath);
     combined += "|meta=" + BuildSourceFileHashCacheFileStamp(NLS::Core::GetAssetMetaPath(absoluteAssetPath));
     combined += "|db=" + NLS::Core::ArtifactDatabaseDataFileStamp(NLS::Core::ArtifactDatabasePathForProject(projectRoot));
+    combined += NLS::Cook::AssetCompiler::CookRevisionKey(absoluteAssetPath);
     combined += "|versions=" + std::to_string(kPreparedPrefabReflectionSchemaVersion) + "," +
         std::to_string(kPreparedPrefabSerializationFormatVersion) + "," +
         std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion);
@@ -2804,7 +2742,9 @@ bool ManifestDependenciesAreCurrent(
         return current;
     };
 
-    if (manifest.importerId != meta.importerId || manifest.importerVersion != meta.importerVersion || manifest.targetPlatform != "editor")
+    if (manifest.sourceAssetId != meta.id || manifest.importerId != meta.importerId
+        || manifest.importerVersion != meta.importerVersion
+        || manifest.targetPlatform != NLS::Core::ResolveArtifactTargetPlatform(meta.assetType))
     {
         return finish(false);
     }
@@ -2813,7 +2753,7 @@ bool ManifestDependenciesAreCurrent(
     if (TryReadManifestValidationStamp(projectRoot, manifest, validationStamp))
     {
         validationStampHit = true;
-        return finish(true);
+        return finish(NLS::Cook::AssetCompiler::ArePublishedCookRevisionsCurrent(manifest, absoluteAssetPath));
     }
 
     const EditorAssetRoot root{projectRoot / "Assets", false, "Assets", projectRoot / "Library"};

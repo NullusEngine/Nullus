@@ -54,6 +54,11 @@ struct NLS_COOK_API CookSummary
 class NLS_COOK_API AssetCompiler
 {
 public:
+    /// @brief Returns the current compiler and reflection revisions for a cache key.
+    /// @param source Source path used for importer selection.
+    /// @return A stable revision suffix, empty for sources without a shared compiler.
+    static std::string CookRevisionKey(const std::filesystem::path& source);
+
     /// @brief Checks shared compiler and reflection revisions without reading source files.
     /// @param manifest Published source dependencies.
     /// @param source Source path used to select the importer.

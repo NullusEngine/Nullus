@@ -2535,6 +2535,14 @@ bool AssetCompiler::IsSupportedAssetType(const Core::AssetTypeId& type, const st
     return FindSharedImporter(descriptor, source) != nullptr;
 }
 
+std::string AssetCompiler::CookRevisionKey(const std::filesystem::path& source)
+{
+    const auto* importer = FindSharedImporter(ResolveSourceType(source, nullptr), source);
+    if (!importer)
+        return {};
+    return ";cook=" + importer->revision + ";reflection=" + std::to_string(Core::AssetDefinitionSerializer::EncodingRevision);
+}
+
 bool AssetCompiler::ArePublishedCookRevisionsCurrent(const Core::ArtifactManifest& manifest, const std::filesystem::path& source)
 {
     const auto cooked = std::any_of(manifest.dependencies.begin(), manifest.dependencies.end(), [](const auto& dependency)

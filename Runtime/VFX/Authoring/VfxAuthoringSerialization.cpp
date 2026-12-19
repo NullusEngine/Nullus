@@ -4,6 +4,7 @@
 #include "VFX/VfxGraphSchemaSerialization.h"
 #include "VFX/VfxSystemSerialization.h"
 #include "Serialize/ObjectArchive.h"
+#include "Serialize/Serializer.h"
 
 #include <algorithm>
 #include <fstream>
@@ -464,19 +465,49 @@ bool DecodeSystemSource(const Json& source, System& system, std::string& error)
 }
 }
 
-// These built-in authoring types persist through their versioned VFX source
-// codecs. Reject the generic archive route so it cannot hide a complete source
-// document inside a string field.
+namespace
+{
+template<typename T, typename Encode, typename Decode>
+void TransferSource(Core::ObjectArchive& archive, T& asset, Encode encode, Decode decode)
+{
+    Json document;
+    if (archive.IsWriting())
+        document = encode(asset, !archive.IsGameRelease());
+    archive.TransferDocument(document);
+    if (archive.IsReading())
+    {
+        std::string error;
+        if (!decode(document, asset, error))
+            throw std::invalid_argument(error);
+    }
+}
+
+std::string WriteSource(const Core::Asset& asset, bool editorData)
+{
+    Json document;
+    Core::AssetDefinitionSerializer::SerializeTransfer(asset, document, editorData ? Core::TransferPurpose::Document : Core::TransferPurpose::GameRelease);
+    return document.dump(2);
+}
+
+bool ReadSource(std::string_view text, Core::Asset& asset, std::string& error)
+{
+    if (text.size() > kMaxSourceBytes)
+    {
+        error = "VFX source exceeds 64 MiB";
+        return false;
+    }
+    return Core::AssetDefinitionSerializer::DeserializeTransfer(asset, SerializationFormat::JsonText, reinterpret_cast<const uint8_t*>(text.data()), text.size(), error);
+}
+} // namespace
+
 void System::Transfer(Core::ObjectArchive& archive)
 {
-    (void)archive;
-    throw std::invalid_argument(
-        "VFX System uses its versioned source codec; generic ObjectArchive transfer is unsupported.");
+    TransferSource(archive, *this, EncodeSystemSource, DecodeSystemSource);
 }
 
 std::string Serialize(const System& system, bool editorData)
 {
-    return EncodeSystemSource(system, editorData).dump(2);
+    return WriteSource(system, editorData);
 }
 
 std::string SemanticSource(const System& system)
@@ -486,20 +517,7 @@ std::string SemanticSource(const System& system)
 
 bool Deserialize(std::string_view text, System& system, std::string& error)
 {
-    if (text.size() > kMaxSourceBytes)
-    {
-        error = "VFX source exceeds 64 MiB";
-        return false;
-    }
-    try
-    {
-        return DecodeSystemSource(Json::parse(text), system, error);
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
-        return false;
-    }
+    return ReadSource(text, system, error);
 }
 
 bool IsSystemSource(std::string_view text)
@@ -530,11 +548,11 @@ bool Save(const std::filesystem::path& path, const System& system, std::string& 
             error = "Choose a new file: saving v2-v5 over a legacy or different asset kind is not allowed";
             return false;
         }
-        const auto source = EncodeSystemSource(system, true);
+        const auto source = Serialize(system, true);
         System validated;
-        if (!DecodeSystemSource(source, validated, error))
+        if (!Deserialize(source, validated, error))
             return false;
-        return WriteSourceFile(path, source.dump(2), error);
+        return WriteSourceFile(path, source, error);
     }
     catch (const std::exception& exception)
     {
@@ -734,31 +752,22 @@ static bool DecodeEmitterSource(const Json& source, EmitterSource& asset, std::s
 }
 void ScriptAsset::Transfer(Core::ObjectArchive& archive)
 {
-    (void)archive;
-    throw std::invalid_argument(
-        "VFX Script uses its versioned source codec; generic ObjectArchive transfer is unsupported.");
+    TransferSource(archive, *this, EncodeScriptSource, DecodeScriptSource);
 }
 
 void EmitterSource::Transfer(Core::ObjectArchive& archive)
 {
-    (void)archive;
-    throw std::invalid_argument(
-        "VFX Emitter uses its versioned source codec; generic ObjectArchive transfer is unsupported.");
+    TransferSource(archive, *this, EncodeEmitterSource, DecodeEmitterSource);
 }
 
 std::string SerializeScript(const ScriptAsset& asset, bool editorData)
 {
-    return EncodeScriptSource(asset, editorData).dump(2);
+    return WriteSource(asset, editorData);
 }
 
 bool DeserializeScript(std::string_view text, ScriptAsset& asset, std::string& error)
 {
-    try
-    {
-        if (text.size() > kMaxSourceBytes) throw std::runtime_error("Script asset exceeds 64 MiB");
-        return DecodeScriptSource(Json::parse(text), asset, error);
-    }
-    catch (const std::exception& exception) { error = exception.what(); return false; }
+    return ReadSource(text, asset, error);
 }
 
 bool TryGetSourceAssetKind(std::string_view text, AssetKind& kind, std::string& error)
@@ -808,17 +817,12 @@ bool TryGetSourceAssetKind(std::string_view text, AssetKind& kind, std::string& 
 
 std::string SerializeEmitterSource(const EmitterSource& asset, bool editorData)
 {
-    return EncodeEmitterSource(asset, editorData).dump(2);
+    return WriteSource(asset, editorData);
 }
 
 bool DeserializeEmitterSource(std::string_view text, EmitterSource& asset, std::string& error)
 {
-    try
-    {
-        if (text.size() > kMaxSourceBytes) throw std::runtime_error("Emitter asset exceeds 64 MiB");
-        return DecodeEmitterSource(Json::parse(text), asset, error);
-    }
-    catch (const std::exception& exception) { error = exception.what(); return false; }
+    return ReadSource(text, asset, error);
 }
 
 bool LoadScript(const std::filesystem::path& path, ScriptAsset& asset, std::string& error)

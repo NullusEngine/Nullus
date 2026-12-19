@@ -4,6 +4,7 @@
 #include "Assets/AssetTypeRegistry.h"
 #include "Assets/NpakArchive.h"
 #include "Serialize/BinaryBuffer.h"
+#include "Json/json.hpp"
 #include "Reflection/Argument.h"
 #include "Reflection/ArrayWrapper.h"
 #include "Reflection/Enum.h"
@@ -60,12 +61,13 @@ struct Node
     Bytes data;
 };
 
-Node ReadNode(BinaryBufferReader& input)
+Node ReadNode(BinaryBufferReader& input, bool allowNull = false)
 {
     uint8_t tag = 0;
     uint32_t size = 0;
     Node result;
-    Require(input.ReadU8(tag) && tag < static_cast<uint8_t>(Kind::Null) && input.ReadU32(size) && input.ReadSpan(size, result.data));
+    Require(input.ReadU8(tag) && input.ReadU32(size) && input.ReadSpan(size, result.data));
+    Require(tag < static_cast<uint8_t>(Kind::Null) || (allowNull && tag == static_cast<uint8_t>(Kind::Null) && size == 0u));
     result.kind = static_cast<Kind>(tag);
     return result;
 }
@@ -197,7 +199,7 @@ void TransferPlayerNode(
     if (frame.kind == Kind::Sequence)
     {
         for (; frame.next < frame.count; ++frame.next)
-            TransferPlayerNode(ReadNode(frame.elements), frame.data, remap, depth + 1u, type.GetArrayType(), referenceLayout);
+            TransferPlayerNode(ReadNode(frame.elements, true), frame.data, remap, depth + 1u, type.GetArrayType(), referenceLayout);
         Require(frame.elements.IsComplete());
     }
     else if (frame.kind == Kind::Object)
@@ -328,6 +330,124 @@ void TransferNumber(Frame& frame, const meta::Variant& value, bool reading)
         std::reverse(frame.data.bytes.begin(), frame.data.bytes.end());
 }
 
+void EncodeDocumentNode(Frame& frame, const nlohmann::json& value, size_t depth)
+{
+    Require(depth > 0u, "Document exceeds the binary archive depth limit.");
+    using Value = nlohmann::json::value_t;
+    switch (value.type())
+    {
+        case Value::object:
+            frame.kind = Kind::Object;
+            for (auto it = value.begin(); it != value.end(); ++it)
+            {
+                Frame child;
+                EncodeDocumentNode(child, *it, depth - 1u);
+                frame.fields.push_back({{it.key(), it->type_name()}, {child.kind, {}}});
+                if (child.kind != Kind::Null)
+                    child.Encode(frame.data);
+            }
+            break;
+        case Value::array:
+            frame.kind = Kind::Sequence;
+            frame.count = Length(value.size());
+            for (const auto& item : value)
+            {
+                Frame child;
+                EncodeDocumentNode(child, item, depth - 1u);
+                child.Encode(frame.data);
+                ++frame.next;
+            }
+            break;
+        case Value::string:
+        {
+            const auto& string = value.get_ref<const std::string&>();
+            frame.kind = Kind::String;
+            frame.data.WriteBytes(string.data(), string.size());
+            break;
+        }
+        case Value::boolean:
+            frame.kind = Kind::Boolean;
+            frame.data.WriteBool(value.get<bool>());
+            break;
+        case Value::number_integer:
+            frame.kind = Kind::Signed;
+            frame.data.WriteI64(value.get<int64_t>());
+            break;
+        case Value::number_unsigned:
+            frame.kind = Kind::Unsigned;
+            frame.data.WriteU64(value.get<uint64_t>());
+            break;
+        case Value::number_float:
+            frame.kind = Kind::Float;
+            frame.data.WriteDouble(value.get<double>());
+            break;
+        case Value::null:
+            frame.kind = Kind::Null;
+            break;
+        default:
+            throw std::invalid_argument("Unsupported document field.");
+    }
+}
+
+nlohmann::json DecodeDocumentNode(const Node& node, size_t depth)
+{
+    Require(depth > 0u, "Document exceeds the binary archive depth limit.");
+    BinaryBufferReader input(node.data);
+    switch (node.kind)
+    {
+        case Kind::Object:
+        {
+            Frame frame;
+            frame.Decode(node);
+            auto result = nlohmann::json::object();
+            for (const auto& field : frame.fields)
+                result[field.layout.name] = DecodeDocumentNode(field.node, depth - 1u);
+            return result;
+        }
+        case Kind::Sequence:
+        {
+            Frame frame;
+            frame.Decode(node);
+            auto result = nlohmann::json::array();
+            for (size_t i = 0; i < frame.count; ++i)
+                result.push_back(DecodeDocumentNode(ReadNode(frame.elements, true), depth - 1u));
+            Require(frame.elements.IsComplete());
+            return result;
+        }
+        case Kind::String:
+            return std::string(node.data.begin(), node.data.end());
+        case Kind::Boolean:
+        {
+            bool value;
+            Require(input.ReadBool(value) && input.IsComplete());
+            return value;
+        }
+        case Kind::Signed:
+        {
+            int64_t value;
+            Require(input.ReadI64(value) && input.IsComplete());
+            return value;
+        }
+        case Kind::Unsigned:
+        {
+            uint64_t value;
+            Require(input.ReadU64(value) && input.IsComplete());
+            return value;
+        }
+        case Kind::Float:
+        {
+            double value;
+            Require(input.ReadDouble(value) && input.IsComplete());
+            return value;
+        }
+        case Kind::Null:
+            Require(node.data.empty());
+            return nullptr;
+        default:
+            throw std::invalid_argument("Unexpected binary document field.");
+    }
+}
+
 class BinaryTransfer final : public TransferBase
 {
 public:
@@ -370,6 +490,20 @@ public:
         for (const auto& field : m_stack.back().fields)
             names.push_back(field.layout.name);
         return names;
+    }
+
+    void TransferDocument(nlohmann::json& document) override
+    {
+        auto& frame = m_stack.back();
+        Require(frame.kind == Kind::Object && m_stack.size() <= m_maxDepth);
+        const auto depth = m_maxDepth - m_stack.size() + 1u;
+        if (Reading())
+            document = DecodeDocumentNode(frame.input, depth);
+        else
+        {
+            Require(document.is_object() && frame.fields.empty() && frame.data.bytes.empty());
+            EncodeDocumentNode(frame, document, depth);
+        }
     }
 
     void ReadRoot(meta::Variant& value) override { ReadCurrent(value); }

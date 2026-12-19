@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreDef.h"
+#include "JsonFwd.h"
 #include "Reflection/Variant.h"
 
 #include <array>
@@ -56,6 +57,10 @@ public:
     virtual bool HasField(std::string_view name) const = 0;
     virtual bool IsNullField(std::string_view name) const = 0;
     virtual std::vector<std::string> GetFieldNames() const = 0;
+    /// @brief Transfers a versioned value tree at the current object scope.
+    /// @param document Source fields on write or the restored fields on read.
+    virtual void TransferDocument(nlohmann::json& document) = 0;
+
     virtual void ReadRoot(meta::Variant& value) = 0;
     virtual void WriteRoot(const meta::Variant& value) = 0;
     virtual void ReadField(std::string_view name, meta::Variant& value) = 0;
@@ -90,6 +95,14 @@ public:
     void ValidateObjectFields(const meta::Variant& value) const;
     void ValidateObjectFields(const meta::Variant& value,
         std::initializer_list<std::string_view> additionalFields) const;
+
+    /// @brief Transfers a dynamically shaped object using the active archive encoding.
+    /// @param document An object with named fields, sequences and scalar values.
+    /// @note Use at the start of an object scope whose complete layout belongs to the asset.
+    void TransferDocument(nlohmann::json& document)
+    {
+        m_backend.TransferDocument(document);
+    }
 
     void TransferRoot(meta::Variant& value);
     void TransferRoot(const meta::Variant& value);

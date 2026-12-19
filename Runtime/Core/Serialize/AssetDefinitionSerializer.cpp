@@ -122,6 +122,22 @@ public:
         return names;
     }
 
+    void TransferDocument(nlohmann::json& document) override
+    {
+        if (m_mode == ArchiveMode::Read)
+        {
+            const auto* input = CurrentInput();
+            if (!input || !input->is_object())
+                throw std::invalid_argument("Expected an object document.");
+            document = *input;
+            return;
+        }
+        auto* output = CurrentOutput();
+        if (!document.is_object() || !output || !output->empty())
+            throw std::invalid_argument("Expected a fresh object scope for a document.");
+        *output = std::move(document);
+    }
+
     void ReadRoot(meta::Variant& value) override
     {
         RequireMode(ArchiveMode::Read);

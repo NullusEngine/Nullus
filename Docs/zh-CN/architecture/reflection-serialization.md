@@ -62,7 +62,7 @@ virtual void Transfer(Core::ObjectArchive& archive);
 | Animation（`.animclip`、`.animgraph`、`.blendspace`、`.bonemask`） | Animation 文档读取器与反射定义 | Clip、Graph、BoneMask 有专用 `Transfer`；编译器生成类型化 Animation Artifact | Animation Loader 消费；文件源仍可为 JSON，Artifact 路径复用类型 Codec |
 | Physics（`.physmat`、`.collisionmesh`、`.physshape`） | JSON AssetDefinition envelope 与几何/引用校验 | 专用 `Transfer` 与 Physics Cooker 生成平台相关 Artifact | Physics Loader 解码；反射字段和几何专用编码共用同一 Transfer 入口 |
 | UI（`.nxml`、`.nss`） | NXML / NSS Reader 解析原文；UI 资产 Transfer 保存规范化文本或类型化视觉树数据 | NXML 生成 `VisualTreeAsset` Artifact；NSS 使用样式表专用 Codec | UI Asset Loader 消费类型化结果；源语法仍由 Reader 负责 |
-| VFX（`.vfx`、`.vfxscript`、`.vfxemitter`） | VFX 当前源 Schema 由模块内 JSON Reader / Writer 处理 | `Transfer` 目前仍把 VFX 作者文档封装成 JSON 字符串；专用 VFX Compiler 生成 Artifact | VFX Loader 消费；这是尚未迁移成结构化 Archive 字段的 JSON 旁路 |
+| VFX（`.vfx`、`.vfxscript`、`.vfxemitter`） | 带版本号的系统、脚本和发射器文档 | `ObjectArchive::TransferDocument` 在 JSON、CBOR 和二进制归档中传递嵌套字段与数组。`GameRelease` 省略编辑器数据。 | VFX 编译器生成运行时程序。Player 打包时重映射生效的渲染器引用。 |
 | Model / Texture / Audio / Font / Shader（FBX、PNG、WAV、TTF、Shader 源文件等） | 各自的 Importer、预处理器或源格式 Reader | 专用 Compiler / Artifact Codec，按目标平台产生产物 | 类型化 Loader 构造运行时资源；原始大块数据不逐字段反射序列化 |
 | Script / Shader Function | 源代码或模块专用 Reader / 编译器 | 按 BuildOnly 或模块构建能力生成代码产物 | 不要求普通 Runtime Asset Loader |
 

@@ -7,6 +7,7 @@
 #include <Guid.h>
 #include <Json/json.hpp>
 #include <Serialize/AssetDefinitionSerializer.h>
+#include <Serialize/BinaryTransfer.h>
 #include <Serialize/Serializer.h>
 #include <VFX/Authoring/VfxLibrary.h>
 #include <VFXCompiler/VfxStackCompiler.h>
@@ -57,32 +58,55 @@ TEST(VfxLibrary, SourceKindIsResolvedByTheAuthoringSerializationBoundary)
     EXPECT_NE(error.find("Unknown VFX source asset kind"), std::string::npos);
 }
 
-TEST(VfxLibrary, VersionedSourceAssetsRejectGenericObjectArchiveTransfer)
+TEST(VfxLibrary, VersionedSourcesRoundTripAsArchiveFields)
 {
-    auto script = author::CreateScript(author::AssetKind::Module, "ArchiveBoundary");
-    auto emitter = author::CreateEmitterSource("ArchiveBoundary");
-    author::System system;
-    const std::array<const NLS::Core::Asset*, 3> assets {script.get(), emitter.get(), &system};
-
-    for (const auto format : {NLS::SerializationFormat::JsonText, NLS::SerializationFormat::Cbor})
+    auto script = author::CreateScript(author::AssetKind::Module, "ArchiveModule");
+    auto emitter = author::CreateEmitterSource("ArchiveEmitter");
+    auto system = author::CreateSystem("ArchiveSystem");
+    const auto verify = []<typename T>(const T& source, const std::string& authored, const char* sequence)
     {
-        for (const auto* asset : assets)
+        using namespace NLS;
+        for (const auto format : {SerializationFormat::JsonText, SerializationFormat::Cbor, SerializationFormat::Binary})
         {
-            ASSERT_NE(asset, nullptr);
+            SCOPED_TRACE(static_cast<int>(format));
             std::vector<uint8_t> bytes;
             std::string error;
-            EXPECT_FALSE(NLS::Core::AssetDefinitionSerializer::SerializeTransfer(
-                *asset, format, bytes, error));
-            EXPECT_TRUE(bytes.empty());
-            EXPECT_NE(error.find("versioned source codec"), std::string::npos);
+            ASSERT_TRUE(Core::AssetDefinitionSerializer::SerializeTransfer(source, format, bytes, error)) << error;
+            if (format == SerializationFormat::Binary)
+            {
+                const auto fields = Core::BinaryTransferLayout(bytes);
+                ASSERT_TRUE(fields);
+                EXPECT_TRUE(std::any_of(fields->begin(), fields->end(), [&](const auto& field)
+                                        { return field.name == sequence; }));
+            }
+            T restored;
+            ASSERT_TRUE(Core::AssetDefinitionSerializer::DeserializeTransfer(restored, format, bytes.data(), bytes.size(), error)) << error;
+            nlohmann::json result;
+            Core::AssetDefinitionSerializer::SerializeTransfer(restored, result);
+            EXPECT_EQ(result, nlohmann::json::parse(authored));
+            ASSERT_TRUE(result.at(sequence).is_array());
+            EXPECT_FALSE(result.at(sequence).empty());
         }
-    }
+    };
+    verify(*script, author::SerializeScript(*script, true), "versions");
+    verify(*emitter, author::SerializeEmitterSource(*emitter, true), "versions");
+    verify(*system, author::Serialize(*system, true), "emitters");
+}
 
-    // The source codec remains the supported persistence path for these types.
-    author::ScriptAsset restored;
+TEST(VfxLibrary, FailedBinaryReadPreservesExistingSystem)
+{
+    auto source = author::CreateSystem("Source");
+    auto destination = author::CreateSystem("Destination");
+    const auto original = author::Serialize(*destination, true);
+    std::vector<uint8_t> bytes;
     std::string error;
-    ASSERT_TRUE(author::DeserializeScript(author::SerializeScript(*script), restored, error)) << error;
-    EXPECT_EQ(author::SerializeScript(*script), author::SerializeScript(restored));
+    ASSERT_TRUE(NLS::Core::AssetDefinitionSerializer::SerializeTransfer(
+        *source, NLS::SerializationFormat::Binary, bytes, error))
+        << error;
+    ASSERT_GT(bytes.size(), 1u);
+    EXPECT_FALSE(NLS::Core::AssetDefinitionSerializer::DeserializeTransfer(
+        *destination, NLS::SerializationFormat::Binary, bytes.data(), bytes.size() - 1u, error));
+    EXPECT_EQ(author::Serialize(*destination, true), original);
 }
 
 TEST(VfxLibrary, InputMetadataRoundTripsAndIsValidated)

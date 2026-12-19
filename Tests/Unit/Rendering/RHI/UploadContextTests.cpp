@@ -1461,6 +1461,21 @@ TEST(UploadContextTests, DX12BackendUploadContextRecordsRealBackendWork)
     EXPECT_EQ(executor.GetDispatchedSequence(), initialSequence + 2u);
     EXPECT_EQ(executor.GetSubmitSequence(), initialSequence + 2u);
 
+    RHITextureDesc sampled;
+    sampled.extent = {4u, 4u, 1u};
+    sampled.format = TextureFormat::RGBA8;
+    sampled.usage = TextureUsageFlags::Sampled;
+    auto texture = device->CreateTexture(sampled);
+    ASSERT_NE(texture, nullptr);
+    RHITextureViewDesc viewDesc;
+    viewDesc.format = sampled.format;
+    auto view = device->CreateTextureView(texture, viewDesc);
+    ASSERT_NE(view, nullptr);
+    const auto handle = view->GetNativeShaderResourceView();
+    EXPECT_TRUE(handle.IsValid());
+    EXPECT_EQ(handle.handle, view->GetNativeShaderResourceView().handle);
+    EXPECT_EQ(handle.backend, BackendType::DX12);
+
     auto commandPool = device->CreateCommandPool(NLS::Render::QueueType::Graphics, "DX12UploadContextPool");
     ASSERT_NE(commandPool, nullptr);
     auto commandBuffer = commandPool->CreateCommandBuffer("DX12UploadContextCommands");

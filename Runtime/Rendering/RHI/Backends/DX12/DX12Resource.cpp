@@ -911,13 +911,14 @@ namespace NLS::Render
 				uploadDesc.dataSize = size;
 				uploadDesc.destinationOffset = 0u;
 				uploadDesc.debugName = desc.debugName;
-					return std::make_shared<NativeDX12Buffer>(
-						m_device,
-						nullptr,
-						nullptr,
-						desc,
-						uploadDesc);
-			}
+                auto buffer = std::make_shared<NativeDX12Buffer>(
+                    m_device,
+                    nullptr,
+                    nullptr,
+                    desc,
+                    uploadDesc);
+                return buffer->GetNativeBufferHandle().IsValid() ? buffer : nullptr;
+            }
 
 		private:
 			ID3D12Device* m_device = nullptr;
@@ -2118,22 +2119,6 @@ namespace NLS::Render
 			return;
 
 		const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), desc);
-		if (descriptors.hasSrv)
-		{
-			D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
-			srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			srvHeapDesc.NumDescriptors = 1;
-			srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-			if (FAILED(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&m_srvHeap))))
-				return;
-			SetDx12ObjectName(
-				m_srvHeap.Get(),
-				NLS::Render::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " SRVHeap");
-			m_srvHandle = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
-			device->CreateShaderResourceView(resource, &descriptors.srvDesc, m_srvHandle);
-			m_hasSrv = true;
-		}
-
 		if (descriptors.hasRtv)
 		{
 			D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
@@ -2239,19 +2224,36 @@ namespace NLS::Render
 	NLS::Render::NativeHandle NativeDX12TextureView::GetNativeShaderResourceView()
 	{
 #if defined(_WIN32)
-		if (!m_hasSrv || m_srvHeap == nullptr)
-			return {};
-		return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_srvHeap->GetGPUDescriptorHandleForHeapStart().ptr) };
+        const auto handle = GetGPUDescriptorHandle();
+        return handle.ptr ? NLS::Render::NativeHandle{NLS::Render::BackendType::DX12, reinterpret_cast<void*>(handle.ptr)} : NLS::Render::NativeHandle{};
 #else
-		return {};
+        return {};
 #endif
-	}
+    }
 
 #if defined(_WIN32)
-	D3D12_GPU_DESCRIPTOR_HANDLE NativeDX12TextureView::GetGPUDescriptorHandle() const
-	{
-		return m_hasSrv && m_srvHeap != nullptr ? m_srvHeap->GetGPUDescriptorHandleForHeapStart() : D3D12_GPU_DESCRIPTOR_HANDLE{};
-	}
+    D3D12_GPU_DESCRIPTOR_HANDLE NativeDX12TextureView::GetGPUDescriptorHandle() const
+    {
+        // Binding sets write directly into their shared heap. Only standalone handles need a private heap.
+        std::lock_guard lock(m_srvMutex);
+        if (m_srvHeap)
+            return m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        auto* resource = GetResource();
+        if (!m_device || !resource)
+            return {};
+        const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(m_texture->GetDesc(), m_desc);
+        if (!descriptors.hasSrv)
+            return {};
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.NumDescriptors = 1u;
+        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap))))
+            return {};
+        SetDx12ObjectName(m_srvHeap.Get(), NLS::Render::BuildDX12TextureViewDebugLabel(m_desc, m_texture->GetDebugName()) + " SRVHeap");
+        m_device->CreateShaderResourceView(resource, &descriptors.srvDesc, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+        return m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+    }
 
 	ID3D12Resource* NativeDX12TextureView::GetResource() const
 	{

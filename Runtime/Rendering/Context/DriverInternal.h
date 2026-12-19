@@ -2,6 +2,7 @@
 #include "UI/Rendering/UiDrawDataSnapshot.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <chrono>
@@ -37,6 +38,9 @@
 namespace NLS::Render
 {
     class RHIDevice;
+    class StagedTextureBatch;
+    class UploadContext;
+    struct UploadTextureRequest;
     class RHICompletionToken;
     class PipelineCache;
     struct DescriptorAllocatorStats;
@@ -263,10 +267,21 @@ namespace NLS::Render
             std::string diagnostic;
         };
 
+        /** @brief Private worker payload. The recording thread reads it only after task completion. */
+        struct TextureUploadWork
+        {
+            TextureRuntimeUploadRequest request;
+            std::shared_ptr<Render::RHITexture> texture;
+            std::shared_ptr<StagedTextureBatch> staged;
+            std::string diagnostic;
+        };
+
         struct PendingTextureRuntimeUpload
         {
             uint64_t requestId = 0u;
-            TextureRuntimeUploadRequest request;
+            size_t byteCount = 0u;
+            std::shared_ptr<TextureUploadWork> work;
+            NLS::Base::TaskCompletion preparation;
         };
 
         /** @brief Retains the texture until the recording frame's GPU fence retires. */
@@ -396,6 +411,9 @@ namespace NLS::Render
         mutable std::mutex pendingTextureRuntimeUploadMutex;
         uint64_t nextTextureRuntimeUploadRequestId = 1u;
         std::vector<PendingTextureRuntimeUpload> pendingTextureRuntimeUploads;
+        size_t recordingTextureBytes = 0u;
+        std::shared_ptr<Render::UploadContext> textureStagingContext;
+        std::array<NLS::Base::TaskSubmission, 2u> lastTexturePreparations;
         std::vector<RecordedTextureRuntimeUpload> recordedTextureRuntimeUploads;
         std::unordered_map<uint64_t, CompletedTextureRuntimeUpload> completedTextureRuntimeUploads;
         std::unordered_set<uint64_t> canceledTextureRuntimeUploadRequestIds;
@@ -664,6 +682,12 @@ namespace NLS::Render
         NLS_RENDER_API size_t RecordPendingMeshRuntimeUploads(
             DriverImpl& impl,
             bool createGpuResources = true);
+        /**
+         * @brief Builds upload descriptors for all mips in source order.
+         * @param work Source data and destination texture.
+         * @param uploads Descriptors referencing the source until staging completes.
+         */
+        void AppendTextureUploads(const DriverImpl::TextureUploadWork& work, std::vector<UploadTextureRequest>& uploads);
         NLS_RENDER_API size_t RecordPendingTextureRuntimeUploads(
             DriverImpl& impl,
             Render::RHIFrameContext& frameContext,

@@ -36,6 +36,7 @@
 #include "Rendering/RHI/Utils/PipelineCache/PipelineCache.h"
 #include "Rendering/RHI/Utils/ResourceStateTracker/ResourceStateTracker.h"
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
+#include "Rendering/RHI/Utils/UploadContext/TextureUploadStaging.h"
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 #include "Rendering/UI/RHIUiOverlayRenderer.h"
 
@@ -5547,6 +5548,24 @@ namespace NLS::Render
     }
     } // namespace
 
+    void Detail::AppendTextureUploads(const DriverImpl::TextureUploadWork& work, std::vector<UploadTextureRequest>& uploads)
+    {
+        uploads.reserve(uploads.size() + work.request.mips.size());
+        for (const auto& mip : work.request.mips)
+        {
+            Render::UploadTextureRequest upload;
+            upload.destination = work.texture;
+            upload.data = mip.pixels.data();
+            upload.dataSize = mip.pixels.size();
+            upload.mipLevel = mip.level;
+            upload.rowPitch = mip.rowPitch;
+            upload.slicePitch = mip.slicePitch;
+            upload.extent = {mip.width, mip.height, 1u};
+            upload.debugName = work.request.debugName;
+            uploads.push_back(std::move(upload));
+        }
+    }
+
     size_t Detail::RecordPendingTextureRuntimeUploads(
         DriverImpl& impl,
         Render::RHIFrameContext& frameContext,
@@ -5577,18 +5596,20 @@ namespace NLS::Render
             const auto count = (std::min)(queue.size(), TextureRuntimeUploadRequest::MaxBatchTextures);
             pendingUploads.reserve(count);
             size_t remaining = TextureRuntimeUploadRequest::MaxBatchBytes;
-            for (auto it = queue.begin(); it != queue.end() && pendingUploads.size() < count && remaining;)
+            const auto takeReady = [&](DriverImpl::PendingTextureRuntimeUpload& upload)
             {
-                const auto bytes = it->request.ByteSize();
-                if (!pendingUploads.empty() && bytes > remaining)
-                {
-                    ++it;
-                    continue;
-                }
-                remaining -= (std::min)(remaining, bytes);
-                pendingUploads.push_back(std::move(*it));
-                it = queue.erase(it);
-            }
+                if (pendingUploads.size() == count || !remaining || !upload.preparation.IsComplete())
+                    return false;
+                if (!pendingUploads.empty() && upload.byteCount > remaining)
+                    return false;
+                remaining -= (std::min)(remaining, upload.byteCount);
+                impl.recordingTextureBytes += upload.byteCount;
+                pendingUploads.push_back(std::move(upload));
+                return true;
+            };
+            std::erase_if(queue, takeReady);
+            if (pendingUploads.empty())
+                return 0u;
         }
 
         NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::RecordTextureUploads");
@@ -5596,74 +5617,59 @@ namespace NLS::Render
         batchRequest.completionFence = frameContext.frameFence;
         batchRequest.requireRecordedBackendWork = true;
         batchRequest.debugName = "TextureRuntimeUploadBatch";
-        std::vector<std::shared_ptr<Render::RHITexture>> batchTextures;
-        std::vector<uint64_t> batchRequestIds;
-        std::vector<size_t> batchByteCounts;
+        std::vector<DriverImpl::RecordedTextureRuntimeUpload> recorded;
+        recorded.reserve(pendingUploads.size());
+        size_t recordingBytes = 0u;
         for (auto& pending : pendingUploads)
         {
-            auto texture = impl.explicitDevice->CreateTexture(pending.request.desc);
-            if (texture == nullptr)
+            recordingBytes += pending.byteCount;
+            auto& work = *pending.work;
+            if (!pending.preparation.IsValid())
             {
-                DriverImpl::CompletedTextureRuntimeUpload failed;
-                failed.success = false;
-                failed.diagnostic = "failed to create runtime texture " + pending.request.debugName;
-                publishResult(pending.requestId, std::move(failed));
+                work.texture = impl.explicitDevice->CreateTexture(work.request.desc);
+                if (work.texture)
+                {
+                    AppendTextureUploads(work, batchRequest.textureUploads);
+                    continue;
+                }
+                work.diagnostic = "failed to create runtime texture " + work.request.debugName;
+            }
+            else if (pending.preparation.GetStatus() == NLS::Base::TaskStatus::Succeeded && work.staged && RecordStagedTextureBatch(*frameContext.uploadContext, commandBuffer, frameContext.frameFence, *work.staged))
+            {
+                recorded.push_back({pending.requestId, std::move(work.texture), frameContext.frameIndex, pending.byteCount});
                 continue;
             }
-
-            for (const auto& mip : pending.request.mips)
-            {
-                Render::UploadTextureRequest upload;
-                upload.destination = texture;
-                upload.data = mip.pixels.data();
-                upload.dataSize = mip.pixels.size();
-                upload.mipLevel = mip.level;
-                upload.rowPitch = mip.rowPitch;
-                upload.slicePitch = mip.slicePitch;
-                upload.extent = { mip.width, mip.height, 1u };
-                upload.debugName = pending.request.debugName;
-                batchRequest.textureUploads.push_back(std::move(upload));
-            }
-            batchRequestIds.push_back(pending.requestId);
-            batchByteCounts.push_back(pending.request.ByteSize());
-            batchTextures.push_back(std::move(texture));
+            DriverImpl::CompletedTextureRuntimeUpload failure;
+            failure.diagnostic = work.diagnostic.empty() ? "runtime texture preparation failed" : std::move(work.diagnostic);
+            publishResult(pending.requestId, std::move(failure));
         }
 
-        if (!batchRequestIds.empty())
+        if (!batchRequest.textureUploads.empty())
         {
-            const auto submission = frameContext.uploadContext->SubmitUploadBatch(
-                commandBuffer,
-                batchRequest);
-            if (!submission.accepted)
+            const auto submission = frameContext.uploadContext->SubmitUploadBatch(commandBuffer, batchRequest);
+            for (auto& pending : pendingUploads)
             {
-                const std::string diagnostic = submission.diagnostic.empty()
-                    ? "failed to record texture runtime upload batch"
-                    : submission.diagnostic;
-                for (const size_t requestId : batchRequestIds)
+                if (pending.preparation.IsValid() || !pending.work->texture)
+                    continue;
+                if (submission.accepted)
                 {
-                    DriverImpl::CompletedTextureRuntimeUpload failed;
-                    failed.success = false;
-                    failed.diagnostic = diagnostic;
-                    publishResult(requestId, std::move(failed));
+                    recorded.push_back({pending.requestId, std::move(pending.work->texture), frameContext.frameIndex, pending.byteCount});
+                    continue;
                 }
-            }
-            else
-            {
-                std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-                for (size_t index = 0u; index < batchRequestIds.size(); ++index)
-                {
-                    impl.recordedTextureRuntimeUploads.push_back({batchRequestIds[index],
-                                                                  std::move(batchTextures[index]),
-                                                                  frameContext.frameIndex,
-                                                                  batchByteCounts[index]});
-                }
-                impl.textureRuntimeUploadRecordedCount.fetch_add(
-                    batchRequestIds.size(),
-                    std::memory_order_relaxed);
+                DriverImpl::CompletedTextureRuntimeUpload failure;
+                failure.diagnostic = submission.diagnostic.empty() ? "failed to record texture runtime upload batch" : submission.diagnostic;
+                publishResult(pending.requestId, std::move(failure));
             }
         }
 
-        return batchRequestIds.size();
+        {
+            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
+            impl.recordingTextureBytes -= recordingBytes;
+            for (auto& item : recorded)
+                impl.recordedTextureRuntimeUploads.push_back(std::move(item));
+            impl.textureRuntimeUploadRecordedCount.fetch_add(recorded.size(), std::memory_order_relaxed);
+        }
+        return recorded.size();
     }
 
     namespace
@@ -5674,7 +5680,9 @@ namespace NLS::Render
             return;
         {
             std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-            if (impl.pendingTextureRuntimeUploads.empty())
+            const auto& queue = impl.pendingTextureRuntimeUploads;
+            if (std::none_of(queue.begin(), queue.end(), [](const auto& pending)
+                             { return pending.preparation.IsComplete(); }))
                 return;
         }
         auto resources = AcquireAuxiliaryCommandResources(impl, frame, kTextureUploadSlot, "RuntimeTextureUpload");

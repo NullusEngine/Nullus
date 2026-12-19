@@ -1,8 +1,10 @@
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
+#include "Rendering/RHI/Utils/UploadContext/TextureUploadStaging.h"
 
 #include <algorithm>
 #include <deque>
 #include <numeric>
+#include <mutex>
 #include <cstring>
 #include <vector>
 
@@ -71,11 +73,14 @@ namespace NLS::Render
             size_t end = 0;
         };
 
+        class BackendUploadContext;
+
         struct RetiredStagingResource
         {
             uint64_t frameIndex = 0u;
             std::shared_ptr<RHIBuffer> buffer;
             std::shared_ptr<RHIFence> fence;
+            std::shared_ptr<BackendUploadContext> stagingOwner;
         };
 
         struct PreparedBufferUpload
@@ -362,6 +367,7 @@ namespace NLS::Render
                 return {};
             }
 
+        public:
             static std::string ValidateUploadTextureRequest(const UploadTextureRequest& request)
             {
                 if (request.destination == nullptr || request.data == nullptr || request.dataSize == 0)
@@ -379,6 +385,7 @@ namespace NLS::Render
                 return {};
             }
 
+        private:
             static std::shared_ptr<RHICompletionToken> BuildImmediateToken(bool accepted, const std::string& diagnostic)
             {
                 return std::make_shared<CompletedUploadToken>(RHICompletionStatus{
@@ -398,9 +405,10 @@ namespace NLS::Render
         class BackendUploadContext final : public UploadContext
         {
         public:
-            BackendUploadContext(std::shared_ptr<UploadBackend> backend, size_t ringCapacity)
+            BackendUploadContext(std::shared_ptr<UploadBackend> backend, size_t ringCapacity, size_t cacheLimit = 48u * 1024u * 1024u)
                 : m_backend(std::move(backend))
                 , m_validationContext(CreateDefaultUploadContext(ringCapacity))
+                , m_cacheLimit(cacheLimit)
             {
             }
 
@@ -459,28 +467,13 @@ namespace NLS::Render
 
                 std::vector<PreparedTextureUpload> preparedTextureUploads;
                 preparedTextureUploads.reserve(request.textureUploads.size());
-                std::vector<uint8_t> packed;
-                size_t groupStart = 0u;
-                for (const auto& texture : request.textureUploads)
-                {
-                    if (!PrepareTextureUpload(texture, request.debugName, submission, preparedTextureUploads, packed, groupStart))
-                        return submission;
-                }
-                if (!StageTextureGroup(request.debugName, groupStart, submission, preparedTextureUploads, packed))
+                if (!PrepareTextureUploads(request.textureUploads, request.debugName, submission, preparedTextureUploads))
                     return submission;
 
                 for (auto& preparedUpload : preparedBufferUploads)
                     RecordBufferUpload(commandBuffer, preparedUpload);
 
-                for (size_t index = 0; index < preparedTextureUploads.size(); ++index)
-                {
-                    auto& upload = preparedTextureUploads[index];
-                    const bool first = index == 0u || !ContinuesMipChain(preparedTextureUploads[index - 1u], upload);
-                    const bool last = index + 1u == preparedTextureUploads.size() || !ContinuesMipChain(upload, preparedTextureUploads[index + 1u]);
-                    RecordTextureUpload(commandBuffer, upload, first, last);
-                    if (index + 1u == preparedTextureUploads.size() || preparedTextureUploads[index + 1u].staging != upload.staging)
-                        RetireStagingBuffer(std::move(upload.staging), request.completionFence);
-                }
+                RecordTextureUploads(commandBuffer, request.completionFence, preparedTextureUploads);
 
                 submission.diagnostic = "UploadBatch " + request.debugName + " recorded backend upload work";
                 submission.completion = BuildCompletionToken(request, submission.diagnostic);
@@ -534,10 +527,44 @@ namespace NLS::Render
                         return retired.frameIndex <= safeFrameIndex;
                     if (retired.frameIndex > completedFrameIndex || !retired.fence->IsSignaled())
                         return false;
-                    CacheCompletedTextureStaging(std::move(retired.buffer));
+                    auto* owner = retired.stagingOwner ? retired.stagingOwner.get() : this;
+                    owner->CacheCompletedTextureStaging(std::move(retired.buffer));
                     return true;
                 };
                 std::erase_if(m_retiredStagingBuffers, retire);
+            }
+
+            bool PrepareTextureUploads(
+                const std::vector<UploadTextureRequest>& requests,
+                const std::string& name,
+                UploadBatchSubmission& submission,
+                std::vector<PreparedTextureUpload>& preparedTextureUploads)
+            {
+                std::vector<uint8_t> packed;
+                size_t groupStart = 0u;
+                for (const auto& texture : requests)
+                {
+                    if (!PrepareTextureUpload(texture, name, submission, preparedTextureUploads, packed, groupStart))
+                        return false;
+                }
+                return StageTextureGroup(name, groupStart, submission, preparedTextureUploads, packed);
+            }
+
+            void RecordTextureUploads(
+                RHICommandBuffer& commandBuffer,
+                const std::shared_ptr<RHIFence>& fence,
+                std::vector<PreparedTextureUpload>& preparedTextureUploads,
+                const std::shared_ptr<BackendUploadContext>& stagingOwner = {})
+            {
+                for (size_t index = 0; index < preparedTextureUploads.size(); ++index)
+                {
+                    auto& upload = preparedTextureUploads[index];
+                    const bool first = index == 0u || !ContinuesMipChain(preparedTextureUploads[index - 1u], upload);
+                    const bool last = index + 1u == preparedTextureUploads.size() || !ContinuesMipChain(upload, preparedTextureUploads[index + 1u]);
+                    RecordTextureUpload(commandBuffer, upload, first, last);
+                    if (index + 1u == preparedTextureUploads.size() || preparedTextureUploads[index + 1u].staging != upload.staging)
+                        RetireStagingBuffer(std::move(upload.staging), fence, stagingOwner);
+                }
             }
 
         private:
@@ -653,17 +680,18 @@ namespace NLS::Render
 
             void CacheCompletedTextureStaging(std::shared_ptr<RHIBuffer> buffer)
             {
-                constexpr size_t maxCachedBytes = 48u * 1024u * 1024u;
+                std::lock_guard lock(m_cacheMutex);
                 constexpr size_t maxCachedBuffers = 64u;
                 const auto& desc = buffer->GetDesc();
-                if (desc.memoryUsage != MemoryUsage::CPUToGPU || desc.usage != BufferUsageFlags::CopySrc || desc.size == 0u || desc.size > maxCachedBytes - m_cachedBytes || m_completedStaging.size() >= maxCachedBuffers)
+                if (desc.memoryUsage != MemoryUsage::CPUToGPU || desc.usage != BufferUsageFlags::CopySrc || desc.size == 0u || desc.size > m_cacheLimit - m_cachedBytes || m_completedStaging.size() >= maxCachedBuffers)
                     return;
                 m_cachedBytes += desc.size;
                 m_completedStaging.push_back(std::move(buffer));
             }
 
-            std::shared_ptr<RHIBuffer> ReuseCompletedTextureStaging(const void* data, size_t bytes)
+            std::shared_ptr<RHIBuffer> TakeCompletedTextureStaging(size_t bytes)
             {
+                std::lock_guard lock(m_cacheMutex);
                 // Command buffers may retain a resource beyond its GPU fence until reset.
                 auto best = m_completedStaging.end();
                 for (auto it = m_completedStaging.begin(); it != m_completedStaging.end(); ++it)
@@ -679,6 +707,14 @@ namespace NLS::Render
                 auto staging = std::move(*best);
                 m_completedStaging.erase(best);
                 m_cachedBytes -= staging->GetDesc().size;
+                return staging;
+            }
+
+            std::shared_ptr<RHIBuffer> ReuseCompletedTextureStaging(const void* data, size_t bytes)
+            {
+                auto staging = TakeCompletedTextureStaging(bytes);
+                if (!staging)
+                    return {};
                 RHIBufferUploadDesc update;
                 update.data = data;
                 update.dataSize = bytes;
@@ -784,22 +820,89 @@ namespace NLS::Render
                 return false;
             }
 
-            void RetireStagingBuffer(std::shared_ptr<RHIBuffer> buffer, std::shared_ptr<RHIFence> fence = {})
+            void RetireStagingBuffer(
+                std::shared_ptr<RHIBuffer> buffer,
+                std::shared_ptr<RHIFence> fence = {},
+                const std::shared_ptr<BackendUploadContext>& owner = {})
             {
                 if (buffer == nullptr)
                     return;
-                m_retiredStagingBuffers.push_back({m_currentFrameIndex, std::move(buffer), std::move(fence)});
+                m_retiredStagingBuffers.push_back({m_currentFrameIndex, std::move(buffer), std::move(fence), owner.get() == this ? nullptr : owner});
             }
 
         private:
             std::shared_ptr<UploadBackend> m_backend;
             std::shared_ptr<UploadContext> m_validationContext;
             std::deque<RetiredStagingResource> m_retiredStagingBuffers;
+            const size_t m_cacheLimit;
+            std::mutex m_cacheMutex;
             std::vector<std::shared_ptr<RHIBuffer>> m_completedStaging;
             size_t m_cachedBytes = 0u;
             uint64_t m_currentFrameIndex = 0u;
         };
-    }
+        } // namespace
+
+        class StagedTextureBatch
+        {
+        public:
+            std::shared_ptr<BackendUploadContext> owner;
+            std::vector<UploadTextureRequest> requests;
+            std::vector<PreparedTextureUpload> uploads;
+        };
+
+        std::shared_ptr<UploadContext> CreateTextureStagingContext(std::shared_ptr<UploadBackend> backend)
+        {
+            if (!backend)
+                return {};
+            return std::make_shared<BackendUploadContext>(std::move(backend), 0u, 128u * 1024u * 1024u);
+        }
+
+        std::shared_ptr<StagedTextureBatch> StageTextureBatch(
+            const std::shared_ptr<UploadContext>& context,
+            std::vector<UploadTextureRequest> requests,
+            std::string& error)
+        {
+            auto backend = std::dynamic_pointer_cast<BackendUploadContext>(context);
+            if (!backend || requests.empty())
+            {
+                error = "Texture staging requires a backend and at least one mip";
+                return {};
+            }
+            for (const auto& request : requests)
+            {
+                error = DefaultUploadContext::ValidateUploadTextureRequest(request);
+                if (!error.empty())
+                    return {};
+            }
+
+            auto batch = std::make_shared<StagedTextureBatch>();
+            batch->owner = backend;
+            batch->requests = std::move(requests);
+            batch->uploads.reserve(batch->requests.size());
+            UploadBatchSubmission submission;
+            if (!backend->PrepareTextureUploads(batch->requests, "TextureRuntimeUploadBatch", submission, batch->uploads))
+            {
+                error = std::move(submission.diagnostic);
+                return {};
+            }
+            for (auto& request : batch->requests)
+                request.data = nullptr;
+            return batch;
+        }
+
+        bool RecordStagedTextureBatch(
+            UploadContext& context,
+            RHICommandBuffer& commands,
+            const std::shared_ptr<RHIFence>& fence,
+            StagedTextureBatch& batch)
+        {
+            auto* backend = dynamic_cast<BackendUploadContext*>(&context);
+            if (!backend || !fence || batch.uploads.empty())
+                return false;
+            backend->RecordTextureUploads(commands, fence, batch.uploads, batch.owner);
+            batch.uploads.clear();
+            return true;
+        }
 
     std::shared_ptr<UploadContext> CreateDefaultUploadContext(size_t ringCapacity)
     {

@@ -37,6 +37,7 @@
 #include "Rendering/RHI/Utils/PipelineCache/PipelineCache.h"
 #include "Rendering/RHI/Utils/ResourceStateTracker/ResourceStateTracker.h"
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
+#include "Rendering/RHI/Utils/UploadContext/TextureUploadStaging.h"
 #include "Rendering/FrameGraph/ExternalResourceBridge.h"
 #include "Rendering/Context/FrameDebugCapture.h"
 #include "Rendering/Context/RhiCommandListRecorder.h"
@@ -2602,6 +2603,35 @@ namespace
             return false;
         }
 
+        {
+            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
+            impl.textureStagingContext.reset();
+            impl.lastTexturePreparations = {};
+            const auto invalidate = [&](const DriverImpl::PendingTextureRuntimeUpload& pending)
+            {
+                if (!pending.preparation.IsValid())
+                    return false;
+                impl.completedTextureRuntimeUploads[pending.requestId] = {};
+                return true;
+            };
+            std::erase_if(impl.pendingTextureRuntimeUploads, invalidate);
+            for (const auto& recorded : impl.recordedTextureRuntimeUploads)
+            {
+                if (impl.canceledTextureRuntimeUploadRequestIds.erase(recorded.requestId))
+                    impl.textureRuntimeUploadCanceledCount.fetch_add(1u, std::memory_order_relaxed);
+                else
+                    impl.completedTextureRuntimeUploads[recorded.requestId] = {};
+            }
+            impl.recordedTextureRuntimeUploads.clear();
+            for (auto& [_, result] : impl.completedTextureRuntimeUploads)
+            {
+                result.texture.reset();
+                result.success = false;
+                if (result.diagnostic.empty())
+                    result.diagnostic = "Runtime texture upload invalidated by device replacement";
+            }
+        }
+
         // A recorded UI upload owns resources and a completion token from the
         // device being replaced.  Dropping it silently would leave the editor
         // waiting forever for the old request id.  Convert those requests to
@@ -4454,6 +4484,48 @@ DriverResourceAccess::GetMeshRuntimeUploadDiagnostics(const Driver& driver)
     return diagnostics;
 }
 
+namespace
+{
+void ScheduleTexturePreparation(DriverImpl& impl, DriverImpl::PendingTextureRuntimeUpload& pending)
+{
+    const auto device = impl.explicitDevice;
+    if (!device || !impl.taskGraph || !impl.taskGraph->IsStarted() || !impl.taskGraph->GetWorkerCount())
+        return;
+    if (!impl.textureStagingContext)
+        impl.textureStagingContext = CreateTextureStagingContext(device->CreateUploadBackend());
+    if (!impl.textureStagingContext)
+        return;
+
+    NLS::Base::TaskDesc task;
+    task.debugName = "PrepareTextureRuntimeUpload";
+    task.function = [device, context = impl.textureStagingContext, weakWork = std::weak_ptr(pending.work)]
+    {
+        auto work = weakWork.lock();
+        if (!work)
+            return;
+        NLS_PROFILE_NAMED_SCOPE("TextureRuntimeUpload::Prepare");
+        work->texture = device->CreateTexture(work->request.desc);
+        if (work->texture)
+        {
+            std::vector<UploadTextureRequest> uploads;
+            Detail::AppendTextureUploads(*work, uploads);
+            work->staged = StageTextureBatch(context, std::move(uploads), work->diagnostic);
+        }
+        else
+            work->diagnostic = "failed to create runtime texture " + work->request.debugName;
+        work->request.mips.clear();
+    };
+
+    // Serialize native allocations by size so an oversized texture cannot block smaller requests.
+    const bool oversized = pending.byteCount > TextureRuntimeUploadRequest::MaxBatchBytes;
+    auto& previous = impl.lastTexturePreparations[oversized ? 1u : 0u];
+    if (previous.completion.IsValid() && !previous.completion.IsComplete())
+        task.prerequisites.push_back(previous.handle);
+    previous = impl.taskGraph->SubmitTracked(std::move(task));
+    pending.preparation = previous.completion;
+}
+} // namespace
+
 uint64_t DriverResourceAccess::RequestTextureRuntimeUpload(
     Driver& driver,
     TextureRuntimeUploadRequest request)
@@ -4466,13 +4538,23 @@ uint64_t DriverResourceAccess::RequestTextureRuntimeUpload(
         return 0u;
     }
 
-    std::lock_guard lock(driver.m_impl->pendingTextureRuntimeUploadMutex);
-    const uint64_t requestId = driver.m_impl->nextTextureRuntimeUploadRequestId++;
-    if (driver.m_impl->nextTextureRuntimeUploadRequestId == 0u)
-        driver.m_impl->nextTextureRuntimeUploadRequestId = 1u;
-    driver.m_impl->pendingTextureRuntimeUploads.push_back({ requestId, std::move(request) });
-    driver.m_impl->textureRuntimeUploadRequestedCount.fetch_add(1u, std::memory_order_relaxed);
-    Detail::NotifyThreadedWorkers(*driver.m_impl);
+    auto& impl = *driver.m_impl;
+    DriverImpl::PendingTextureRuntimeUpload pending;
+    pending.byteCount = request.ByteSize();
+    pending.work = std::make_shared<DriverImpl::TextureUploadWork>();
+    pending.work->request = std::move(request);
+    uint64_t requestId;
+    {
+        std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
+        requestId = impl.nextTextureRuntimeUploadRequestId++;
+        if (impl.nextTextureRuntimeUploadRequestId == 0u)
+            impl.nextTextureRuntimeUploadRequestId = 1u;
+        pending.requestId = requestId;
+        ScheduleTexturePreparation(impl, pending);
+        impl.pendingTextureRuntimeUploads.push_back(std::move(pending));
+        impl.textureRuntimeUploadRequestedCount.fetch_add(1u, std::memory_order_relaxed);
+    }
+    Detail::NotifyThreadedWorkers(impl);
     return requestId;
 }
 
@@ -4538,8 +4620,9 @@ DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(const Driver& driver)
     std::lock_guard lock(driver.m_impl->pendingTextureRuntimeUploadMutex);
     diagnostics.pendingRequestCount = driver.m_impl->pendingTextureRuntimeUploads.size();
     diagnostics.completedResultCount = driver.m_impl->completedTextureRuntimeUploads.size();
+    diagnostics.pendingStagingBytes = driver.m_impl->recordingTextureBytes;
     for (const auto& upload : driver.m_impl->pendingTextureRuntimeUploads)
-        diagnostics.pendingStagingBytes += upload.request.ByteSize();
+        diagnostics.pendingStagingBytes += upload.byteCount;
     for (const auto& upload : driver.m_impl->recordedTextureRuntimeUploads)
         diagnostics.pendingStagingBytes += upload.byteCount;
     diagnostics.requestedCount = driver.m_impl->textureRuntimeUploadRequestedCount.load(std::memory_order_relaxed);

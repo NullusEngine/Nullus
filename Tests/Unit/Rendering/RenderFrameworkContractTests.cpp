@@ -324,7 +324,11 @@ namespace
             const std::shared_ptr<NLS::Render::RHIBuffer>&,
             const std::shared_ptr<NLS::Render::RHIBuffer>&,
             const NLS::Render::RHIBufferCopyRegion&) override {}
-        void CopyBufferToTexture(const NLS::Render::RHIBufferToTextureCopyDesc&) override {}
+        void CopyBufferToTexture(const NLS::Render::RHIBufferToTextureCopyDesc& copy) override
+        {
+            textureCopies.push_back(copy);
+        }
+        std::vector<NLS::Render::RHIBufferToTextureCopyDesc> textureCopies;
         void CopyTexture(const NLS::Render::RHITextureCopyDesc&) override {}
         void Barrier(const NLS::Render::RHIBarrierDesc& barrierDesc) override
         {
@@ -597,6 +601,26 @@ namespace
         NLS::Render::SwapchainDesc m_desc {};
     };
 
+    class ContractTextureStaging final : public NLS::Render::UploadBackend
+    {
+    public:
+        uint32_t TextureRowAlignment() const override { return 256u; }
+        uint32_t TextureSliceAlignment() const override { return 512u; }
+        std::shared_ptr<NLS::Render::RHIBuffer> CreateStagingBuffer(
+            const void* data, size_t size, std::string) override
+        {
+            const auto* begin = static_cast<const uint8_t*>(data);
+            bytes.assign(begin, begin + size);
+            NLS::Render::RHIBufferDesc desc;
+            desc.size = size;
+            desc.usage = NLS::Render::BufferUsageFlags::CopySrc;
+            desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
+            return std::make_shared<ContractBuffer>(desc);
+        }
+
+        std::vector<uint8_t> bytes;
+    };
+
     class ContractDevice final : public NLS::Render::RHIDevice
     {
     public:
@@ -620,6 +644,8 @@ namespace
             m_capabilities.supportsPipelineStateCache = true;
         }
 
+        std::shared_ptr<ContractTextureStaging> staging;
+        std::shared_ptr<NLS::Render::UploadBackend> CreateUploadBackend() override { return staging; }
         std::string_view GetDebugName() const override { return "ContractDevice"; }
         const std::shared_ptr<NLS::Render::RHIAdapter>& GetAdapter() const override { return m_adapter; }
         const NLS::Render::RHIDeviceCapabilities& GetCapabilities() const override { return m_capabilities; }
@@ -1764,6 +1790,148 @@ NLS::Render::TextureRuntimeUploadRequest MakeQueuedTexture()
 }
 } // namespace
 
+TEST(RenderFrameworkContractTests, PreparedTextureMipsTransferToTheSubmittingFrameAndReuseAfterReset)
+{
+    using namespace NLS::Render;
+    NLS::Base::TaskGraph graph({1u, true, true});
+    ASSERT_TRUE(graph.Start());
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    auto device = std::make_shared<ContractDevice>();
+    device->staging = std::make_shared<ContractTextureStaging>();
+    impl->explicitDevice = device;
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    frame.uploadContext = CreateBackendUploadContext(device->staging);
+    auto fence = std::make_shared<ContractFence>();
+    frame.frameFence = fence;
+    frame.frameIndex = 42u;
+    frame.uploadContext->BeginFrame(frame.frameIndex);
+    auto* slot = impl->frameResourceSlots->AcquireSlot(0u);
+    ASSERT_NE(slot, nullptr);
+    auto request = MakeQueuedTexture();
+    request.desc.extent = {2u, 2u, 1u};
+    request.desc.mipLevels = 2u;
+    request.mips.front().level = 1u;
+    request.mips.insert(request.mips.begin(), TextureRuntimeUploadMip{0u, 2u, 2u, 8u, 16u, {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}});
+    auto* saved = impl->taskGraph;
+    impl->taskGraph = &graph;
+    const auto id = DriverResourceAccess::RequestTextureRuntimeUpload(driver, std::move(request));
+    impl->taskGraph = saved;
+    const auto& pixels = device->staging->bytes;
+    ASSERT_EQ(pixels.size(), 1024u);
+    EXPECT_EQ(pixels[0], 1u);
+    EXPECT_EQ(pixels[256], 9u);
+    EXPECT_EQ(pixels[512], 20u);
+    EXPECT_EQ(pixels[515], 255u);
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingStagingBytes, 20u);
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), 1u);
+    ASSERT_EQ(commands.textureCopies.size(), 2u);
+    EXPECT_EQ(commands.textureCopies[1].bufferOffset, 512u);
+    EXPECT_EQ(commands.textureCopies[1].source, commands.textureCopies[0].source);
+    std::weak_ptr<RHIBuffer> first = commands.textureCopies[0].source;
+    auto texture = commands.textureCopies[0].destination;
+    slot->retirementPending = true;
+    impl->frameResourceSlots->RetireSlot(0u, fence);
+    EXPECT_FALSE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
+    EXPECT_FALSE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, id).ready);
+    fence->signaled = true;
+    EXPECT_TRUE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
+    EXPECT_EQ(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, id).texture, texture);
+    commands.textureCopies.clear();
+    impl->taskGraph = &graph;
+    const auto nextId = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    impl->taskGraph = saved;
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), 1u);
+    ASSERT_EQ(commands.textureCopies.size(), 1u);
+    EXPECT_EQ(first.lock(), commands.textureCopies.front().source);
+    EXPECT_EQ(fence->waitCalls, 0u);
+    DriverResourceAccess::CancelTextureRuntimeUpload(driver, nextId);
+}
+
+TEST(RenderFrameworkContractTests, TexturePreparationCanBeBypassedAndCanceledWithoutWaitingForAWorker)
+{
+    using namespace NLS::Render;
+    using namespace NLS::Base;
+    TaskGraph graph({1u, false, true});
+    ASSERT_TRUE(graph.Start());
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    auto device = std::make_shared<ContractDevice>();
+    device->staging = std::make_shared<ContractTextureStaging>();
+    impl->explicitDevice = device;
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    frame.uploadContext = CreateBackendUploadContext(device->staging);
+    frame.frameFence = std::make_shared<ContractFence>();
+    TaskDesc gate;
+    gate.targetThread = NamedThread::Game;
+    gate.function = [] {};
+    impl->lastTexturePreparations[0] = graph.SubmitTracked(std::move(gate));
+    auto* saved = impl->taskGraph;
+    impl->taskGraph = &graph;
+    const auto blocked = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    impl->taskGraph = nullptr;
+    const auto ready = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    impl->taskGraph = saved;
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), 1u);
+    ASSERT_EQ(impl->recordedTextureRuntimeUploads.size(), 1u);
+    EXPECT_EQ(impl->recordedTextureRuntimeUploads.front().requestId, ready);
+    ASSERT_EQ(impl->pendingTextureRuntimeUploads.size(), 1u);
+    auto completion = impl->pendingTextureRuntimeUploads.front().preparation;
+    EXPECT_FALSE(completion.IsComplete());
+    DriverResourceAccess::CancelTextureRuntimeUpload(driver, blocked);
+    device->staging->bytes.clear();
+    ASSERT_TRUE(graph.RegisterCurrentThread(NamedThread::Game));
+    graph.Pump(NamedThread::Game);
+    EXPECT_EQ(completion.Wait(), TaskStatus::Succeeded);
+    EXPECT_TRUE(device->staging->bytes.empty());
+    EXPECT_FALSE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, blocked).ready);
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).canceledCount, 1u);
+}
+
+TEST(RenderFrameworkContractTests, TextureStagingFailureAndDeviceReplacementCannotPublishStaleMips)
+{
+    using namespace NLS::Render;
+    NLS::Base::TaskGraph graph({1u, true, true});
+    ASSERT_TRUE(graph.Start());
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    auto device = std::make_shared<ContractDevice>();
+    device->staging = std::make_shared<ContractTextureStaging>();
+    impl->explicitDevice = device;
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    frame.uploadContext = CreateBackendUploadContext(device->staging);
+    frame.frameFence = std::make_shared<ContractFence>();
+    auto invalid = MakeQueuedTexture();
+    invalid.mips.front().pixels.pop_back();
+    auto* saved = impl->taskGraph;
+    impl->taskGraph = &graph;
+    const auto failed = DriverResourceAccess::RequestTextureRuntimeUpload(driver, std::move(invalid));
+    impl->taskGraph = saved;
+    ContractCommandBuffer commands;
+    EXPECT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), 0u);
+    const auto result = DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, failed);
+    EXPECT_TRUE(result.ready);
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.diagnostic.find("data"), std::string::npos);
+    EXPECT_TRUE(commands.textureCopies.empty());
+    EXPECT_TRUE(device->staging->bytes.empty());
+    impl->taskGraph = &graph;
+    const auto old = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    impl->taskGraph = saved;
+    EXPECT_FALSE(device->staging->bytes.empty());
+    DriverTestAccess::SetExplicitDevice(driver, std::make_shared<ContractDevice>());
+    const auto replaced = DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, old);
+    EXPECT_TRUE(replaced.ready);
+    EXPECT_FALSE(replaced.success);
+    EXPECT_NE(replaced.diagnostic.find("replacement"), std::string::npos);
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingStagingBytes, 0u);
+}
+
 TEST(RenderFrameworkContractTests, OffscreenGraphicsFrameSubmitsTexturesWithoutAnOverlay)
 {
     using namespace NLS::Render;
@@ -1902,7 +2070,9 @@ TEST(RenderFrameworkContractTests, TextureBatchLeavesOverflowCancelableDuringRec
         ids.push_back(DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture()));
     context->onSubmitTexture = [&]
     {
-        EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingRequestCount, 2u);
+        const auto duringRecording = DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver);
+        EXPECT_EQ(duringRecording.pendingRequestCount, 2u);
+        EXPECT_EQ(duringRecording.pendingStagingBytes, ids.size() * 4u);
         DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids.front());
         DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids.back());
     };

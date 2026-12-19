@@ -149,16 +149,15 @@ namespace NLS::Render
 		std::shared_ptr<NLS::Render::RHITexture> m_texture;
 		NLS::Render::RHITextureViewDesc m_desc{};
 #if defined(_WIN32)
-		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_srvHeap;
-		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
+        mutable std::mutex m_srvMutex;
+        mutable Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_srvHeap;
+        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_dsvHeap;
 		std::mutex m_readOnlyDepthStencilDsvMutex;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_readOnlyDepthStencilDsvHeap;
-		D3D12_CPU_DESCRIPTOR_HANDLE m_srvHandle = {};
 		D3D12_CPU_DESCRIPTOR_HANDLE m_rtvHandle = {};
 		D3D12_CPU_DESCRIPTOR_HANDLE m_dsvHandle = {};
 		D3D12_CPU_DESCRIPTOR_HANDLE m_readOnlyDepthStencilDsvHandle = {};
-		bool m_hasSrv = false;
 #endif
 	};
 

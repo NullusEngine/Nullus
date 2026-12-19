@@ -475,47 +475,36 @@ std::shared_ptr<MaterialAsset> DeserializeMaterialAsset(std::string_view payload
             first != std::string_view::npos && payload[first] == '{')
         {
             AssemblyRender::Initialize();
-            const auto document = Json::parse(payload);
-            meta::Variant target(asset, meta::variant_policy::NoCopy {});
-            if (document.value("format", std::string{}) == "Nullus.AssetDefinition")
+            Core::AssetDefinitionReadOptions options{Core::MakeAssetTypeId("material"), {}, "material", MaterialAsset::DefinitionSchemaVersion};
+            options.minimumSchemaVersion = 1u;
+            options.allowLegacyValue = true;
+            Core::AssetId identity;
+            Json value;
+            std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
+            if (!Core::AssetDefinitionSerializer::ReadDocument(payload, options, value, diagnostics, &identity))
+                throw std::invalid_argument(diagnostics.empty() ? "Invalid material definition" : diagnostics.front().message);
+
+            if (identity.IsValid() && value.is_object() && value.contains("serializedPayload"))
             {
-                const auto schemaVersion = document.value("schemaVersion", 0u);
-                if (schemaVersion == 0u || schemaVersion > MaterialAsset::DefinitionSchemaVersion)
-                    throw std::invalid_argument("Unsupported material definition schema version");
-                const auto expectedTypeId = Core::MakeAssetTypeId("material");
-                if (!document.contains("assetTypeId") ||
-                    document.at("assetTypeId").get<std::string>() != expectedTypeId.value)
-                    throw std::invalid_argument("AssetTypeId does not match material definition");
-                const auto& value = document.at("value");
-                if (value.is_object() && value.contains("serializedPayload"))
-                {
-                    if (!value.at("serializedPayload").is_string())
-                        throw std::invalid_argument("Legacy material payload must be text.");
-                    auto legacy = DeserializeMaterialAsset(value.at("serializedPayload").get<std::string>(), error);
-                    if (!legacy)
-                        throw std::invalid_argument(error);
-                    AssignMaterialState(asset, std::move(*legacy));
-                }
-                else
-                {
-                    std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
-                    const Core::AssetDefinitionReadOptions options {
-                        Core::MakeAssetTypeId("material"), {}, "material", schemaVersion};
-                    if (!Core::AssetDefinitionSerializer::Deserialize(target, payload, options, diagnostics))
-                        throw std::invalid_argument(diagnostics.empty() ? "Invalid material definition" : diagnostics.front().message);
-                }
-                const auto envelopeId = Guid::TryParse(document.at("assetId").get<std::string>());
-                const auto embeddedId = Guid::TryParse(asset.identity.guid);
-                if (embeddedId && envelopeId && *embeddedId != *envelopeId)
-                    throw std::invalid_argument("Material definition identity does not match its envelope");
-                asset.identity.guid = document.at("assetId").get<std::string>();
+                if (!value.at("serializedPayload").is_string())
+                    throw std::invalid_argument("Legacy material payload must be text.");
+                auto legacy = DeserializeMaterialAsset(value.at("serializedPayload").get_ref<const std::string&>(), error);
+                if (!legacy)
+                    throw std::invalid_argument(error);
+                AssignMaterialState(asset, std::move(*legacy));
             }
             else
             {
-                Core::AssetDefinitionSerializer::DeserializeValue(target, document);
+                meta::Variant target(asset, meta::variant_policy::NoCopy{});
+                Core::AssetDefinitionSerializer::DeserializeValue(target, value);
             }
-            error.clear();
-            return instance;
+            if (identity.IsValid())
+            {
+                const auto embeddedId = Guid::TryParse(asset.identity.guid);
+                if (embeddedId && *embeddedId != identity.GetGuid())
+                    throw std::invalid_argument("Material definition identity does not match its envelope");
+                asset.identity.guid = identity.ToString();
+            }
         }
         std::istringstream stream{std::string(payload)};
         std::string line;
@@ -820,23 +809,8 @@ bool DecodeMaterialArtifact(
     std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
     try
     {
-        bool decoded = false;
-        for (const auto version : {MaterialAsset::DefinitionSchemaVersion, 2u})
-        {
-            diagnostics.clear();
-            codecOptions.schemaVersion = version;
-            if (Core::GenericStructuredArtifactCodec::Decode(target, payload, codecOptions, diagnostics))
-            {
-                decoded = true;
-                break;
-            }
-            if (diagnostics.empty() || diagnostics.front().code != "definition-schema-version-mismatch")
-            {
-                error = diagnostics.empty() ? "Material definition artifact decoding failed." : diagnostics.front().message;
-                return false;
-            }
-        }
-        if (!decoded)
+        codecOptions.minimumSchemaVersion = 2u;
+        if (!Core::GenericStructuredArtifactCodec::Decode(target, payload, codecOptions, diagnostics))
         {
             error = diagnostics.empty() ? "Material definition artifact decoding failed." : diagnostics.front().message;
             return false;

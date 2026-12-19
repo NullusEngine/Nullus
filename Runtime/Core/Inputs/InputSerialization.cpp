@@ -18,7 +18,6 @@
 #include <cmath>
 #include <limits>
 #include <charconv>
-#include <set>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -325,136 +324,39 @@ bool ReadInputSource(std::string_view source, const AssetId& assetId, const Asse
     std::string_view schemaId, uint32_t schemaVersion, Asset& result, std::vector<std::string>& diagnostics)
 {
     AssemblyCore::Initialize();
-    if (source.size() > 64u * 1024u * 1024u)
+    AssetDefinitionReadOptions options{typeId, assetId, std::string(schemaId), schemaVersion};
+    options.allowLegacyValue = true;
+    options.minimumSchemaVersion = 1u;
+    options.maxDepth = 96u;
+    std::vector<AssetDefinitionDiagnostic> errors;
+    Json value;
+    if (!AssetDefinitionSerializer::ReadDocument(source, options, value, errors))
     {
-        diagnostics.emplace_back("Input configuration exceeds the configured size limit.");
+        for (const auto& error : errors)
+            diagnostics.push_back(error.message);
         return false;
     }
-    Json parsed;
     try
     {
-        std::vector<std::set<std::string>> objectKeys;
-        parsed = Json::parse(source.begin(), source.end(), [&](int, Json::parse_event_t event, Json& value)
-        {
-            if (event == Json::parse_event_t::object_start)
-                objectKeys.emplace_back();
-            else if (event == Json::parse_event_t::key &&
-                !objectKeys.back().insert(value.get<std::string>()).second)
-                throw std::invalid_argument("Duplicate input definition field: " + value.get<std::string>());
-            else if (event == Json::parse_event_t::object_end)
-                objectKeys.pop_back();
-            return true;
-        });
-    }
-    catch (const std::exception& error)
-    {
-        diagnostics.push_back(error.what());
-        return false;
-    }
-
-    if (const auto format = parsed.is_object() ? parsed.find("format") : parsed.end();
-        parsed.is_object() && format != parsed.end())
-    {
-        const auto type = parsed.find("assetTypeId");
-        const auto id = parsed.find("assetId");
-        const auto schema = parsed.find("schemaId");
-        const auto version = parsed.find("schemaVersion");
-        const auto parsedId = id != parsed.end() && id->is_string()
-            ? Guid::TryParse(id->get_ref<const std::string&>()) : std::nullopt;
-        uint32_t envelopeSchemaVersion = 0u;
-        bool validEnvelopeSchemaVersion = false;
-        if (version != parsed.end() && version->is_number_integer())
-        {
-            const auto maximum = static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)());
-            if (version->is_number_unsigned())
-            {
-                const auto parsedVersion = version->get<uint64_t>();
-                validEnvelopeSchemaVersion = parsedVersion <= maximum;
-                if (validEnvelopeSchemaVersion)
-                    envelopeSchemaVersion = static_cast<uint32_t>(parsedVersion);
-            }
-            else
-            {
-                const auto parsedVersion = version->get<int64_t>();
-                validEnvelopeSchemaVersion = parsedVersion >= 0 && static_cast<uint64_t>(parsedVersion) <= maximum;
-                if (validEnvelopeSchemaVersion)
-                    envelopeSchemaVersion = static_cast<uint32_t>(parsedVersion);
-            }
-        }
-        if (!format->is_string() || format->get_ref<const std::string&>() != "Nullus.AssetDefinition" ||
-            type == parsed.end() || !type->is_string() ||
-            MakeAssetTypeId(type->get_ref<const std::string&>()) != MakeAssetTypeId(typeId.value) ||
-            !parsedId || !parsedId->IsValid() ||
-            (assetId.IsValid() && AssetId(*parsedId) != assetId) ||
-            schema == parsed.end() || !schema->is_string() || schema->get_ref<const std::string&>() != schemaId ||
-            !validEnvelopeSchemaVersion ||
-            (envelopeSchemaVersion != schemaVersion && envelopeSchemaVersion != 1u))
-        {
-            diagnostics.emplace_back("Input asset envelope identity or schema does not match the requested asset.");
-            return false;
-        }
-    }
-
-    auto* definitionValue = &parsed;
-    if (parsed.is_object())
-        if (auto value = parsed.find("value"); value != parsed.end() && value->is_object())
-            definitionValue = &*value;
-
-    Asset legacy;
-    try
-    {
-        if (ReadLegacyInputPayload(*definitionValue, schemaId, legacy))
+        if (!value.is_object())
+            throw std::invalid_argument("Input configuration must be an object.");
+        Asset legacy;
+        if (ReadLegacyInputPayload(value, schemaId, legacy))
         {
             CopyLegacyInputAsset(result, legacy);
             return true;
         }
+        CheckInputArrayLimits(value);
+        TransformInputSourceJson(value, result);
+        meta::Variant target(result, meta::variant_policy::NoCopy{});
+        AssetDefinitionSerializer::DeserializeValue(target, value);
+        return true;
     }
     catch (const std::exception& error)
     {
         diagnostics.push_back(error.what());
         return false;
     }
-
-    if (!definitionValue->is_object())
-    {
-        diagnostics.emplace_back("Input configuration must be an object.");
-        return false;
-    }
-    try
-    {
-        CheckInputArrayLimits(*definitionValue);
-        TransformInputSourceJson(*definitionValue, result);
-    }
-    catch (const std::exception& error)
-    {
-        diagnostics.push_back(error.what());
-        return false;
-    }
-
-    const auto normalizedSource = parsed.dump();
-    // Input asset deserializers validate a candidate before changing result.
-    meta::Variant target(result, meta::variant_policy::NoCopy {});
-    AssetDefinitionReadOptions options {typeId, assetId, std::string(schemaId), schemaVersion};
-    options.allowLegacyValue = true;
-    options.maxDepth = 96u;
-    std::vector<AssetDefinitionDiagnostic> errors;
-    bool loaded = AssetDefinitionSerializer::Deserialize(target, normalizedSource, options, errors);
-    const bool legacyVersion = !loaded && schemaVersion != 1u &&
-        std::any_of(errors.begin(), errors.end(), [](const auto& error)
-        { return error.code == "definition-schema-version-mismatch"; });
-    if (legacyVersion)
-    {
-        errors.clear();
-        options.expectedSchemaVersion = 1u;
-        loaded = AssetDefinitionSerializer::Deserialize(target, normalizedSource, options, errors);
-    }
-    if (!loaded)
-    {
-        for (const auto& error : errors) diagnostics.push_back(error.message);
-        if (errors.empty()) diagnostics.emplace_back("Input definition is invalid.");
-        return false;
-    }
-    return true;
 }
 
 template<class Asset>
@@ -556,11 +458,8 @@ std::string SerializeInputDefinition(const InputDefinition& value)
 {
     InputActionsDefinition definition;
     definition.data = value;
-    std::vector<uint8_t> bytes;
-    std::string error;
-    if (!AssetDefinitionSerializer::SerializeTransfer(definition, SerializationFormat::JsonText, bytes, error))
-        throw std::invalid_argument(error);
-    auto result = Json::parse(bytes.begin(), bytes.end());
+    Json result;
+    AssetDefinitionSerializer::SerializeTransfer(definition, result);
     TransformInputJson(NLS_TYPEOF(InputDefinition), result, false);
     return result.dump(2);
 }
@@ -578,11 +477,8 @@ std::string SerializeInputProfile(const InputProfile& value)
 {
     InputProfileDefinition definition;
     definition.data = value;
-    std::vector<uint8_t> bytes;
-    std::string error;
-    if (!AssetDefinitionSerializer::SerializeTransfer(definition, SerializationFormat::JsonText, bytes, error))
-        throw std::invalid_argument(error);
-    auto result = Json::parse(bytes.begin(), bytes.end());
+    Json result;
+    AssetDefinitionSerializer::SerializeTransfer(definition, result);
     TransformInputJson(NLS_TYPEOF(InputProfile), result, false);
     TransformProfileChords(result, false);
     return result.dump(2);

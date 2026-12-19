@@ -766,7 +766,7 @@ bool ReadBinaryTransfer(meta::Variant& value, Bytes bytes, const AssetDefinition
             }
             if (envelope.schema.empty() || (!definition->expectedSchemaId.empty() && envelope.schema != definition->expectedSchemaId))
                 return fail("definition-schema-mismatch", "Unexpected binary asset schema.");
-            if (envelope.version != definition->expectedSchemaVersion)
+            if (!definition->AcceptsSchemaVersion(envelope.version))
                 return fail("definition-schema-version-mismatch", "Unexpected binary schema version.");
         }
         else if (!envelope.type.empty() || !envelope.identity.empty() || !envelope.schema.empty() || envelope.version != 0u)

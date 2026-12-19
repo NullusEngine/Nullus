@@ -39,6 +39,8 @@ virtual void Transfer(Core::ObjectArchive& archive);
 
 `ObjectArchive` 遍历反射字段，`TransferBase` 负责具体编码。JSON 文本和二进制归档共用字段传输规则。直接读写二进制时选择 `SerializationFormat::Binary`。`AssetDefinitionSerializer` 在文件边界添加身份和版本信息。
 
+读取需要迁移的 JSON 定义时，使用 `AssetDefinitionSerializer::ReadDocument` 先校验类型、标识和版本。读取器默认只接受 `expectedSchemaVersion`。当解码器支持连续多个版本时，可以设置 `minimumSchemaVersion`。例如，最低版本为 2、期望版本为 3 时，允许读取版本 2 和 3。CBOR 和二进制归档采用相同规则。开启 `allowLegacyValue` 后，还可以读取没有定义头的源对象。
+
 将 `AssetDefinitionWriteOptions::purpose` 设为 `TransferPurpose::GameRelease` 可以在写出 Player 数据时省略标记为 `EditorOnly` 或 `Transient` 的反射字段。这条规则同样适用于嵌套对象和数组元素。自定义传输函数可以用 `archive.IsGameRelease()` 判断是否需要写出编辑器数据。默认的 `Document` 用途保留编辑时的字段。例如，标记为临时的预览引用会保留在源文件中，发布时会被省略。
 
 通用结构化资产的 Cook 在非编辑器目标上使用发布用途，校验缓存时使用相同规则。场景和 Prefab 的对象图写入仍走各自的序列化路径。

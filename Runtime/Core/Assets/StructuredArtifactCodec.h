@@ -22,6 +22,7 @@ struct NLS_CORE_API StructuredArtifactCodecOptions
     size_t maxBytes = 64u * 1024u * 1024u;
     size_t maxDepth = 128u;
     TransferPurpose purpose = TransferPurpose::Document;
+    uint32_t minimumSchemaVersion = 0u;
 };
 
 class NLS_CORE_API GenericStructuredArtifactCodec final

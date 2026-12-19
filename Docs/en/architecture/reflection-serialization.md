@@ -39,6 +39,8 @@ The default implementation walks serializable fields using the dynamic reflected
 
 `ObjectArchive` visits reflected fields and `TransferBase` supplies the encoding. JSON text and binary archives use the same transfer rules. Use `SerializationFormat::Binary` for direct binary transfer. `AssetDefinitionSerializer` adds the identity and schema envelope at the file boundary.
 
+Use `AssetDefinitionSerializer::ReadDocument` to validate the type, ID and schema before migrating a JSON definition. The reader checks `expectedSchemaVersion` exactly by default. Set `minimumSchemaVersion` only when the decoder handles every version up to and including the expected version. For example, a minimum of 2 and an expected version of 3 accept versions 2 and 3. The same rule applies to CBOR and binary transfers. `allowLegacyValue` permits a bare source object without a definition envelope.
+
 Set `AssetDefinitionWriteOptions::purpose` to `TransferPurpose::GameRelease` to omit reflected fields tagged `EditorOnly` or `Transient` from a player payload. This also applies to members of nested objects and array elements. Custom transfers can check `archive.IsGameRelease()` before writing editor data. The default `Document` purpose keeps the authored fields. For example, a transient preview reference remains in the source file and is absent from the released value.
 
 The generic structured cooker uses this purpose for non-editor targets and applies it when checking cached output. The separate scene and prefab object graph writers keep their own serialization rules.

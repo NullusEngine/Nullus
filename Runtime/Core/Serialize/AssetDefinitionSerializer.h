@@ -47,6 +47,15 @@ struct NLS_CORE_API AssetDefinitionReadOptions
     size_t maxBytes = 64u * 1024u * 1024u;
     size_t maxDepth = 128u;
     bool allowLegacyValue = false;
+    uint32_t minimumSchemaVersion = 0u;
+
+    /// @brief Checks the version interval explicitly supported by the caller.
+    /// @param version Stored schema revision.
+    /// @return True for the requested version or an opted-in older revision.
+    [[nodiscard]] bool AcceptsSchemaVersion(uint64_t version) const
+    {
+        return version == expectedSchemaVersion || (minimumSchemaVersion != 0u && minimumSchemaVersion <= version && version < expectedSchemaVersion);
+    }
 };
 
 struct NLS_CORE_API AssetDefinitionWriteOptions
@@ -114,6 +123,17 @@ public:
         NLS::SerializationFormat format,
         std::vector<uint8_t>& output,
         std::vector<AssetDefinitionDiagnostic>& diagnostics);
+
+    /// @brief Reads one validated document for a type-specific migration before field transfer.
+    /// @param source Serialized JSON definition or an explicitly allowed bare value.
+    /// @param options Required identity, schema and size limits.
+    /// @param value Receives the inner value only after validation succeeds.
+    /// @param diagnostics Receives parse and validation errors.
+    /// @param identity Optional destination for the envelope identity, empty for a bare value.
+    /// @return True if the document can be transferred.
+    static bool ReadDocument(std::string_view source, const AssetDefinitionReadOptions& options,
+                             nlohmann::json& value, std::vector<AssetDefinitionDiagnostic>& diagnostics,
+                             AssetId* identity = nullptr);
 
     static bool Deserialize(
         meta::Variant& target,

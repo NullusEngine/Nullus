@@ -81,6 +81,7 @@ bool GenericStructuredArtifactCodec::Decode(
     readOptions.expectedAssetId = options.assetId;
     readOptions.expectedSchemaId = options.schemaId;
     readOptions.expectedSchemaVersion = options.schemaVersion;
+    readOptions.minimumSchemaVersion = options.minimumSchemaVersion;
     readOptions.maxBytes = options.maxBytes;
     readOptions.maxDepth = options.maxDepth;
 

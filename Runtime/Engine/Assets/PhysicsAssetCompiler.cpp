@@ -94,9 +94,10 @@ Physics::MaterialCombineMode Combine(const std::string_view value)
         if (value == name) return mode;
     throw std::runtime_error("Unknown physics combine mode.");
 }
-bool ReadPhysicsMaterialDefinitionSource(std::string_view source, const Core::AssetId& assetId,
-    const Core::AssetTypeId& assetTypeId, std::string_view schemaId, uint32_t schemaVersion,
-    PhysicsMaterialDefinition& definition, std::string& error);
+template<typename Definition>
+bool ReadPhysicsDefinitionSource(std::string_view source, const Core::AssetId& assetId,
+                                 const Core::AssetTypeId& assetTypeId, std::string_view schemaId, uint32_t schemaVersion,
+                                 Definition& definition, std::string& error);
 }
 std::string PhysicsCookingFingerprint() { return "physics-assets2:"+Physics::CookedCollisionMesh::CompatibilityTag(); }
 namespace
@@ -642,8 +643,7 @@ bool IsPhysicsCookingTargetSupported(std::string_view target,std::string_view ar
 bool ParsePhysicsMaterial(std::string_view source,PhysicsMaterialData& data,std::string& error)
 {
     PhysicsMaterialDefinition definition;
-    return ReadPhysicsMaterialDefinitionSource(source, {}, Core::MakeAssetTypeId("physics-material"),
-        "physics-material", 1u, definition, error) && BuildPhysicsMaterialData(definition, data, error);
+    return ReadPhysicsDefinitionSource(source, {}, Core::MakeAssetTypeId("physics-material"), "physics-material", 1u, definition, error) && BuildPhysicsMaterialData(definition, data, error);
 }
 
 bool BuildPhysicsMaterialData(
@@ -687,13 +687,14 @@ bool BuildPhysicsMaterialData(
 
 namespace
 {
-bool ReadPhysicsMaterialDefinitionSource(
+template<typename Definition>
+bool ReadPhysicsDefinitionSource(
     const std::string_view source,
     const Core::AssetId& assetId,
     const Core::AssetTypeId& assetTypeId,
     const std::string_view schemaId,
     const uint32_t schemaVersion,
-    PhysicsMaterialDefinition& definition,
+    Definition& definition,
     std::string& error)
 {
     meta::Variant target(definition, meta::variant_policy::NoCopy {});
@@ -703,7 +704,7 @@ bool ReadPhysicsMaterialDefinitionSource(
     std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
     if (Core::AssetDefinitionSerializer::Deserialize(target, source, options, diagnostics))
         return true;
-    error = diagnostics.empty() ? "Physics material definition is invalid." : diagnostics.front().message;
+    error = diagnostics.empty() ? "Physics definition is invalid." : diagnostics.front().message;
     return false;
 }
 }
@@ -724,7 +725,7 @@ bool CompilePhysicsMaterialDefinition(
         return false;
     }
     PhysicsMaterialDefinition definition;
-    if (!ReadPhysicsMaterialDefinitionSource(
+    if (!ReadPhysicsDefinitionSource(
             source, assetId, assetTypeId, schemaId, schemaVersion, definition, error))
         return false;
 
@@ -782,18 +783,8 @@ bool CompilePhysicsShapeDefinition(
         if (targetPlatform.empty() || targetPlatform.size() > 128)
             throw std::runtime_error("Physics asset requires a target platform.");
         PhysicsShapeDefinition definition;
-        meta::Variant target(definition, meta::variant_policy::NoCopy {});
-        Core::AssetDefinitionReadOptions options {
-            assetTypeId, assetId, std::string(schemaId), schemaVersion};
-        options.maxDepth = 32u;
-        options.allowLegacyValue = true;
-        std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
-        if (!Core::AssetDefinitionSerializer::Deserialize(target, source, options, diagnostics))
-        {
-            error = diagnostics.empty() ? "Physics shape definition is invalid."
-                                        : diagnostics.front().message;
+        if (!ReadPhysicsDefinitionSource(source, assetId, assetTypeId, schemaId, schemaVersion, definition, error))
             return false;
-        }
         Core::ArtifactPayload result;
         CompileShapeArtifact(definition, result);
         result.relativePath = "physics";
@@ -830,17 +821,8 @@ bool CompileCollisionMeshDefinition(
             throw std::runtime_error("Collision cooking requires a matching native host; cook this target on its own platform.");
 
         CollisionMeshDefinition definition;
-        meta::Variant target(definition, meta::variant_policy::NoCopy {});
-        Core::AssetDefinitionReadOptions options {assetTypeId, assetId, std::string(schemaId), schemaVersion};
-        options.maxDepth = 32u;
-        options.allowLegacyValue = true;
-        std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
-        if (!Core::AssetDefinitionSerializer::Deserialize(target, source, options, diagnostics))
-        {
-            error = diagnostics.empty() ? "Collision mesh definition is invalid." : diagnostics.front().message;
+        if (!ReadPhysicsDefinitionSource(source, assetId, assetTypeId, schemaId, schemaVersion, definition, error))
             return false;
-        }
-
         auto cooked = Physics::CookedCollisionMesh::Cook(MakeCollisionMeshSource(definition), error);
         if (!cooked) return false;
         Core::ArtifactPayload result;

@@ -32,7 +32,13 @@ bool Read(std::string_view source, T& asset, std::string& error)
     try
     {
         AssemblyAnimation::Initialize();
-        const auto payload = Json::parse(source);
+        const auto descriptor = T::DescribeAssetType();
+        Core::AssetDefinitionReadOptions options{descriptor.Id(), {}, descriptor.stableId, T::DefinitionSchemaVersion};
+        options.allowLegacyValue = true;
+        std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
+        Json payload;
+        if (!Core::AssetDefinitionSerializer::ReadDocument(source, options, payload, diagnostics))
+            throw std::invalid_argument(diagnostics.empty() ? "Invalid animation definition" : diagnostics.front().message);
         const auto version = payload.find("version");
         if (version != payload.end() && *version != AnimationFormatVersion)
             throw std::runtime_error("Unsupported animation source version");
@@ -63,36 +69,12 @@ std::string Serialize(const ClipAsset& asset) { return Write(asset); }
 bool Deserialize(std::string_view s,GraphAsset& a,std::string& e){return Read(s,a,e);}
 bool Deserialize(std::string_view source, BlendSpaceAsset& asset, std::string& error)
 {
-    AssemblyAnimation::Initialize();
     BlendSpaceAsset next;
-    meta::Variant target(next, meta::variant_policy::NoCopy {});
-    try
-    {
-        const auto value = Json::parse(source);
-        if (value.value("format", std::string {}) == "Nullus.AssetDefinition")
-        {
-            const Core::AssetDefinitionReadOptions options {Core::MakeAssetTypeId("blend-space"), {}, "blend-space", 1u};
-            std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
-            if (!Core::AssetDefinitionSerializer::Deserialize(target, source, options, diagnostics))
-            {
-                error = diagnostics.front().message;
-                return false;
-            }
-        }
-        else
-            Core::AssetDefinitionSerializer::DeserializeValue(target, value);
-        if (next.version != AnimationFormatVersion)
-            throw std::runtime_error("Unsupported animation source version");
-        meta::Variant destination(asset, meta::variant_policy::NoCopy {});
-        Core::AssetDefinitionSerializer::CopyFields(destination, target);
-        error.clear();
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
+    if (!Read(source, next, error))
         return false;
-    }
+    meta::Variant destination(asset, meta::variant_policy::NoCopy{});
+    Core::AssetDefinitionSerializer::CopyFields(destination, meta::Variant(next, meta::variant_policy::NoCopy{}));
+    return true;
 }
 bool Deserialize(std::string_view s,BoneMaskAsset& a,std::string& e){return Read(s,a,e);}
 bool Deserialize(std::string_view s,ClipAsset& a,std::string& e){return Read(s,a,e);}

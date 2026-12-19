@@ -287,6 +287,41 @@ TEST_F(AssetDefinitionSerializerTest, RejectsMismatchedSchemaAndAssetIdentity)
     EXPECT_EQ(diagnostics.back().code, "definition-asset-id-mismatch");
 }
 
+TEST_F(AssetDefinitionSerializerTest, SchemaCompatibilityIsExplicitAcrossDocumentAndArtifactFormats)
+{
+    using namespace NLS;
+    Editor::CurveValue source;
+    source.channels = 3u;
+    const Core::AssetDefinitionWriteOptions write{Core::MakeAssetTypeId("test.module:curve"), Core::AssetId::New(), "test.curve", 2u};
+    for (const auto format : {SerializationFormat::JsonText, SerializationFormat::Cbor, SerializationFormat::Binary})
+    {
+        SCOPED_TRACE(static_cast<int>(format));
+        std::vector<uint8_t> bytes;
+        std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
+        ASSERT_TRUE(Core::AssetDefinitionSerializer::Serialize(meta::Variant(source), write, format, bytes, diagnostics));
+        Editor::CurveValue destination;
+        destination.channels = 1u;
+        meta::Variant target(destination, meta::variant_policy::NoCopy{});
+        Core::AssetDefinitionReadOptions read{write.assetTypeId, write.assetId, write.schemaId, 3u};
+        const auto restore = [&]
+        {
+            diagnostics.clear();
+            return Core::AssetDefinitionSerializer::Deserialize(target, format, bytes.data(), bytes.size(), read, diagnostics);
+        };
+        EXPECT_FALSE(restore());
+        ASSERT_FALSE(diagnostics.empty());
+        EXPECT_EQ(diagnostics.front().code, "definition-schema-version-mismatch");
+        EXPECT_EQ(destination.channels, 1u);
+        read.minimumSchemaVersion = 2u;
+        ASSERT_TRUE(restore());
+        EXPECT_EQ(destination.channels, 3u);
+        read.expectedAssetId = Core::AssetId::New();
+        EXPECT_FALSE(restore());
+        ASSERT_FALSE(diagnostics.empty());
+        EXPECT_EQ(diagnostics.front().code, "definition-asset-id-mismatch");
+    }
+}
+
 TEST_F(AssetDefinitionSerializerTest, ReportsReflectionDeserializationFailures)
 {
     const auto assetId = NLS::Core::AssetId(NLS::Guid::New());

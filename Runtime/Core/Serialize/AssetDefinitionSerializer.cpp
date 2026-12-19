@@ -783,23 +783,11 @@ bool AssetDefinitionSerializer::Serialize(
     return true;
 }
 
-bool AssetDefinitionSerializer::Deserialize(
-    meta::Variant& target,
-    const std::string_view source,
-    const AssetDefinitionReadOptions& options,
-    std::vector<AssetDefinitionDiagnostic>& diagnostics)
+namespace
 {
-    return Deserialize(target, NLS::SerializationFormat::JsonText,
-        reinterpret_cast<const uint8_t*>(source.data()), source.size(), options, diagnostics);
-}
-
-bool AssetDefinitionSerializer::Deserialize(
-    meta::Variant& target,
-    const NLS::SerializationFormat format,
-    const uint8_t* source,
-    const size_t sourceSize,
-    const AssetDefinitionReadOptions& options,
-    std::vector<AssetDefinitionDiagnostic>& diagnostics)
+bool ValidateDefinitionBuffer(const uint8_t* source, size_t sourceSize,
+                              const AssetDefinitionReadOptions& options,
+                              std::vector<AssetDefinitionDiagnostic>& diagnostics)
 {
     if (sourceSize > options.maxBytes)
     {
@@ -811,18 +799,15 @@ bool AssetDefinitionSerializer::Deserialize(
         AddDiagnostic(diagnostics, "definition-buffer-invalid", "Asset definition input buffer is empty or null.");
         return false;
     }
-    if (!target.IsValid())
-    {
-        AddDiagnostic(diagnostics, "definition-target-invalid", "Reflection target is invalid.");
+    return true;
+}
+
+bool ReadDefinitionDocument(SerializationFormat format, const uint8_t* source, size_t sourceSize,
+                            const AssetDefinitionReadOptions& options, Json& output,
+                            std::vector<AssetDefinitionDiagnostic>& diagnostics, AssetId* identity)
+{
+    if (!ValidateDefinitionBuffer(source, sourceSize, options, diagnostics))
         return false;
-    }
-
-    if (format == NLS::SerializationFormat::Binary)
-    {
-        AssemblyCore::Initialize();
-        return ReadBinaryTransfer(target, {source, sourceSize}, &options, diagnostics);
-    }
-
     Json envelope;
     try
     {
@@ -867,23 +852,14 @@ bool AssetDefinitionSerializer::Deserialize(
         AddDiagnostic(diagnostics, "definition-depth-limit", "Asset definition exceeds the configured nesting depth.");
         return false;
     }
-    const auto deserializeValue = [&](const Json& value)
-    {
-        try
-        {
-            DeserializeValue(target, value);
-            return true;
-        }
-        catch (const std::exception& exception)
-        {
-            AddDiagnostic(diagnostics, "definition-deserialize-failed",
-                std::string("Asset definition deserialization failed: ") + exception.what());
-            return false;
-        }
-    };
     if (options.allowLegacyValue && envelope.is_object() && !envelope.contains("format") &&
         !envelope.contains("assetTypeId") && !envelope.contains("schemaId") && !envelope.contains("schemaVersion"))
-        return deserializeValue(envelope);
+    {
+        output = std::move(envelope);
+        if (identity)
+            *identity = {};
+        return true;
+    }
     if (!envelope.is_object() || !envelope.contains("format") ||
         envelope["format"] != "Nullus.AssetDefinition")
     {
@@ -909,7 +885,7 @@ bool AssetDefinitionSerializer::Deserialize(
     const auto parsedGuid = assetId != envelope.end() && assetId->is_string()
         ? NLS::Guid::TryParse(assetId->get_ref<const std::string&>())
         : std::nullopt;
-    if (!parsedGuid.has_value())
+    if (!parsedGuid || !parsedGuid->IsValid())
     {
         AddDiagnostic(diagnostics, "definition-asset-id-invalid", "Asset definition AssetId is invalid.");
         return false;
@@ -929,10 +905,9 @@ bool AssetDefinitionSerializer::Deserialize(
         return false;
     }
     const auto schemaVersion = envelope.find("schemaVersion");
-    if (schemaVersion == envelope.end() || !schemaVersion->is_number_unsigned() ||
-        *schemaVersion != options.expectedSchemaVersion)
+    if (schemaVersion == envelope.end() || !schemaVersion->is_number_unsigned() || !options.AcceptsSchemaVersion(schemaVersion->get<uint64_t>()))
     {
-        AddDiagnostic(diagnostics, "definition-schema-version-mismatch", "Asset definition Schema Version does not match the requested schema.");
+        AddDiagnostic(diagnostics, "definition-schema-version-mismatch", "Asset definition schema version does not match the requested schema.");
         return false;
     }
     const auto value = envelope.find("value");
@@ -942,7 +917,64 @@ bool AssetDefinitionSerializer::Deserialize(
         return false;
     }
 
-    return deserializeValue(*value);
+    output = std::move(*value);
+    if (identity)
+        *identity = AssetId(*parsedGuid);
+    return true;
+}
+} // namespace
+
+bool AssetDefinitionSerializer::ReadDocument(std::string_view source, const AssetDefinitionReadOptions& options,
+                                             Json& value, std::vector<AssetDefinitionDiagnostic>& diagnostics,
+                                             AssetId* identity)
+{
+    return ReadDefinitionDocument(SerializationFormat::JsonText, reinterpret_cast<const uint8_t*>(source.data()), source.size(), options, value, diagnostics, identity);
+}
+
+bool AssetDefinitionSerializer::Deserialize(
+    meta::Variant& target,
+    const std::string_view source,
+    const AssetDefinitionReadOptions& options,
+    std::vector<AssetDefinitionDiagnostic>& diagnostics)
+{
+    return Deserialize(target, NLS::SerializationFormat::JsonText, reinterpret_cast<const uint8_t*>(source.data()), source.size(), options, diagnostics);
+}
+
+bool AssetDefinitionSerializer::Deserialize(
+    meta::Variant& target,
+    const NLS::SerializationFormat format,
+    const uint8_t* source,
+    const size_t sourceSize,
+    const AssetDefinitionReadOptions& options,
+    std::vector<AssetDefinitionDiagnostic>& diagnostics)
+{
+    if (!target.IsValid())
+    {
+        AddDiagnostic(diagnostics, "definition-target-invalid", "Reflection target is invalid.");
+        return false;
+    }
+
+    if (format == NLS::SerializationFormat::Binary)
+    {
+        AssemblyCore::Initialize();
+        if (!ValidateDefinitionBuffer(source, sourceSize, options, diagnostics))
+            return false;
+        return ReadBinaryTransfer(target, {source, sourceSize}, &options, diagnostics);
+    }
+
+    Json value;
+    if (!ReadDefinitionDocument(format, source, sourceSize, options, value, diagnostics, nullptr))
+        return false;
+    try
+    {
+        DeserializeValue(target, value);
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        AddDiagnostic(diagnostics, "definition-deserialize-failed", std::string("Asset definition deserialization failed: ") + exception.what());
+        return false;
+    }
 }
 
 bool AssetDefinitionSerializer::ReadFile(

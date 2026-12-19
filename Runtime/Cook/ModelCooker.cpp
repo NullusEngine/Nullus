@@ -1631,10 +1631,9 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             continue;
 
         NLS::Render::MeshArtifactData mesh;
-        const auto parts = meshesByKey.find(subAsset.sourceKey);
-        const auto section = sections.find(subAsset.sourceKey);
-        const auto* single = parts == meshesByKey.end() && section != sections.end() ? section->second : nullptr;
-        if (!(single ? AssembleMesh({single}, mesh) : parts != meshesByKey.end() && AssembleMesh(parts->second, mesh)))
+        const auto& section = subAsset.section;
+        const auto parts = meshesByKey.find(section ? section->meshKey : subAsset.sourceKey);
+        if (parts == meshesByKey.end() || (section && section->ordinal >= parts->second.size()) || !(section ? AssembleMesh({parts->second[section->ordinal]}, mesh) : AssembleMesh(parts->second, mesh)))
         {
             error = "the model mesh sub-asset '" + subAsset.key + "' has missing or invalid geometry";
             return false;

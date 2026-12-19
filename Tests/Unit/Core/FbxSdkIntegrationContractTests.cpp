@@ -486,7 +486,7 @@ bool WriteSharedMeshFbx(const std::filesystem::path& path)
     FbxNode* right = FbxNode::Create(scene.get(), "SharedRight");
     right->SetNodeAttribute(mesh);
     right->LclTranslation.Set(FbxDouble3(2.0, 0.0, 0.0));
-    right->AddMaterial(material);
+    right->AddMaterial(FbxSurfacePhong::Create(scene.get(), "RightSurface"));
     scene->GetRootNode()->AddChild(right);
 
     return ExportScene(manager.get(), scene.get(), path);
@@ -882,6 +882,11 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserReusesSharedMeshDataForMultiple
     ASSERT_NE(right, nullptr);
     EXPECT_EQ(left->meshKey, "parser/mesh/0");
     EXPECT_EQ(right->meshKey, "parser/mesh/0");
+    ASSERT_EQ(scene.meshes.front().primitives.size(), 1u);
+    ASSERT_EQ(scene.materials.size(), 2u);
+    const auto& source = scene.meshes.front();
+    EXPECT_EQ(left->MaterialForSection(source, 0), scene.materials[0].sourceKey);
+    EXPECT_EQ(right->MaterialForSection(source, 0), scene.materials[1].sourceKey);
 
     std::filesystem::remove_all(root);
 }

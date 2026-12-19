@@ -240,7 +240,23 @@ bool StabilizeModelSubAssetIdentities(ImportedScene& scene, const Core::Artifact
         for (auto& record : records) add(kind, record);
     };
     std::unordered_map<std::string, std::string> geometry;
-    for (const auto& mesh : scene.meshes) geometry.emplace(mesh.sourceKey, mesh.fingerprint);
+    std::unordered_map<std::string, size_t> sectionCounts;
+    for (const auto& mesh : scene.meshes)
+    {
+        geometry.emplace(mesh.sourceKey, mesh.fingerprint);
+        sectionCounts.emplace(mesh.sourceKey, mesh.primitives.size());
+    }
+    for (const auto& node : scene.nodes)
+    {
+        if (node.materialBindings.empty())
+            continue;
+        const auto count = sectionCounts.find(node.meshKey);
+        if (count == sectionCounts.end() || node.materialBindings.size() != count->second)
+        {
+            error = "Material binding count does not match source sections for " + node.sourceKey;
+            return false;
+        }
+    }
     for (auto& node : scene.nodes)
         if (node.fingerprint.empty())
             node.fingerprint = Core::BuildArtifactStorageFileName(nlohmann::json(
@@ -372,6 +388,8 @@ bool StabilizeModelSubAssetIdentities(ImportedScene& scene, const Core::Artifact
         Remap(node.parentKey, keys["node"]);
         Remap(node.meshKey, keys["mesh"]);
         Remap(node.skinKey, keys["skin"]);
+        for (auto& binding : node.materialBindings)
+            Remap(binding, keys["material"]);
     }
     for (auto& mesh : scene.meshes)
         for (auto& primitive : mesh.primitives) Remap(primitive.materialKey, keys["material"]);

@@ -31,14 +31,6 @@ NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(
 NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateHlodProxySubAssets(
     const std::vector<HlodProxyClusterPlan>& plans);
 NLS_RENDER_API const char* ToSubAssetPrefix(ImportedSceneSubAssetType type);
-/**
- * @brief Determine whether deformation data requires individual primitive assets.
- * @param scene Imported source hierarchy.
- * @param mesh Source geometry record.
- * @return True for multi-primitive geometry with independent deformation streams.
- */
-NLS_RENDER_API bool RequiresPrimitiveMeshAssets(const ImportedScene& scene, const ImportedSceneNamedRecord& mesh);
-
 NLS_RENDER_API std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, size_t primitiveIndex);
 NLS_RENDER_API std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(const std::string& meshKey);
 NLS_RENDER_API void RecordModelGeometryFingerprints(ImportedScene& scene, const std::vector<ParsedMeshData>& meshes);

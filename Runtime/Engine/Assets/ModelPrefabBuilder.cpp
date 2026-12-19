@@ -108,22 +108,12 @@ void AddDiagnostic(
     });
 }
 
-const ImportedSceneNamedRecord* FindRecordBySourceKey(
-    const std::vector<ImportedSceneNamedRecord>& records,
-    const std::string& sourceKey)
-{
-    const auto found = std::find_if(records.begin(), records.end(), [&sourceKey](const ImportedSceneNamedRecord& record)
-    {
-        return record.sourceKey == sourceKey;
-    });
-    return found != records.end() ? &*found : nullptr;
-}
-
 struct GeneratedModelPrefabBuildContext
 {
     std::unordered_map<std::string, const ImportedSceneNamedRecord*> meshesBySourceKey;
     std::unordered_set<std::string> skinSourceKeys;
-    std::unordered_map<std::string, std::vector<std::string>> directMeshChildKeysByParent;
+    std::unordered_map<std::string, std::vector<const GeneratedSceneSubAsset*>> splitMeshes;
+    std::string error;
     // Clusters that already have a proxy artifact in the manifest. A cluster
     // without an artifact stays out of the prefab, so the runtime never expands
     // a metadata record that points at a missing mesh.
@@ -133,7 +123,7 @@ struct GeneratedModelPrefabBuildContext
 
 GeneratedModelPrefabBuildContext BuildGeneratedModelPrefabBuildContext(
     const ImportedScene& scene,
-    const std::vector<ImportedSceneNode>& nodes,
+    const std::vector<GeneratedSceneSubAsset>& subAssets,
     const NLS::Core::ArtifactManifest& manifest,
     const std::vector<NLS::Render::HlodProxyClusterPlan>& plans)
 {
@@ -152,10 +142,43 @@ GeneratedModelPrefabBuildContext BuildGeneratedModelPrefabBuildContext(
             context.skinSourceKeys.insert(skin.sourceKey);
     }
 
-    for (const auto& node : nodes)
+    for (const auto& asset : subAssets)
     {
-        if (!node.parentKey.empty() && !node.meshKey.empty())
-            context.directMeshChildKeysByParent[node.parentKey].push_back(node.sourceKey);
+        if (!asset.section)
+            continue;
+        const auto& section = *asset.section;
+        const auto record = context.meshesBySourceKey.find(section.meshKey);
+        if (record == context.meshesBySourceKey.end() || section.ordinal >= record->second->primitives.size())
+        {
+            context.error = "Unknown source section for " + asset.key;
+            return context;
+        }
+        auto& parts = context.splitMeshes.try_emplace(section.meshKey, record->second->primitives.size(), nullptr).first->second;
+        if (parts[section.ordinal])
+        {
+            context.error = "Duplicate source section for " + asset.key;
+            return context;
+        }
+        parts[section.ordinal] = &asset;
+    }
+    for (const auto& [key, parts] : context.splitMeshes)
+    {
+        if (std::find(parts.begin(), parts.end(), nullptr) != parts.end())
+        {
+            context.error = "Incomplete mesh sections for " + key;
+            return context;
+        }
+    }
+    for (const auto& node : scene.nodes)
+    {
+        if (node.materialBindings.empty())
+            continue;
+        const auto mesh = context.meshesBySourceKey.find(node.meshKey);
+        if (mesh == context.meshesBySourceKey.end() || node.materialBindings.size() != mesh->second->primitives.size())
+        {
+            context.error = "Material binding count does not match source sections for " + node.sourceKey;
+            return context;
+        }
     }
 
     for (const auto& plan : plans)
@@ -177,31 +200,6 @@ GeneratedModelPrefabBuildContext BuildGeneratedModelPrefabBuildContext(
 std::string SourceKeyOrName(const ImportedSceneNamedRecord& record)
 {
     return record.sourceKey.empty() ? record.name : record.sourceKey;
-}
-
-std::vector<std::string> CollectMaterialKeysForMesh(
-    const ImportedScene& scene,
-    const std::string& meshKey)
-{
-    std::vector<std::string> materialKeys;
-    const auto* mesh = FindRecordBySourceKey(scene.meshes, meshKey);
-    if (mesh && !mesh->primitives.empty())
-    {
-        for (const auto& primitive : mesh->primitives)
-        {
-            materialKeys.push_back(primitive.materialKey);
-        }
-        return materialKeys;
-    }
-
-    if (const auto parsed = NLS::Render::ParsePrimitiveMeshSourceKey(meshKey))
-    {
-        const auto* parentMesh = FindRecordBySourceKey(scene.meshes, parsed->first);
-        if (parentMesh && parsed->second < parentMesh->primitives.size())
-            materialKeys.push_back(parentMesh->primitives[parsed->second].materialKey);
-    }
-
-    return materialKeys;
 }
 
 NLS::Core::AssetId ResolveSubAssetId(
@@ -424,15 +422,18 @@ ObjectRecord MakeMeshRendererRecord(
     const NLS::Core::ArtifactManifest& manifest,
     const ObjectId& id,
     const std::string& ownerName,
-    const std::string& meshKey,
+    const ImportedSceneNode& node,
+    const ImportedSceneNamedRecord* mesh,
+    const std::string* sectionMaterial,
     PrefabArtifact& artifact)
 {
-    const auto materialKeys = CollectMaterialKeysForMesh(scene, meshKey);
     PropertyValue::ArrayValue materialReferences;
-    materialReferences.reserve(materialKeys.size());
-
-    for (const auto& materialKey : materialKeys)
+    const auto slots = sectionMaterial ? size_t{1} : mesh ? mesh->primitives.size() :
+                                                            0u;
+    materialReferences.reserve(slots);
+    for (size_t ordinal = 0; ordinal < slots; ++ordinal)
     {
+        const auto& materialKey = sectionMaterial ? *sectionMaterial : node.MaterialForSection(*mesh, ordinal);
         if (materialKey.empty())
         {
             materialReferences.push_back(PropertyValue::ObjectReference({}));
@@ -527,7 +528,8 @@ void AddGeneratedRecords(
     const ObjectId& parentId,
     const std::vector<ObjectId>& childIds,
     ObjectGraphDocument& graph,
-    PrefabArtifact& artifact)
+    PrefabArtifact& artifact,
+    const std::string* sectionMaterial = nullptr)
 {
     const auto nodeName = ReadableName(node);
     const auto transformId = MakeObjectId(scene, "component:" + node.sourceKey + ":transform");
@@ -542,7 +544,8 @@ void AddGeneratedRecords(
     const auto* meshRecord = meshRecordIt != buildContext.meshesBySourceKey.end()
         ? meshRecordIt->second
         : nullptr;
-    const auto splitPrimitiveMesh = meshRecord != nullptr && NLS::Render::RequiresPrimitiveMeshAssets(scene, *meshRecord);
+    const auto split = buildContext.splitMeshes.find(node.meshKey);
+    const bool splitPrimitiveMesh = !sectionMaterial && split != buildContext.splitMeshes.end();
     const auto meshFilterId = MakeObjectId(scene, "component:" + node.sourceKey + ":mesh-filter");
     const auto meshRendererId = MakeObjectId(scene, "component:" + node.sourceKey + ":mesh-renderer");
     if (hasMesh && !splitPrimitiveMesh)
@@ -552,7 +555,7 @@ void AddGeneratedRecords(
     }
     if (splitPrimitiveMesh)
     {
-        for (size_t primitiveIndex = 0u; primitiveIndex < meshRecord->primitives.size(); ++primitiveIndex)
+        for (size_t primitiveIndex = 0u; primitiveIndex < split->second.size(); ++primitiveIndex)
         {
             ownedChildIds.push_back(MakeObjectId(
                 scene,
@@ -627,7 +630,9 @@ void AddGeneratedRecords(
             manifest,
             meshRendererId,
             nodeName,
-            node.meshKey,
+            node,
+            meshRecord,
+            sectionMaterial,
             artifact));
         AddRecordMapping(artifact, meshFilterId);
         AddRecordMapping(artifact, meshRendererId);
@@ -635,12 +640,12 @@ void AddGeneratedRecords(
 
     if (splitPrimitiveMesh)
     {
-        for (size_t primitiveIndex = 0u; primitiveIndex < meshRecord->primitives.size(); ++primitiveIndex)
+        for (size_t primitiveIndex = 0u; primitiveIndex < split->second.size(); ++primitiveIndex)
         {
             ImportedSceneNode primitiveNode;
             primitiveNode.sourceKey = node.sourceKey + ":primitive:" + std::to_string(primitiveIndex);
             primitiveNode.name = nodeName + " Primitive " + std::to_string(primitiveIndex);
-            primitiveNode.meshKey = NLS::Render::BuildPrimitiveMeshSourceKey(node.meshKey, primitiveIndex);
+            primitiveNode.meshKey = split->second[primitiveIndex]->sourceKey;
             primitiveNode.scale = {1.0, 1.0, 1.0};
 
             AddGeneratedRecords(
@@ -652,7 +657,8 @@ void AddGeneratedRecords(
                 gameObjectId,
                 {},
                 graph,
-                artifact);
+                artifact,
+                &node.MaterialForSection(*meshRecord, primitiveIndex));
         }
     }
 
@@ -738,7 +744,7 @@ void AddGeneratedRecords(
 
 PrefabImportResult BuildGeneratedModelPrefab(
     const ImportedScene& scene,
-    const std::vector<GeneratedSceneSubAsset>&,
+    const std::vector<GeneratedSceneSubAsset>& subAssets,
     const NLS::Core::ArtifactManifest& manifest)
 {
     // Standalone callers (tests, scripted paths) have no precomputed plan, so
@@ -746,12 +752,12 @@ PrefabImportResult BuildGeneratedModelPrefab(
     std::vector<NLS::Render::HlodProxyClusterPlan> hlodProxyPlans;
     if (scene.importSettings.generateHlodProxies)
         hlodProxyPlans = NLS::Render::BuildImportedHlodProxyClusterPlans(scene);
-    return BuildGeneratedModelPrefab(scene, {}, manifest, hlodProxyPlans);
+    return BuildGeneratedModelPrefab(scene, subAssets, manifest, hlodProxyPlans);
 }
 
 PrefabImportResult BuildGeneratedModelPrefab(
     const ImportedScene& scene,
-    const std::vector<GeneratedSceneSubAsset>&,
+    const std::vector<GeneratedSceneSubAsset>& subAssets,
     const NLS::Core::ArtifactManifest& manifest,
     const std::vector<NLS::Render::HlodProxyClusterPlan>& hlodProxyPlans)
 {
@@ -784,12 +790,17 @@ PrefabImportResult BuildGeneratedModelPrefab(
     std::vector<ImportedSceneNode> nodes = scene.nodes;
     if (nodes.empty())
         nodes.push_back({"scene/root", scene.sceneKey.empty() ? std::string("Imported Model") : scene.sceneKey, "", "", ""});
-    const auto buildContext = BuildGeneratedModelPrefabBuildContext(scene, nodes, manifest, hlodProxyPlans);
+    const auto buildContext = BuildGeneratedModelPrefabBuildContext(scene, subAssets, manifest, hlodProxyPlans);
+    if (!buildContext.error.empty())
+    {
+        result.diagnostics.Add({NLS::Engine::SerializationDiagnosticCode::UnsupportedFormat,
+                                NLS::Engine::SerializationDiagnosticSeverity::Error,
+                                buildContext.error});
+        return result;
+    }
     buildStage.AddCounter("nodeCount", static_cast<uint64_t>(nodes.size()));
     buildStage.AddCounter("meshIndexCount", static_cast<uint64_t>(buildContext.meshesBySourceKey.size()));
-    buildStage.AddCounter(
-        "directMeshChildParentIndexCount",
-        static_cast<uint64_t>(buildContext.directMeshChildKeysByParent.size()));
+    buildStage.AddCounter("splitMeshCount", static_cast<uint64_t>(buildContext.splitMeshes.size()));
     buildStage.AddCounter(
         "hlodProxyIndexCount",
         static_cast<uint64_t>(buildContext.hlodProxyClustersByNode.size()));
@@ -911,11 +922,11 @@ PrefabImportResult BuildGeneratedModelPrefab(
             if(binding==scene.animationData->skins.end())continue;
             std::string ownerKey=binding->meshNode;const auto node=std::find_if(scene.nodes.begin(),scene.nodes.end(),[&](const auto& n){return n.sourceKey==ownerKey;});
             if(node==scene.nodes.end())continue;
-            const auto record=std::find_if(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==node->meshKey;});
-            if (record != scene.meshes.end() && NLS::Render::RequiresPrimitiveMeshAssets(scene, *record))
+            const auto parts = buildContext.splitMeshes.find(node->meshKey);
+            if (parts != buildContext.splitMeshes.end())
             {
                 const auto section = scene.skinnedMeshSections.find(mesh.id);
-                if (section == scene.skinnedMeshSections.end() || section->second >= record->primitives.size())
+                if (section == scene.skinnedMeshSections.end() || section->second >= parts->second.size())
                 {
                     AddDiagnostic(result.diagnostics, "invalid-skin-section", "Skinned mesh has no matching source section: " + mesh.id);
                     continue;

@@ -20,7 +20,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneNamedRecord, sourceKey, name, ur
                                    embeddedFormat, embeddedWidth, embeddedHeight, embeddedCompressed, primitiveCount, morphTargetCount, embedded, doubleSided,
                                    alphaMode, alphaCutoff, metallicFactor, roughnessFactor, normalScale, occlusionStrength, baseColorFactor, emissiveFactor,
                                    sampler, attributes, joints, targets, primitives, materialChannels, sourceIdentity, fingerprint)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneNode, sourceKey, name, parentKey, meshKey, skinKey, translation, rotation, scale, sourceIdentity, fingerprint)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneNode, sourceKey, name, parentKey, meshKey, skinKey, translation, rotation, scale, sourceIdentity, fingerprint, materialBindings)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneBuffer, sourceKey, uri, byteLength, embeddedByteLength, embedded)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneBufferView, sourceKey, bufferKey, byteOffset, byteLength, byteStride, target)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ImportedSceneAccessor, sourceKey, bufferViewKey, byteOffset, componentType, count, type)
@@ -35,7 +35,7 @@ using namespace Render;
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
 constexpr uint64_t kMaxDocumentBytes = uint64_t{2} << 30;
-constexpr uint32_t kCacheVersion = 2;
+constexpr uint32_t kCacheVersion = 3;
 static_assert(sizeof(Vertex) == 14 * sizeof(float) && std::is_trivially_copyable_v<Vertex>);
 
 bool Cancelled(const ModelReadRequest& request)

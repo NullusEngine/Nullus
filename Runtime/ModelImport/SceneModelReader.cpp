@@ -17,6 +17,8 @@ void ApplySceneImportSettingsCore(NLS::Render::ImportedScene& scene)
     if (!settings.importMaterials)
     {
         scene.materials.clear();
+        for (auto& node : scene.nodes)
+            node.materialBindings.clear();
         for (auto& mesh : scene.meshes)
         {
             for (auto& primitive : mesh.primitives)

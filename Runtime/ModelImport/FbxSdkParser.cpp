@@ -56,11 +56,8 @@ using FbxPtr = std::unique_ptr<T, FbxSdkObjectDeleter>;
 
 struct MeshImportRecord
 {
-	uint32_t meshIndex = std::numeric_limits<uint32_t>::max();
-	std::string meshKey;
-	std::vector<uint32_t> materialIndices;
-	size_t firstPrimitiveIndex = 0u;
-	size_t primitiveCount = 0u;
+    std::string meshKey;
+    std::vector<uint32_t> sectionSlots;
 };
 
 struct FbxMaterialRegistry
@@ -354,27 +351,27 @@ void AddSurfaceMaterialChannels(
 }
 
 void BuildMaterials(
-	FbxScene* source,
-	ImportedScene& scene,
-	std::vector<std::string>& materialNames,
-	std::vector<std::string>* externalDependencies,
-	FbxMaterialRegistry& registry)
+    FbxScene* source,
+    ImportedScene& scene,
+    std::vector<std::string>& materialNames,
+    std::vector<std::string>* externalDependencies,
+    FbxMaterialRegistry& registry)
 {
-	const int materialCount = source ? source->GetMaterialCount() : 0;
-	for (int index = 0; index < materialCount; ++index)
-	{
-		FbxSurfaceMaterial* material = source->GetMaterial(index);
-		if (!material)
-			continue;
+    const int materialCount = source ? source->GetMaterialCount() : 0;
+    for (int index = 0; index < materialCount; ++index)
+    {
+        FbxSurfaceMaterial* material = source->GetMaterial(index);
+        if (!material)
+            continue;
 
-		ImportedSceneNamedRecord record;
-		record.sourceKey = IndexedKey("parser/material", static_cast<uint32_t>(index));
-		record.name = FbxName(material->GetName(), "Material", static_cast<uint32_t>(index));
-		materialNames.push_back(record.name);
-		registry.indexByMaterial.emplace(material, static_cast<uint32_t>(index));
-		AddSurfaceMaterialChannels(material, scene, record, registry.textureKeysByUri, externalDependencies);
-		scene.materials.push_back(std::move(record));
-	}
+        ImportedSceneNamedRecord record;
+        record.sourceKey = IndexedKey("parser/material", static_cast<uint32_t>(index));
+        record.name = FbxName(material->GetName(), "Material", static_cast<uint32_t>(index));
+        materialNames.push_back(record.name);
+        registry.indexByMaterial.emplace(material, static_cast<uint32_t>(scene.materials.size()));
+        AddSurfaceMaterialChannels(material, scene, record, registry.textureKeysByUri, externalDependencies);
+        scene.materials.push_back(std::move(record));
+    }
 }
 
 uint32_t ResolveNodeMaterialIndex(
@@ -391,21 +388,6 @@ uint32_t ResolveNodeMaterialIndex(
 
 	const auto found = registry.indexByMaterial.find(material);
 	return found != registry.indexByMaterial.end() ? found->second : kInvalidMaterialIndex;
-}
-
-std::vector<uint32_t> ResolveNodeMaterialIndices(
-	FbxNode* node,
-	const FbxMaterialRegistry& registry)
-{
-	std::vector<uint32_t> materialIndices;
-	if (!node)
-		return materialIndices;
-
-	const auto materialCount = node->GetMaterialCount();
-	materialIndices.reserve(static_cast<size_t>(std::max(0, materialCount)));
-	for (int index = 0; index < materialCount; ++index)
-		materialIndices.push_back(ResolveNodeMaterialIndex(node, static_cast<uint32_t>(index), registry));
-	return materialIndices;
 }
 
 uint32_t ResolvePolygonMaterialIndex(FbxMesh* mesh, const int polygonIndex)
@@ -1018,7 +1000,8 @@ void ProcessMesh(
     const FbxMaterialRegistry& materialRegistry,
     const uint32_t meshIndex,
     std::vector<ParsedMeshData>& parsedMeshes,
-    std::vector<uint32_t>& primitiveMaterialIndices)
+    std::vector<uint32_t>& primitiveMaterialIndices,
+    std::vector<uint32_t>& sectionSlots)
 {
     if (!mesh)
         return;
@@ -1038,7 +1021,6 @@ void ProcessMesh(
             continue;
 
         const auto slot = ResolvePolygonMaterialIndex(mesh, polygonIndex);
-        const auto polygonMaterialIndex = ResolveNodeMaterialIndex(node, slot, materialRegistry);
         const auto foundPrimitive = primitiveBySlot.find(slot);
         size_t primitiveIndex = 0u;
         if (foundPrimitive == primitiveBySlot.end())
@@ -1046,6 +1028,7 @@ void ProcessMesh(
             primitiveIndex = parsedMeshes.size();
             primitiveBySlot.emplace(slot, primitiveIndex);
 
+            const auto polygonMaterialIndex = ResolveNodeMaterialIndex(node, slot, materialRegistry);
             ParsedMeshData parsedMesh;
             parsedMesh.materialIndex = polygonMaterialIndex;
             parsedMesh.sourceMeshIndex = meshIndex;
@@ -1056,6 +1039,7 @@ void ProcessMesh(
             parsedMesh.indices.reserve(reserveCount);
             parsedMeshes.push_back(std::move(parsedMesh));
             primitiveMaterialIndices.push_back(polygonMaterialIndex);
+            sectionSlots.push_back(slot);
         }
         else
         {
@@ -1075,9 +1059,6 @@ void ProcessMesh(
                 globalScale,
                 parsedMesh);
     }
-
-    if (primitiveMaterialIndices.size() == 1u && !parsedMeshes.empty())
-        parsedMeshes.back().sourceKey = IndexedKey("parser/mesh", meshIndex);
 }
 
 void ConvertNurbsAndPatches(FbxManager* manager, FbxNode* node)
@@ -1122,38 +1103,28 @@ void ConfigureModelOnlyFbxImport(FbxIOSettings& ioSettings,const NLS::Animation:
 }
 
 void BuildMeshRecord(
-	const uint32_t meshIndex,
-	FbxMesh* sourceMesh,
-	const std::vector<uint32_t>& primitiveMaterialIndices,
-	ImportedScene& scene,
-	const std::string& meshName)
+    const uint32_t meshIndex,
+    FbxMesh* sourceMesh,
+    const std::vector<uint32_t>& primitiveMaterialIndices,
+    ImportedScene& scene,
+    const std::string& meshName)
 {
-	const auto meshKey = IndexedKey("parser/mesh", meshIndex);
-	const auto existing = std::find_if(
-		scene.meshes.begin(),
-		scene.meshes.end(),
-		[&meshKey](const ImportedSceneNamedRecord& mesh)
-		{
-			return mesh.sourceKey == meshKey;
-		});
-	if (existing != scene.meshes.end())
-		return;
+    const auto meshKey = IndexedKey("parser/mesh", meshIndex);
+    ImportedSceneNamedRecord record;
+    record.sourceKey = meshKey;
+    record.name = meshName.empty() ? "Mesh " + std::to_string(meshIndex) : meshName;
+    record.primitiveCount = static_cast<uint32_t>(primitiveMaterialIndices.size());
+    record.attributes = BuildMeshAttributes(sourceMesh);
 
-	ImportedSceneNamedRecord record;
-	record.sourceKey = meshKey;
-	record.name = meshName.empty() ? "Mesh " + std::to_string(meshIndex) : meshName;
-	record.primitiveCount = static_cast<uint32_t>(primitiveMaterialIndices.size());
-	record.attributes = BuildMeshAttributes(sourceMesh);
-
-	record.primitives.reserve(primitiveMaterialIndices.size());
-	for (const auto materialIndex : primitiveMaterialIndices)
-	{
-		ImportedScenePrimitive primitive;
-		if (materialIndex < scene.materials.size())
-			primitive.materialKey = IndexedKey("parser/material", materialIndex);
-		record.primitives.push_back(std::move(primitive));
-	}
-	scene.meshes.push_back(std::move(record));
+    record.primitives.reserve(primitiveMaterialIndices.size());
+    for (const auto materialIndex : primitiveMaterialIndices)
+    {
+        ImportedScenePrimitive primitive;
+        if (materialIndex < scene.materials.size())
+            primitive.materialKey = scene.materials[materialIndex].sourceKey;
+        record.primitives.push_back(std::move(primitive));
+    }
+    scene.meshes.push_back(std::move(record));
 }
 
 void ApplyNodeTransform(FbxNode* node, ImportedSceneNode& record, const double globalScale)
@@ -1176,93 +1147,74 @@ void ApplyNodeTransform(FbxNode* node, ImportedSceneNode& record, const double g
 }
 
 void ProcessNode(
-	FbxNode* node,
-	const std::string& parentKey,
-	const FbxAMatrix& parentTransform,
-	const bool bakeNodeTransforms,
-	const double globalScale,
-	std::vector<ParsedMeshData>& parsedMeshes,
-	ImportedScene& scene,
-	uint32_t& nextNodeIndex,
-	uint32_t& nextMeshIndex,
-	const FbxMaterialRegistry& materialRegistry,
-	std::unordered_map<FbxMesh*, MeshImportRecord>& importedMeshes)
+    FbxNode* node,
+    const std::string& parentKey,
+    const FbxAMatrix& parentTransform,
+    const bool bakeNodeTransforms,
+    const double globalScale,
+    std::vector<ParsedMeshData>& parsedMeshes,
+    ImportedScene& scene,
+    uint32_t& nextNodeIndex,
+    uint32_t& nextMeshIndex,
+    const FbxMaterialRegistry& materialRegistry,
+    std::unordered_map<FbxMesh*, MeshImportRecord>& importedMeshes)
 {
-	if (!node)
-		return;
+    if (!node)
+        return;
 
-	const auto nodeIndex = nextNodeIndex++;
-	const auto nodeKey = IndexedKey("parser/node", nodeIndex);
-	const auto nodeTransform = parentTransform * node->EvaluateLocalTransform();
+    const auto nodeIndex = nextNodeIndex++;
+    const auto nodeKey = IndexedKey("parser/node", nodeIndex);
+    const auto nodeTransform = parentTransform * node->EvaluateLocalTransform();
 
-	ImportedSceneNode nodeRecord;
-	nodeRecord.sourceKey = nodeKey;
-	nodeRecord.name = FbxName(node->GetName(), "Node", nodeIndex);
-	nodeRecord.parentKey = parentKey;
-	ApplyNodeTransform(node, nodeRecord, globalScale);
+    ImportedSceneNode nodeRecord;
+    nodeRecord.sourceKey = nodeKey;
+    nodeRecord.name = FbxName(node->GetName(), "Node", nodeIndex);
+    nodeRecord.parentKey = parentKey;
+    ApplyNodeTransform(node, nodeRecord, globalScale);
 
-	if (FbxMesh* mesh = node->GetMesh())
-	{
-		const auto foundMesh = !bakeNodeTransforms ? importedMeshes.find(mesh) : importedMeshes.end();
-		const auto nodeMaterialIndices = ResolveNodeMaterialIndices(node, materialRegistry);
-		if (foundMesh != importedMeshes.end() &&
-			foundMesh->second.materialIndices == nodeMaterialIndices)
-		{
-			nodeRecord.meshKey = foundMesh->second.meshKey;
-		}
-		else
-		{
-			const auto meshIndex = nextMeshIndex++;
-			const size_t firstPrimitiveIndex = parsedMeshes.size();
-			std::vector<uint32_t> primitiveMaterialIndices;
-			ProcessMesh(
-				mesh,
-				nodeTransform,
-				bakeNodeTransforms,
-				globalScale,
-				node,
-				materialRegistry,
-				meshIndex,
-				parsedMeshes,
-				primitiveMaterialIndices);
+    if (FbxMesh* mesh = node->GetMesh())
+    {
+        const auto foundMesh = !bakeNodeTransforms ? importedMeshes.find(mesh) : importedMeshes.end();
+        if (foundMesh != importedMeshes.end())
+        {
+            const auto& source = foundMesh->second;
+            nodeRecord.meshKey = source.meshKey;
+            nodeRecord.materialBindings.reserve(source.sectionSlots.size());
+            for (const auto slot : source.sectionSlots)
+            {
+                const auto material = ResolveNodeMaterialIndex(node, slot, materialRegistry);
+                nodeRecord.materialBindings.push_back(material < scene.materials.size() ? scene.materials[material].sourceKey : std::string{});
+            }
+        }
+        else
+        {
+            const auto meshIndex = nextMeshIndex++;
+            MeshImportRecord record;
+            record.meshKey = IndexedKey("parser/mesh", meshIndex);
+            std::vector<uint32_t> primitiveMaterialIndices;
+            ProcessMesh(mesh, nodeTransform, bakeNodeTransforms, globalScale, node, materialRegistry, meshIndex, parsedMeshes, primitiveMaterialIndices, record.sectionSlots);
+            BuildMeshRecord(meshIndex, mesh, primitiveMaterialIndices, scene, FbxName(mesh->GetName(), "Mesh", meshIndex));
+            nodeRecord.meshKey = record.meshKey;
+            if (!bakeNodeTransforms)
+                importedMeshes.emplace(mesh, std::move(record));
+        }
+    }
 
-			for (size_t primitiveIndex = firstPrimitiveIndex; primitiveIndex < parsedMeshes.size(); ++primitiveIndex)
-				parsedMeshes[primitiveIndex].sourceMeshIndex = meshIndex;
+    scene.nodes.push_back(std::move(nodeRecord));
 
-			BuildMeshRecord(
-				meshIndex,
-				mesh,
-				primitiveMaterialIndices,
-				scene,
-				FbxName(mesh->GetName(), "Mesh", meshIndex));
-
-			MeshImportRecord meshRecord;
-			meshRecord.meshIndex = meshIndex;
-			meshRecord.meshKey = IndexedKey("parser/mesh", meshIndex);
-			meshRecord.materialIndices = std::move(primitiveMaterialIndices);
-			meshRecord.firstPrimitiveIndex = firstPrimitiveIndex;
-			meshRecord.primitiveCount = parsedMeshes.size() - firstPrimitiveIndex;
-			if (!bakeNodeTransforms)
-				importedMeshes.emplace(mesh, meshRecord);
-			nodeRecord.meshKey = meshRecord.meshKey;
-		}
-	}
-
-	scene.nodes.push_back(std::move(nodeRecord));
-
-	for (int childIndex = 0; childIndex < node->GetChildCount(); ++childIndex)
-		ProcessNode(
-			node->GetChild(childIndex),
-			nodeKey,
-			nodeTransform,
-			bakeNodeTransforms,
-			globalScale,
-			parsedMeshes,
-			scene,
-			nextNodeIndex,
-			nextMeshIndex,
-			materialRegistry,
-			importedMeshes);
+    for (int childIndex = 0; childIndex < node->GetChildCount(); ++childIndex)
+        ProcessNode(
+            node->GetChild(childIndex),
+            nodeKey,
+            nodeTransform,
+            bakeNodeTransforms,
+            globalScale,
+            parsedMeshes,
+            scene,
+            nextNodeIndex,
+            nextMeshIndex,
+            materialRegistry,
+            importedMeshes);
 }
 
 bool LoadFbxScene(

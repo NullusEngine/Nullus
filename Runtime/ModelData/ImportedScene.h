@@ -4,6 +4,7 @@
 #include <Animation/ImportSettings.h>
 
 #include <cstdint>
+#include <optional>
 #include <map>
 #include <string>
 #include <vector>
@@ -114,6 +115,19 @@ struct ImportedSceneNode
     std::vector<double> scale;
     std::string sourceIdentity;
     std::string fingerprint;
+    /// Section order, including unbound slots. An empty vector inherits mesh materials.
+    std::vector<std::string> materialBindings;
+
+    /**
+     * @brief Resolve a renderer slot for this instance.
+     * @param mesh Source mesh referenced by this node.
+     * @param section Zero-based source section.
+     * @return Material identity or an empty string for an unbound slot.
+     */
+    const std::string& MaterialForSection(const ImportedSceneNamedRecord& mesh, size_t section) const
+    {
+        return materialBindings.empty() ? mesh.primitives.at(section).materialKey : materialBindings.at(section);
+    }
 };
 
 struct ImportedSceneBuffer
@@ -206,11 +220,19 @@ struct ImportedScene
     std::map<std::string, uint32_t> skinnedMeshSections;
 };
 
+/// @brief Source of a separately published deformation section.
+struct ImportedMeshSection
+{
+    std::string meshKey;
+    uint32_t ordinal = 0;
+};
+
 struct GeneratedSceneSubAsset
 {
     ImportedSceneSubAssetType type = ImportedSceneSubAssetType::Model;
     std::string key;
     std::string sourceKey;
     std::string displayName;
+    std::optional<ImportedMeshSection> section;
 };
 }

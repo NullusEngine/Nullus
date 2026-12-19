@@ -1663,8 +1663,8 @@ NLS_LONG_RUNNING_TEST(AssetPrefabPipelineIntegrationPerformanceTests, BuildsGene
     EXPECT_EQ(buildStage->counters.at("nodeCount"), 2u);
     ASSERT_TRUE(buildStage->counters.contains("meshIndexCount"));
     EXPECT_EQ(buildStage->counters.at("meshIndexCount"), 1u);
-    ASSERT_TRUE(buildStage->counters.contains("directMeshChildParentIndexCount"));
-    EXPECT_EQ(buildStage->counters.at("directMeshChildParentIndexCount"), 1u);
+    ASSERT_TRUE(buildStage->counters.contains("splitMeshCount"));
+    EXPECT_EQ(buildStage->counters.at("splitMeshCount"), 0u);
     const auto* buildValidationStage = FindPrefabStage(buildSnapshot, "ValidatePrefabArtifact");
     ASSERT_NE(buildValidationStage, nullptr);
     ASSERT_TRUE(buildValidationStage->counters.contains("resolvedAssetIndexKeyCount"));

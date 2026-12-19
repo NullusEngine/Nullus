@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,8 +22,6 @@ namespace NLS::Render
 {
 // Declared here because SceneImportPipeline.h includes this header; the
 // definitions live in SceneImportPipeline.cpp.
-NLS_RENDER_API std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(
-    const std::string& meshKey);
 NLS_RENDER_API std::string BuildPrimitiveMeshSourceKey(
     const std::string& meshKey,
     size_t primitiveIndex);
@@ -116,41 +113,6 @@ namespace HlodProxyDetail
             return candidate.sourceKey == materialKey;
         });
     return found != scene.materials.end() ? &*found : nullptr;
-}
-
-// The single material a proxy can render. A node without a resolvable material
-// cannot join a proxy because the proxy mesh and renderer carry one slot.
-[[nodiscard]] inline std::string ResolveProxyMaterialKey(
-    const ImportedScene& scene,
-    const std::string& meshKey)
-{
-    const auto found = std::find_if(
-        scene.meshes.begin(),
-        scene.meshes.end(),
-        [&meshKey](const ImportedSceneNamedRecord& candidate)
-        {
-            return candidate.sourceKey == meshKey;
-        });
-    if (found != scene.meshes.end())
-    {
-        if (found->primitives.size() != 1u)
-            return {};
-        return found->primitives.front().materialKey;
-    }
-
-    if (const auto parsed = ParsePrimitiveMeshSourceKey(meshKey))
-    {
-        const auto parent = std::find_if(
-            scene.meshes.begin(),
-            scene.meshes.end(),
-            [&parsed](const ImportedSceneNamedRecord& candidate)
-            {
-                return candidate.sourceKey == parsed->first;
-            });
-        if (parent != scene.meshes.end() && parsed->second < parent->primitives.size())
-            return parent->primitives[parsed->second].materialKey;
-    }
-    return {};
 }
 
 [[nodiscard]] inline const ImportedSceneNamedRecord* FindMeshRecord(
@@ -337,35 +299,20 @@ private:
 
         const auto anchor = worldMatrices.ResolveAnchor(node.sourceKey);
 
-        if (mesh->primitives.size() <= 1u)
-        {
-            const auto materialKey = ResolveProxyMaterialKey(scene, node.meshKey);
-            if (materialKey.empty())
-                return residuals;
-            const auto* material = FindMaterialRecord(scene, materialKey);
-            if (material == nullptr || !IsProxyCompatibleMaterial(*material))
-                return residuals;
-            residuals.push_back({node.sourceKey, materialKey, node.meshKey, node.sourceKey, anchor});
+        if (!node.materialBindings.empty() && node.materialBindings.size() != mesh->primitives.size())
             return residuals;
-        }
-
-        // The scene proxy registry uses the same per-draw key for grouped meshes.
-        for (size_t primitiveIndex = 0u; primitiveIndex < mesh->primitives.size(); ++primitiveIndex)
+        const bool grouped = mesh->primitives.size() > 1u;
+        for (size_t ordinal = 0; ordinal < mesh->primitives.size(); ++ordinal)
         {
-            const auto materialKey = mesh->primitives[primitiveIndex].materialKey;
-            if (materialKey.empty())
-                continue;
+            const auto& materialKey = node.MaterialForSection(*mesh, ordinal);
             const auto* material = FindMaterialRecord(scene, materialKey);
-            if (material == nullptr || !IsProxyCompatibleMaterial(*material))
+            if (!material || !IsProxyCompatibleMaterial(*material))
                 continue;
-            residuals.push_back({
-                node.sourceKey + ":primitive:" + std::to_string(primitiveIndex),
-                materialKey,
-                ParsePrimitiveMeshSourceKey(node.meshKey).has_value()
-                    ? node.meshKey
-                    : BuildPrimitiveMeshSourceKey(node.meshKey, primitiveIndex),
-                node.sourceKey,
-                anchor});
+            residuals.push_back({grouped ? node.sourceKey + ":primitive:" + std::to_string(ordinal) : node.sourceKey,
+                                 materialKey,
+                                 grouped ? BuildPrimitiveMeshSourceKey(node.meshKey, ordinal) : node.meshKey,
+                                 node.sourceKey,
+                                 anchor});
         }
         return residuals;
     };

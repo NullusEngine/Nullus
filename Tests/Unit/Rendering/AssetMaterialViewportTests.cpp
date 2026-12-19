@@ -8,8 +8,10 @@
 #include "Rendering/Assets/MaterialConversion.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -293,12 +295,62 @@ TEST(AssetMaterialViewportTests, GeneratedModelPrefabUsesMeshPrimitiveMaterialSl
     EXPECT_TRUE(bodyBinding->resolved);
     EXPECT_EQ(bodyBinding->reference.subAssetKey, "material:material/body");
 
-    EXPECT_EQ(FindSceneBinding(bindings, "Blade MeshRenderer", 0u), nullptr);
-
-    const auto* bladeBinding = FindSceneBinding(bindings, "Blade MeshRenderer", 1u);
+    EXPECT_EQ(FindSceneBinding(bindings, "Blade MeshRenderer", 1u), nullptr);
+    const auto* bladeBinding = FindSceneBinding(bindings, "Blade MeshRenderer", 0u);
     ASSERT_NE(bladeBinding, nullptr);
     EXPECT_TRUE(bladeBinding->resolved);
     EXPECT_EQ(bladeBinding->reference.subAssetKey, "material:material/blade");
+    const auto preview = NLS::Editor::AssetDatabase::GetMaterialPreviewBindings(prefab.artifact, runtimeDatabase);
+    const auto* bladePreview = FindEditorBinding(preview, "Blade MeshRenderer", 0u);
+    ASSERT_NE(bladePreview, nullptr);
+    EXPECT_EQ(bladePreview->reference, bladeBinding->reference);
+    EXPECT_EQ(bladePreview->artifactPath, bladeBinding->artifactPath);
+}
+
+TEST(AssetMaterialViewportTests, SharedGeometryPreservesInstanceBindingsAcrossPrefabAndProxyPlanning)
+{
+    auto scene = MakeSingleMaterialScene("c1010101-0101-4101-8101-010101010101", "Shared", "body/primitive/7", "mat/red", "Red");
+    scene.materials.push_back({"mat/blue", "Blue"});
+    auto& mesh = scene.meshes.front();
+    mesh.primitives.emplace_back();
+    mesh.primitives.push_back(mesh.primitives.front());
+    scene.nodes.front().meshKey.clear();
+    scene.nodes.push_back({"left", "Left", "node/root", mesh.sourceKey, ""});
+    scene.nodes.push_back({"right", "Right", "node/root", mesh.sourceKey, ""});
+    scene.nodes.back().materialBindings = {"mat/blue", "", "mat/red"};
+    const auto plans = NLS::Render::BuildImportedHlodProxyClusterPlans(scene);
+    ASSERT_EQ(plans.size(), 1u);
+    EXPECT_EQ(plans.front().materialKey, "mat/red");
+    EXPECT_EQ(plans.front().childSourceKeys.size(), 3u);
+    const auto generated = NLS::Render::GenerateSceneSubAssets(scene, plans);
+    EXPECT_EQ(std::count_if(generated.begin(), generated.end(), [](const auto& asset)
+                            { return asset.type == NLS::Render::ImportedSceneSubAssetType::Mesh; }),
+              1);
+    const auto manifest = MakeGeneratedModelManifest(scene, {"material:mat/red", "material:mat/blue"});
+    const auto prefab = NLS::Engine::BuildGeneratedModelPrefab(scene, generated, manifest, plans);
+    ASSERT_FALSE(prefab.diagnostics.HasErrors());
+    const auto database = MakeRuntimeDatabase(manifest);
+    const auto bindings = NLS::Engine::ResolveSceneRendererMaterialBindings(prefab.artifact, database);
+    const auto preview = NLS::Editor::AssetDatabase::GetMaterialPreviewBindings(prefab.artifact, database);
+    ASSERT_EQ(bindings.size(), 4u);
+    for (const auto* name : {"Left MeshRenderer", "Right MeshRenderer"})
+    {
+        EXPECT_EQ(FindSceneBinding(bindings, name, 1u), nullptr);
+        EXPECT_EQ(FindEditorBinding(preview, name, 1u), nullptr);
+        for (const auto slot : {0u, 2u})
+        {
+            const auto* binding = FindSceneBinding(bindings, name, slot);
+            const auto* editor = FindEditorBinding(preview, name, slot);
+            ASSERT_NE(binding, nullptr);
+            ASSERT_NE(editor, nullptr);
+            EXPECT_TRUE(binding->resolved);
+            const bool blue = std::string_view(name) == "Right MeshRenderer" && slot == 0u;
+            EXPECT_EQ(binding->reference.subAssetKey, blue ? "material:mat/blue" : "material:mat/red");
+            EXPECT_EQ(editor->reference, binding->reference);
+        }
+    }
+    scene.nodes.back().materialBindings.pop_back();
+    EXPECT_TRUE(NLS::Engine::BuildGeneratedModelPrefab(scene, generated, manifest, plans).diagnostics.HasErrors());
 }
 
 TEST(AssetMaterialViewportTests, PrimitiveWithoutMaterialDoesNotFallbackToEverySceneMaterial)

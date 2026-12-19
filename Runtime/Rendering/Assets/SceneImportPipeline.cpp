@@ -72,13 +72,18 @@ void AddMeshSubAssets(
     std::vector<NLS::Render::GeneratedSceneSubAsset>& outRecords,
     const NLS::Render::ImportedScene& scene)
 {
+    std::unordered_set<std::string_view> skinned;
+    for (const auto& node : scene.nodes)
+        if (!node.skinKey.empty())
+            skinned.emplace(node.meshKey);
     for (const auto& mesh : scene.meshes)
     {
         const auto sourceKey = mesh.sourceKey.empty() ? mesh.name : mesh.sourceKey;
         if (sourceKey.empty())
             continue;
 
-        if (!NLS::Render::RequiresPrimitiveMeshAssets(scene, mesh))
+        const bool deformed = mesh.morphTargetCount || !mesh.skinKey.empty() || skinned.contains(sourceKey);
+        if (mesh.primitives.size() <= 1 || !deformed)
         {
             AddSubAsset(outRecords, NLS::Render::ImportedSceneSubAssetType::Mesh, sourceKey, mesh.name);
             continue;
@@ -91,6 +96,7 @@ void AddMeshSubAssets(
                 NLS::Render::ImportedSceneSubAssetType::Mesh,
                 NLS::Render::BuildPrimitiveMeshSourceKey(sourceKey, index),
                 mesh.name + " Primitive " + std::to_string(index));
+            outRecords.back().section = NLS::Render::ImportedMeshSection{sourceKey, static_cast<uint32_t>(index)};
         }
     }
 }
@@ -134,12 +140,6 @@ const char* ToSubAssetPrefix(const ImportedSceneSubAssetType type)
     case ImportedSceneSubAssetType::HlodProxy: return "hlod-proxy";
     default: return "unknown";
     }
-}
-
-bool RequiresPrimitiveMeshAssets(const ImportedScene& scene, const ImportedSceneNamedRecord& mesh)
-{
-    return mesh.primitives.size() > 1u && (mesh.morphTargetCount != 0u || !mesh.skinKey.empty() || std::any_of(scene.nodes.begin(), scene.nodes.end(), [&](const ImportedSceneNode& node)
-                                                                                                               { return node.meshKey == mesh.sourceKey && !node.skinKey.empty(); }));
 }
 
 std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, const size_t primitiveIndex)

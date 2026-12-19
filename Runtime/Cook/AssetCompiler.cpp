@@ -2404,8 +2404,14 @@ void CookSource(
     // files on every ArtifactWriter cancellation poll.
     const auto uncapturedSourceChanged = [&]
     {
-        return !binding->captureSource && !incrementalModel &&
-            (HashFile(source) != sourceHash || HashMeta(metaPath, meta, metaIsFile) != metaHash);
+        if (binding->captureSource || incrementalModel)
+            return false;
+        if (HashFile(source) != sourceHash || HashMeta(metaPath, meta, metaIsFile) != metaHash)
+            return true;
+        if (assetType != AssetType::ModelScene)
+            return false;
+        return std::any_of(request.dependencies.begin(), request.dependencies.end(), [&](const auto& dependency)
+                           { return dependency.kind == AssetDependencyKind::SourceFileHash && dependency.value != sourceRelative && dependency.value != metaRelative && !SourceDependencyMatches(options, dependency); });
     };
     if (options.assetProgress)
         options.assetProgress(source, CookAssetStage::BeforeArtifactWrite);

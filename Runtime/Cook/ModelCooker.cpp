@@ -249,49 +249,44 @@ std::optional<std::filesystem::path> ResolveTextureSource(
     return std::nullopt;
 }
 
-void AddResolvedSourceFileDependency(
-    const CookOptions& options,
-    const std::filesystem::path& resolved,
-    std::vector<AssetDependencyRecord>& dependencies)
+bool RecordModelInputs(const CookOptions& options, const std::filesystem::path& source,
+                       const NLS::Render::ModelDocument& model, std::vector<AssetDependencyRecord>& dependencies, std::string& error)
 {
-    const auto relative = resolved.lexically_relative(options.projectRoot).lexically_normal();
-    if (relative.empty() || relative.has_root_path() || relative.generic_string().starts_with(".."))
-        return;
-
-    const auto value = relative.generic_string();
-    const auto hash = NLS::Core::BuildArtifactStorageFileNameFromFile(resolved);
-    const auto duplicate = std::find_if(
-        dependencies.begin(),
-        dependencies.end(),
-        [&value, &hash](const AssetDependencyRecord& dependency)
-        {
-            return dependency.kind == AssetDependencyKind::SourceFileHash &&
-                dependency.value == value && dependency.hashOrVersion == hash;
-        });
-    if (duplicate == dependencies.end())
+    std::map<std::string, std::string> files;
+    const auto projectPath = [&](const std::filesystem::path& path)
     {
-        dependencies.push_back({
-            AssetDependencyKind::SourceFileHash,
-            value,
-            hash
-        });
-    }
-}
-
-void AddParserSourceFileDependencies(
-    const CookOptions& options,
-    const std::filesystem::path& modelSource,
-    const std::vector<std::string>& externalDependencies,
-    std::vector<AssetDependencyRecord>& dependencies)
-{
-    for (const auto& uri : externalDependencies)
+        const auto relative = path.lexically_normal().lexically_relative(options.projectRoot);
+        return relative.empty() || relative.has_root_path() || *relative.begin() == ".." ? std::string{} : relative.generic_string();
+    };
+    // A sidecar can change after the reader closes it. Publish the digest of the
+    // bytes actually decoded so the publication guard can reject that race.
+    for (const auto& [name, hash] : model.readInputs)
     {
-        const auto resolved = ResolveTextureSource(options, modelSource, uri);
-        if (!resolved.has_value())
+        const auto relative = projectPath(name);
+        if (relative.empty())
             continue;
-
-        AddResolvedSourceFileDependency(options, *resolved, dependencies);
+        if (!hash.empty())
+            files.emplace(relative, hash);
     }
+    for (const auto& uri : model.externalFiles)
+    {
+        const auto resolved = ResolveTextureSource(options, source, uri);
+        if (!resolved)
+            continue;
+        const auto relative = projectPath(*resolved);
+        if (relative.empty() || files.contains(relative))
+            continue;
+        auto digest = Core::BuildArtifactStorageFileNameFromFile(*resolved);
+        if (digest.empty())
+        {
+            error = "Model input could not be read: " + relative;
+            return false;
+        }
+        files.emplace(relative, std::move(digest));
+    }
+    for (auto& [path, hash] : files)
+        dependencies.push_back({AssetDependencyKind::SourceFileHash, path, std::move(hash)});
+    return true;
 }
 
 EModelParserFlags GetModelMetadata(const std::string& path)
@@ -728,7 +723,6 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
     auto& model = *result.document;
     auto& meshes = model.geometry;
     auto& scene = model.scene;
-    auto& externalDependencies = model.externalFiles;
     if (!NLS::Render::AttachAnimationSceneData(source, scene, database, options.projectRoot, options.target.artifactPlatform, error))
         return false;
     for (const auto& diagnostic : scene.diagnostics)
@@ -754,11 +748,8 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             "static-mesh-lod-build-pipeline",
             "2"});
     }
-    AddParserSourceFileDependencies(
-        options,
-        source,
-        externalDependencies,
-        output.dependencies);
+    if (!RecordModelInputs(options, source, model, output.dependencies, error))
+        return false;
 
     // Assimp exposes glTF material textures as generic channels. Map those
     // channels back to the named PBR slots the shared material converter

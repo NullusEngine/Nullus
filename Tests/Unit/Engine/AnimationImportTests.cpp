@@ -1,4 +1,5 @@
-#include <Rendering/Assets/SceneImportPipeline.h>
+#include <Cook/CookTypes.h>
+#include <Assets/ImportedAssetDB.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <Rendering/Assets/SceneImportPipeline.h>
@@ -114,6 +115,59 @@ TEST_F(AnimationFixture, ModelDocumentCacheRestoresIndependentGeometryAndAnimati
     EXPECT_FALSE(scaled.reusedDocument);
     EXPECT_EQ(scaled.document->geometry.at(0).vertices.at(1).position[0],
               warm.document->geometry.at(0).vertices.at(1).position[0] * 2);
+}
+
+TEST_F(AnimationFixture, ChangedModelBufferBeforePublicationKeepsPreviousMesh)
+{
+    using namespace NLS;
+    const auto assets = root / "Assets";
+    std::filesystem::create_directories(assets);
+    const auto source = assets / "mesh.gltf";
+    const auto buffer = assets / "mesh.bin";
+    std::ofstream(source) << R"({"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"count":3,"type":"VEC3","componentType":5126}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}]})";
+    const auto update = [&](float x)
+    {
+        const float positions[] = {0, 0, 0, x, 0, 0, 0, 1, 0};
+        std::ofstream(buffer, std::ios::binary).write(reinterpret_cast<const char*>(positions), sizeof(positions));
+    };
+    update(1);
+    auto meta = Core::AssetMeta::CreateForAsset(source);
+    meta.settings["MODEL_IMPORT_MATERIALS"] = "false";
+    meta.settings["GENERATE_HLOD_PROXIES"] = "false";
+    Cook::CookOptions options;
+    options.projectRoot = root;
+    options.assetsRoot = assets;
+    options.artifactRoot = root / "Library" / "Artifacts";
+    options.stagingRoot = root / "Library" / "ArtifactStaging";
+    options.artifactDatabasePath = root / "Library" / "ArtifactDB";
+    options.target.artifactPlatform = "editor";
+    Core::ImportedAssetDB database;
+    const auto initial = Cook::AssetCompiler::CookAsset(options, source, meta, database, false);
+    ASSERT_EQ(initial.cooked, 1u) << initial.FormatSummary();
+    const auto previous = database.BuildManifestForSource(meta.id, "editor");
+    ASSERT_TRUE(previous);
+    update(2);
+    bool changed = false;
+    options.assetProgress = [&](const std::filesystem::path&, Cook::CookAssetStage stage)
+    {
+        if (stage == Cook::CookAssetStage::BeforeArtifactWrite)
+        {
+            update(3);
+            changed = true;
+        }
+    };
+    const auto rejected = Cook::AssetCompiler::CookAsset(options, source, meta, database, false);
+    ASSERT_TRUE(changed) << rejected.FormatSummary();
+    EXPECT_EQ(rejected.failed, 1u);
+    EXPECT_EQ(database.BuildManifestForSource(meta.id, "editor"), previous);
+    options.assetProgress = {};
+    const auto recovered = Cook::AssetCompiler::CookAsset(options, source, meta, database, false);
+    ASSERT_EQ(recovered.cooked, 1u) << recovered.FormatSummary();
+    const auto current = database.BuildManifestForSource(meta.id, "editor");
+    ASSERT_TRUE(current);
+    const auto hash = Core::BuildArtifactStorageFileNameFromFile(buffer);
+    EXPECT_TRUE(std::any_of(current->dependencies.begin(), current->dependencies.end(), [&](const auto& dep)
+                            { return dep.kind == Core::AssetDependencyKind::SourceFileHash && dep.value == "Assets/mesh.bin" && dep.hashOrVersion == hash; }));
 }
 
 TEST_F(AnimationFixture, ModelDocumentCacheChecksExternalGeometryAndRecoversCorruption)

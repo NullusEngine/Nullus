@@ -1443,7 +1443,6 @@ namespace NLS::Render
             }
 
             (void)Detail::RecordPendingUiRgba8TextureUploads(impl, frameContext, commandBuffer);
-            (void)Detail::RecordPendingTextureRuntimeUploads(impl, frameContext, commandBuffer);
 
             impl.uiOverlayRenderer.SetTextureRegistry(&impl.uiTextureRegistry);
             const auto backbufferView = passInput.targetsSwapchain ? frameContext.swapchainBackbufferView
@@ -2374,6 +2373,10 @@ namespace NLS::Render
             return (std::max)(required, (std::min)(current, RHIFrameContext::MaxRetainedCommandResourceSlots));
         }
 
+        constexpr size_t kExtractionSlot = 0u;
+        constexpr size_t kTextureUploadSlot = 1u;
+        constexpr size_t kReservedAuxiliarySlots = 2u;
+
         RHIFrameContext::AuxiliaryCommandResources AcquireAuxiliaryCommandResources(
             DriverImpl& impl, RHIFrameContext& frameContext, size_t index, const std::string& name)
         {
@@ -2414,8 +2417,8 @@ namespace NLS::Render
             // no longer uses them. The frame-slot GPU fence has already retired.
             for (size_t index = requiredSlotCount; index < retained; ++index)
                 if (frameContext.parallelCommandBuffers[index]) frameContext.parallelCommandBuffers[index]->Reset();
-                frameContext.auxiliaryCommandResources.resize((std::max)(requiredSlotCount + 1u,
-                    (std::min)(frameContext.auxiliaryCommandResources.size(), RHIFrameContext::MaxRetainedCommandResourceSlots + 1u)));
+            frameContext.auxiliaryCommandResources.resize((std::max)(requiredSlotCount + kReservedAuxiliarySlots,
+                                                                     (std::min)(frameContext.auxiliaryCommandResources.size(), RHIFrameContext::MaxRetainedCommandResourceSlots + kReservedAuxiliarySlots)));
 
             for (const auto workUnitIndex : parallelEligibleIndices)
             {
@@ -2797,8 +2800,7 @@ namespace NLS::Render
                         recordedWorkUnit.queueRelease = std::make_unique<RecordedParallelCommandWorkUnit>();
                         auto& release = *recordedWorkUnit.queueRelease;
                         release.workUnit.commandInput.queueType = QueueType::Graphics;
-                        auto resources = AcquireAuxiliaryCommandResources(impl, frameContext,
-                            resourceIndex + 1u, workUnit.debugName + "::QueueRelease");
+                        auto resources = AcquireAuxiliaryCommandResources(impl, frameContext, resourceIndex + kReservedAuxiliarySlots, workUnit.debugName + "::QueueRelease");
                         release.commandPool = std::move(resources.pool);
                         release.commandBuffer = std::move(resources.buffer);
                         if (release.commandBuffer == nullptr)
@@ -3539,7 +3541,7 @@ namespace NLS::Render
             {
                 batch.postPassTransitions.emplace();
                 auto& post = *batch.postPassTransitions;
-                auto resources = AcquireAuxiliaryCommandResources(impl, frameContext, 0u, "FrameExtraction");
+                auto resources = AcquireAuxiliaryCommandResources(impl, frameContext, kExtractionSlot, "FrameExtraction");
                 post.commandPool = std::move(resources.pool);
                 post.commandBuffer = std::move(resources.buffer);
                 if (post.commandBuffer == nullptr)
@@ -5514,107 +5516,91 @@ namespace NLS::Render
         return recordedCount;
     }
 
+    namespace
+    {
+    // A reusable frame fence can still carry its previous signal during recording.
+    // Only the owner of the matching frame slot may publish this batch.
+    void FinishTextureUploads(DriverImpl& impl, uint64_t frameIndex, bool success, FrameResourceSlot* keepAlive = nullptr)
+    {
+        std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
+        auto& uploads = impl.recordedTextureRuntimeUploads;
+        const auto finish = [&](DriverImpl::RecordedTextureRuntimeUpload& upload)
+        {
+            if (upload.frameIndex != frameIndex)
+                return false;
+            if (keepAlive)
+                keepAlive->ownedResources.push_back(upload.texture);
+            if (impl.canceledTextureRuntimeUploadRequestIds.erase(upload.requestId) != 0u)
+            {
+                impl.textureRuntimeUploadCanceledCount.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            auto& result = impl.completedTextureRuntimeUploads[upload.requestId];
+            result.success = success;
+            if (success)
+                result.texture = std::move(upload.texture);
+            else
+                result.diagnostic = "Texture upload frame failed to submit";
+            return true;
+        };
+        std::erase_if(uploads, finish);
+    }
+    } // namespace
+
     size_t Detail::RecordPendingTextureRuntimeUploads(
         DriverImpl& impl,
         Render::RHIFrameContext& frameContext,
         Render::RHICommandBuffer& commandBuffer)
     {
-        constexpr size_t kMaxTextureUploadsPerBatch = 8u;
-        constexpr size_t kMaxTextureUploadBytesPerBatch = 32u * 1024u * 1024u;
-
         auto publishResult = [&impl](
             const uint64_t requestId,
             DriverImpl::CompletedTextureRuntimeUpload result)
         {
             std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
             if (impl.canceledTextureRuntimeUploadRequestIds.erase(requestId) != 0u)
+            {
+                impl.textureRuntimeUploadCanceledCount.fetch_add(1u, std::memory_order_relaxed);
                 return;
+            }
             impl.completedTextureRuntimeUploads[requestId] = std::move(result);
         };
 
-        std::vector<DriverImpl::RecordedTextureRuntimeUpload> recordedUploads;
-        {
-            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-            recordedUploads.swap(impl.recordedTextureRuntimeUploads);
-        }
-
-        std::vector<DriverImpl::RecordedTextureRuntimeUpload> stillPending;
-        for (auto& recorded : recordedUploads)
-        {
-            bool canceled = false;
-            {
-                std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-                canceled = impl.canceledTextureRuntimeUploadRequestIds.find(recorded.requestId) !=
-                    impl.canceledTextureRuntimeUploadRequestIds.end();
-            }
-
-            const auto status = recorded.completion != nullptr
-                ? recorded.completion->Poll()
-                : Render::RHICompletionStatus { Render::RHICompletionStatusCode::Success, {} };
-            if (status.code == Render::RHICompletionStatusCode::Pending)
-            {
-                stillPending.push_back(std::move(recorded));
-                continue;
-            }
-            if (canceled)
-            {
-                std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-                impl.canceledTextureRuntimeUploadRequestIds.erase(recorded.requestId);
-                continue;
-            }
-
-            DriverImpl::CompletedTextureRuntimeUpload completed;
-            completed.success = status.Succeeded();
-            completed.texture = status.Succeeded() ? std::move(recorded.texture) : nullptr;
-            completed.diagnostic = status.Succeeded()
-                ? std::string {}
-                : (status.message.empty()
-                    ? "Texture runtime upload did not complete successfully"
-                    : status.message);
-            publishResult(recorded.requestId, std::move(completed));
-        }
-
-        if (impl.explicitDevice == nullptr ||
-            frameContext.uploadContext == nullptr ||
-            frameContext.frameFence == nullptr)
-        {
-            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-            for (auto& recorded : stillPending)
-                impl.recordedTextureRuntimeUploads.push_back(std::move(recorded));
+        if (!impl.explicitDevice || !frameContext.uploadContext || !frameContext.frameFence)
             return 0u;
-        }
 
         std::vector<DriverImpl::PendingTextureRuntimeUpload> pendingUploads;
         {
             std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-            pendingUploads.swap(impl.pendingTextureRuntimeUploads);
-            for (auto& recorded : stillPending)
-                impl.recordedTextureRuntimeUploads.push_back(std::move(recorded));
+            auto& queue = impl.pendingTextureRuntimeUploads;
+            if (queue.empty())
+                return 0u;
+            const auto count = (std::min)(queue.size(), TextureRuntimeUploadRequest::MaxBatchTextures);
+            pendingUploads.reserve(count);
+            size_t remaining = TextureRuntimeUploadRequest::MaxBatchBytes;
+            for (auto it = queue.begin(); it != queue.end() && pendingUploads.size() < count && remaining;)
+            {
+                const auto bytes = it->request.ByteSize();
+                if (!pendingUploads.empty() && bytes > remaining)
+                {
+                    ++it;
+                    continue;
+                }
+                remaining -= (std::min)(remaining, bytes);
+                pendingUploads.push_back(std::move(*it));
+                it = queue.erase(it);
+            }
         }
-        if (pendingUploads.empty())
-            return 0u;
 
-        std::vector<DriverImpl::PendingTextureRuntimeUpload> deferredUploads;
+        NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::RecordTextureUploads");
         Render::UploadBatchRequest batchRequest;
         batchRequest.completionFence = frameContext.frameFence;
         batchRequest.requireRecordedBackendWork = true;
         batchRequest.debugName = "TextureRuntimeUploadBatch";
         std::vector<std::shared_ptr<Render::RHITexture>> batchTextures;
-        std::vector<size_t> batchRequestIds;
+        std::vector<uint64_t> batchRequestIds;
         std::vector<size_t> batchByteCounts;
-        size_t batchBytes = 0u;
-
         for (auto& pending : pendingUploads)
         {
-            const size_t byteCount = pending.request.ByteSize();
-            if (batchRequestIds.size() >= kMaxTextureUploadsPerBatch ||
-                (!batchRequestIds.empty() &&
-                    batchBytes + byteCount > kMaxTextureUploadBytesPerBatch))
-            {
-                deferredUploads.push_back(std::move(pending));
-                continue;
-            }
-
             auto texture = impl.explicitDevice->CreateTexture(pending.request.desc);
             if (texture == nullptr)
             {
@@ -5638,9 +5624,8 @@ namespace NLS::Render
                 upload.debugName = pending.request.debugName;
                 batchRequest.textureUploads.push_back(std::move(upload));
             }
-            batchBytes += byteCount;
             batchRequestIds.push_back(pending.requestId);
-            batchByteCounts.push_back(byteCount);
+            batchByteCounts.push_back(pending.request.ByteSize());
             batchTextures.push_back(std::move(texture));
         }
 
@@ -5667,13 +5652,10 @@ namespace NLS::Render
                 std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
                 for (size_t index = 0u; index < batchRequestIds.size(); ++index)
                 {
-                    impl.recordedTextureRuntimeUploads.push_back({
-                        batchRequestIds[index],
-                        std::move(batchTextures[index]),
-                        submission.completion,
-                        batchByteCounts[index],
-                        batchRequest.debugName
-                    });
+                    impl.recordedTextureRuntimeUploads.push_back({batchRequestIds[index],
+                                                                  std::move(batchTextures[index]),
+                                                                  frameContext.frameIndex,
+                                                                  batchByteCounts[index]});
                 }
                 impl.textureRuntimeUploadRecordedCount.fetch_add(
                     batchRequestIds.size(),
@@ -5681,14 +5663,35 @@ namespace NLS::Render
             }
         }
 
-        if (!deferredUploads.empty())
-        {
-            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
-            for (auto& deferred : deferredUploads)
-                impl.pendingTextureRuntimeUploads.push_back(std::move(deferred));
-        }
         return batchRequestIds.size();
     }
+
+    namespace
+    {
+    void AttachTextureUploads(DriverImpl& impl, RHIFrameContext& frame, Detail::AsyncComputeSubmitPlan& plan)
+    {
+        if (plan.batches.empty() || plan.batches.back().queueType != QueueType::Graphics || !frame.uploadContext || !frame.frameFence || !impl.explicitDevice)
+            return;
+        {
+            std::lock_guard lock(impl.pendingTextureRuntimeUploadMutex);
+            if (impl.pendingTextureRuntimeUploads.empty())
+                return;
+        }
+        auto resources = AcquireAuxiliaryCommandResources(impl, frame, kTextureUploadSlot, "RuntimeTextureUpload");
+        if (!resources.buffer)
+            return;
+        resources.buffer->Begin();
+        if (!resources.buffer->IsRecording())
+            return;
+        const size_t recorded = Detail::RecordPendingTextureRuntimeUploads(impl, frame, *resources.buffer);
+        resources.buffer->End();
+        if (recorded == 0u)
+            return;
+        auto& graphics = plan.batches.back();
+        graphics.commandPools.push_back(std::move(resources.pool));
+        graphics.commandBuffers.push_back(std::move(resources.buffer));
+    }
+    } // namespace
 
     size_t Detail::RecordPendingMeshRuntimeUploads(
         DriverImpl& impl,
@@ -6874,6 +6877,11 @@ namespace NLS::Render
     {
         DriverImpl& impl = *execution->impl;
         std::lock_guard retirementLock(impl.frameResourceRetirementMutex);
+        if (execution->framePrepared && execution->frameContext && (!execution->mustDeferFrameScopedRetirement || !execution->submissionFrame.submittedSuccessfully))
+        {
+            auto* keepAlive = impl.frameResourceSlots && execution->submittedGpuWorkMayNeedFenceConfirmation ? impl.frameResourceSlots->PeekSlot(execution->frameContextIndex) : nullptr;
+            FinishTextureUploads(impl, execution->frameContext->frameIndex, false, keepAlive);
+        }
         if (impl.frameResourceSlots == nullptr || execution->mustQuarantineFrameScopedResources)
             return;
         const auto* resourceSlot = impl.frameResourceSlots->PeekSlot(execution->frameContextIndex);
@@ -7040,6 +7048,7 @@ namespace NLS::Render
             execution->failureReason = "RHI frame contains no recorded offscreen pass";
             return false;
         }
+        AttachTextureUploads(impl, *execution->frameContext, execution->submitPlan);
         std::vector<RecordedParallelCommandWorkUnit*> units;
         for (auto& unit : execution->recordedParallelBatch.recordedWorkUnits)
             if (unit.wasRecorded && unit.commands != nullptr)
@@ -7527,6 +7536,7 @@ namespace NLS::Render
             [&impl, &frameContext](FrameResourceSlot& slot)
             {
                 const uint64_t completedFrameIndex = frameContext.frameIndex;
+                FinishTextureUploads(impl, completedFrameIndex, true);
                 if (frameContext.descriptorAllocator != nullptr)
                 {
                     NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ReleaseDeferredDescriptorAllocatorFrame");

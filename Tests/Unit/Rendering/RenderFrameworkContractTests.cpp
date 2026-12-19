@@ -1750,6 +1750,179 @@ TEST(RenderFrameworkContractTests, MeshRuntimeUploadPublishesOnlyAfterRhiPump)
     EXPECT_EQ(completed.mesh->GetIndexCount(), 3u);
 }
 
+namespace
+{
+NLS::Render::TextureRuntimeUploadRequest MakeQueuedTexture()
+{
+    using namespace NLS::Render;
+    TextureRuntimeUploadRequest request;
+    request.desc.extent = {1u, 1u, 1u};
+    request.desc.format = TextureFormat::RGBA8;
+    request.desc.usage = TextureUsageFlags::Sampled;
+    request.mips.push_back({0u, 1u, 1u, 4u, 4u, {20u, 40u, 60u, 255u}});
+    return request;
+}
+} // namespace
+
+TEST(RenderFrameworkContractTests, OffscreenGraphicsFrameSubmitsTexturesWithoutAnOverlay)
+{
+    using namespace NLS::Render;
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    const auto device = std::make_shared<ContractDevice>();
+    DriverTestAccess::SetExplicitDevice(driver, device);
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto uploads = std::make_shared<ContractUploadContext>();
+    uploads->nextBatchSubmission.accepted = true;
+    uploads->nextBatchSubmission.acceptedTextureUploads = 1u;
+    frame.uploadContext = uploads;
+    frame.frameFence = std::make_shared<ContractFence>();
+    frame.commandPool = device->CreateCommandPool(QueueType::Graphics);
+    frame.commandBuffer = frame.commandPool->CreateCommandBuffer("offscreen");
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    const auto id = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(PublishContractRenderFrame(driver, false));
+    EXPECT_EQ(uploads->submitBatchCalls, 1u);
+    EXPECT_EQ(uploads->lastBatchCompletionFence, frame.frameFence);
+    const auto& submitted = device->GetContractQueue()->lastSubmitDesc.commandBuffers;
+    ASSERT_FALSE(submitted.empty());
+    EXPECT_EQ(submitted.back().get(), uploads->lastBatchCommandBuffer);
+    Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl);
+    const auto result = DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, id);
+    ASSERT_TRUE(result.ready);
+    EXPECT_TRUE(result.success) << result.diagnostic;
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingStagingBytes, 0u);
+}
+
+TEST(RenderFrameworkContractTests, FailedOffscreenSubmissionNeverPublishesUploadedTexture)
+{
+    using namespace NLS::Render;
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    auto device = std::make_shared<ContractDevice>();
+    DriverTestAccess::SetExplicitDevice(driver, device);
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto uploads = std::make_shared<ContractUploadContext>();
+    uploads->nextBatchSubmission.accepted = true;
+    uploads->nextBatchSubmission.acceptedTextureUploads = 1u;
+    frame.uploadContext = uploads;
+    frame.frameFence = std::make_shared<ContractFence>();
+    frame.commandPool = device->CreateCommandPool(QueueType::Graphics);
+    frame.commandBuffer = frame.commandPool->CreateCommandBuffer("offscreen");
+    device->GetContractQueue()->nextSubmitResult = {RHIQueueOperationStatusCode::BackendFailure, "rejected upload frame"};
+    const auto id = DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture());
+    ASSERT_NE(id, 0u);
+    const bool drained = PublishContractRenderFrame(driver, false);
+    const auto result = DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, id);
+    RhiCommandListExecutor::Get().Initialize(RhiThreadMode::None, {}, nullptr, &driver);
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(uploads->submitBatchCalls, 1u);
+    EXPECT_TRUE(result.ready);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.texture, nullptr);
+    EXPECT_FALSE(result.diagnostic.empty());
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingStagingBytes, 0u);
+}
+
+TEST(RenderFrameworkContractTests, TexturePumpKeepsDecodedRequestsCancelableAndResumesAfterQueueSpaceOpens)
+{
+    using namespace NLS::Render;
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    ScopedLocatedDriver locatedDriver(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    impl->explicitDevice = std::make_shared<ContractDevice>();
+    impl->threadedWorkersRunning = true;
+    NLS::Core::TextureManager manager;
+    TextureArtifactData artifact;
+    artifact.width = artifact.height = 1u;
+    artifact.format = TextureFormat::RGBA8;
+    artifact.mips.push_back({0u, 1u, 1u, 4u, 4u, {12u, 34u, 56u, 255u}});
+    const std::string waiting = "Library/Artifacts/preview/waiting";
+    const std::string cancelled = "Library/Artifacts/preview/cancelled";
+    const std::string completed = "Library/Artifacts/preview/completed";
+    ASSERT_TRUE(manager.SubmitPreparedArtifact(completed, artifact));
+    manager.PumpAsyncLoadsForPaths({completed}, 1u);
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto* slot = impl->frameResourceSlots->AcquireSlot(0u);
+    ASSERT_NE(slot, nullptr);
+    auto context = std::make_shared<ContractUploadContext>();
+    context->nextBatchSubmission.accepted = true;
+    context->nextBatchSubmission.acceptedTextureUploads = 1u;
+    auto fence = std::make_shared<ContractFence>();
+    frame.uploadContext = context;
+    frame.frameFence = fence;
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), 1u);
+    slot->retirementPending = true;
+    impl->frameResourceSlots->RetireSlot(0u, fence);
+    fence->signaled = true;
+    ASSERT_TRUE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
+    std::vector<uint64_t> ids;
+    for (size_t index = 0; index < TextureRuntimeUploadRequest::MaxBatchTextures * 2u; ++index)
+        ids.push_back(DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture()));
+
+    ASSERT_TRUE(manager.SubmitPreparedArtifact(waiting, artifact));
+    ASSERT_TRUE(manager.SubmitPreparedArtifact(cancelled, artifact));
+    manager.PumpAsyncLoadsForPaths({waiting, cancelled, completed}, 4u);
+    EXPECT_TRUE(manager.IsResourceRegistered(completed));
+    EXPECT_TRUE(manager.IsAsyncArtifactLoadPending(waiting));
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).requestedCount, ids.size() + 1u);
+    manager.CancelAsyncArtifact(cancelled);
+    DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids.back());
+    manager.PumpAsyncLoadsForPaths({waiting, cancelled}, 2u);
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).requestedCount, ids.size() + 2u);
+    EXPECT_FALSE(manager.IsResourceRegistered(cancelled));
+    manager.CancelAsyncArtifact(waiting);
+    for (size_t index = 0; index + 1u < ids.size(); ++index)
+        DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids[index]);
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingRequestCount, 0u);
+    manager.UnloadResources();
+}
+
+TEST(RenderFrameworkContractTests, TextureBatchLeavesOverflowCancelableDuringRecording)
+{
+    using namespace NLS::Render;
+    Driver driver(MakeContractDriverSettings());
+    DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    auto* impl = DriverTestAccess::GetImplForTesting(driver);
+    impl->explicitDevice = std::make_shared<ContractDevice>();
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto context = std::make_shared<ContractUploadContext>();
+    context->nextBatchSubmission.accepted = true;
+    frame.uploadContext = context;
+    auto fence = std::make_shared<ContractFence>();
+    frame.frameFence = fence;
+    frame.frameIndex = 37u;
+    auto* slot = impl->frameResourceSlots->AcquireSlot(0u);
+    ASSERT_NE(slot, nullptr);
+    std::vector<uint64_t> ids;
+    for (size_t i = 0; i < TextureRuntimeUploadRequest::MaxBatchTextures + 2u; ++i)
+        ids.push_back(DriverResourceAccess::RequestTextureRuntimeUpload(driver, MakeQueuedTexture()));
+    context->onSubmitTexture = [&]
+    {
+        EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).pendingRequestCount, 2u);
+        DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids.front());
+        DriverResourceAccess::CancelTextureRuntimeUpload(driver, ids.back());
+    };
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commands), TextureRuntimeUploadRequest::MaxBatchTextures);
+    ASSERT_EQ(impl->pendingTextureRuntimeUploads.size(), 1u);
+    EXPECT_EQ(impl->pendingTextureRuntimeUploads.front().requestId, ids[ids.size() - 2u]);
+    slot->retirementPending = true;
+    impl->frameResourceSlots->RetireSlot(0u, fence);
+    EXPECT_FALSE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
+    EXPECT_TRUE(impl->completedTextureRuntimeUploads.empty());
+    fence->signaled = true;
+    EXPECT_TRUE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
+    EXPECT_FALSE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, ids.front()).ready);
+    EXPECT_TRUE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, ids[1]).success);
+    EXPECT_TRUE(impl->canceledTextureRuntimeUploadRequestIds.empty());
+    EXPECT_EQ(DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(driver).canceledCount, 2u);
+    EXPECT_EQ(fence->waitCalls, 0u);
+}
+
 TEST(RenderFrameworkContractTests, TextureRuntimeUploadBatchesAndPublishesAfterCompletion)
 {
     using namespace NLS::Render;
@@ -1797,20 +1970,28 @@ TEST(RenderFrameworkContractTests, TextureRuntimeUploadBatchesAndPublishesAfterC
     uploadContext->nextBatchSubmission.acceptedTextureUploads = 1u;
     uploadContext->nextBatchSubmission.completion = completion;
 
-    RHIFrameContext frameContext;
+    auto& frameContext = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto* slot = impl->frameResourceSlots->AcquireSlot(0u);
+    ASSERT_NE(slot, nullptr);
     frameContext.commandBuffer = commandBuffer;
     frameContext.uploadContext = uploadContext;
-    frameContext.frameFence = std::make_shared<ContractFence>();
+    auto fence = std::make_shared<ContractFence>();
+    frameContext.frameFence = fence;
+    frameContext.frameIndex = 12u;
+    fence->signaled = true;
 
-    EXPECT_EQ(
-        Detail::RecordPendingTextureRuntimeUploads(*impl, frameContext, *commandBuffer),
-        1u);
+    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frameContext, *commandBuffer), 1u);
     EXPECT_EQ(uploadContext->submitBatchCalls, 1u);
     EXPECT_EQ(uploadContext->lastBatchTextureUploadCount, 1u);
-
-    EXPECT_EQ(
-        Detail::RecordPendingTextureRuntimeUploads(*impl, frameContext, *commandBuffer),
-        0u);
+    EXPECT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frameContext, *commandBuffer), 0u);
+    EXPECT_FALSE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, requestId).ready);
+    fence->Reset();
+    slot->retirementPending = true;
+    impl->frameResourceSlots->RetireSlot(0u, fence);
+    EXPECT_FALSE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frameContext, 0u));
+    EXPECT_FALSE(DriverResourceAccess::ConsumeTextureRuntimeUploadResult(driver, requestId).ready);
+    fence->signaled = true;
+    ASSERT_TRUE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frameContext, 0u));
     const auto completed = impl->completedTextureRuntimeUploads.find(requestId);
     ASSERT_NE(completed, impl->completedTextureRuntimeUploads.end());
     EXPECT_TRUE(completed->second.success);
@@ -1876,11 +2057,17 @@ TEST(RenderFrameworkContractTests, TexturePumpRetiresOnlyRequestedUploadsWithinT
     context->nextBatchSubmission.acceptedTextureUploads = 2u;
     context->nextBatchSubmission.completion = std::make_shared<ContractCompletionToken>(
         RHICompletionStatus{RHICompletionStatusCode::Success, {}});
-    RHIFrameContext frame;
+    auto& frame = DriverTestAccess::EnsureFrameContext(driver, 0u);
+    auto* slot = impl->frameResourceSlots->AcquireSlot(0u);
+    ASSERT_NE(slot, nullptr);
     frame.uploadContext = context;
-    frame.frameFence = std::make_shared<ContractFence>();
+    auto fence = std::make_shared<ContractFence>();
+    frame.frameFence = fence;
     ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commandBuffer), 2u);
-    ASSERT_EQ(Detail::RecordPendingTextureRuntimeUploads(*impl, frame, commandBuffer), 0u);
+    slot->retirementPending = true;
+    impl->frameResourceSlots->RetireSlot(0u, fence);
+    fence->signaled = true;
+    ASSERT_TRUE(Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(*impl, frame, 0u));
     ASSERT_EQ(impl->completedTextureRuntimeUploads.size(), 2u);
 
     manager.PumpAsyncLoadsForPaths({first}, 0u);

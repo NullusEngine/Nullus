@@ -29,6 +29,11 @@ struct NLS_RENDER_API TextureRuntimeUploadMip
 
 struct NLS_RENDER_API TextureRuntimeUploadRequest
 {
+    /** @brief Work admitted by one graphics submission, with a single oversized texture allowed. */
+    static constexpr size_t MaxBatchTextures = 8u;
+    /** @brief Source payload budget in bytes for one graphics submission. */
+    static constexpr size_t MaxBatchBytes = 32u * 1024u * 1024u;
+
     RHITextureDesc desc;
     std::vector<TextureRuntimeUploadMip> mips;
     std::string debugName;

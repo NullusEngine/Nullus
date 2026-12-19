@@ -269,13 +269,13 @@ namespace NLS::Render
             TextureRuntimeUploadRequest request;
         };
 
+        /** @brief Retains the texture until the recording frame's GPU fence retires. */
         struct RecordedTextureRuntimeUpload
         {
             uint64_t requestId = 0u;
             std::shared_ptr<Render::RHITexture> texture;
-            std::shared_ptr<Render::RHICompletionToken> completion;
+            uint64_t frameIndex = 0u;
             size_t byteCount = 0u;
-            std::string debugName;
         };
 
         struct CompletedTextureRuntimeUpload

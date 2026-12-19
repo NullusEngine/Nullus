@@ -5720,6 +5720,14 @@ void Driver::SetPolygonMode(ERasterizationMode mode)
             if (m_impl.frameLatency != nullptr)
                 (void)m_impl.frameLatency->PollCompletedFrames();
             const bool retiredGpuResources = RhiCommandListExecutor::Get().ReleaseRetiredBatches() > 0u;
+            // The last upload can occupy a slot that subsequent frames never select.
+            bool pendingTextureResults = false;
+            {
+                std::lock_guard lock(m_impl.pendingTextureRuntimeUploadMutex);
+                pendingTextureResults = !m_impl.recordedTextureRuntimeUploads.empty();
+            }
+            if (pendingTextureResults)
+                Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(m_impl);
             const bool scheduledUploads = RhiCommandListExecutor::TryScheduleIdleMeshRuntimeUploads(m_driver);
             if (drainedRenderCommands || retiredCpuFrames || retiredGpuResources || scheduledUploads)
             {

@@ -1899,12 +1899,24 @@ void PumpAsyncTextureArtifactLoads(
 		}
 	}
 
-	while (completedCount < maxCompletions)
-	{
-		if (shouldStop && shouldStop() && !allowReadyCompletionAfterStop)
-			return;
+    auto* runtimeDriver = NLS::Render::TryGetLocatedDriver();
+    const bool queueUploads = runtimeDriver && NLS::Render::DriverRendererAccess::HasExplicitRHI(*runtimeDriver) && NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*runtimeDriver) && std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") == nullptr;
 
-			AsyncTextureArtifactRequest request;
+    while (completedCount < maxCompletions)
+	{
+        if (shouldStop && shouldStop() && !allowReadyCompletionAfterStop)
+            return;
+
+        // Leave decoded futures cancelable until the graphics queue has room for more work.
+        if (queueUploads)
+        {
+            using Upload = NLS::Render::TextureRuntimeUploadRequest;
+            const auto queued = NLS::Render::DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(*runtimeDriver);
+            if (queued.pendingRequestCount >= 2u * Upload::MaxBatchTextures || queued.pendingStagingBytes >= 2u * Upload::MaxBatchBytes)
+                return;
+        }
+
+        AsyncTextureArtifactRequest request;
 			CompletingTextureRequestScope completingScope(request);
 #if defined(NLS_ENABLE_TEST_HOOKS)
 			std::function<void()> beforeCompletionForTesting;
@@ -1978,15 +1990,14 @@ void PumpAsyncTextureArtifactLoads(
 		}
 		if (artifact.has_value())
 		{
-            if (auto* driver = NLS::Render::TryGetLocatedDriver();
-                driver != nullptr && NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver) && NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver) && std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") == nullptr)
+            if (queueUploads)
             {
-                const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
+                const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*runtimeDriver);
                 auto uploadRequest = device ? NLS::Render::BuildRuntimeTextureUploadRequest(request.path, *artifact, device->GetCapabilities()) : std::nullopt;
                 if (uploadRequest.has_value())
                 {
                     const uint64_t uploadId = NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(
-                        *driver,
+                        *runtimeDriver,
                         std::move(*uploadRequest));
                     if (uploadId != 0u)
                     {
@@ -2020,7 +2031,7 @@ void PumpAsyncTextureArtifactLoads(
                                     std::move(request));
                         }
                         if (cancelledBeforeHandoff)
-                            NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*driver, uploadId);
+                            NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*runtimeDriver, uploadId);
                         ++completedCount;
                         continue;
                     }

@@ -388,7 +388,7 @@ std::optional<ContentSourceTable::Resolution> ContentSourceTable::ResolveContent
 bool ContentSourceTable::Exists(const std::filesystem::path& hostOrLogicalPath) const
 {
     const auto resolved = ResolveContentPath(hostOrLogicalPath);
-    return resolved.has_value() && resolved->source->Exists(resolved->relativePath);
+    return resolved.has_value() && resolved->source->Exists(FilesystemQuery::ToUtf8Path(resolved->relativePath));
 }
 
 std::optional<uint64_t> ContentSourceTable::GetSize(const std::filesystem::path& hostOrLogicalPath) const
@@ -396,7 +396,7 @@ std::optional<uint64_t> ContentSourceTable::GetSize(const std::filesystem::path&
     const auto resolved = ResolveContentPath(hostOrLogicalPath);
     if (!resolved.has_value())
         return std::nullopt;
-    return resolved->source->GetSize(resolved->relativePath);
+    return resolved->source->GetSize(FilesystemQuery::ToUtf8Path(resolved->relativePath));
 }
 
 bool ContentSourceTable::ReadAt(
@@ -409,7 +409,7 @@ bool ContentSourceTable::ReadAt(
     const auto resolved = ResolveContentPath(hostOrLogicalPath);
     if (!resolved.has_value())
         return false;
-    return resolved->source->ReadAt(resolved->relativePath, offset, destination, byteCount, diagnostics);
+    return resolved->source->ReadAt(FilesystemQuery::ToUtf8Path(resolved->relativePath), offset, destination, byteCount, diagnostics);
 }
 
 bool ContentSourceTable::ReadAll(
@@ -420,7 +420,9 @@ bool ContentSourceTable::ReadAll(
     const auto resolved = ResolveContentPath(hostOrLogicalPath);
     if (!resolved.has_value())
         return false;
-    return resolved->source->ReadAll(resolved->relativePath, destination, diagnostics);
+    // The source takes UTF-8 text; passing the path directly would narrow it through the ANSI code
+    // page, which throws for a name that page cannot represent.
+    return resolved->source->ReadAll(FilesystemQuery::ToUtf8Path(resolved->relativePath), destination, diagnostics);
 }
 
 bool MountContentPackage(

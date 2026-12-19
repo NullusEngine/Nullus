@@ -1,5 +1,5 @@
 #include "AnimationSourceCompiler.h"
-#include "GltfAnimationImporter.h"
+#include "SkeletonBinding.h"
 #include <Assets/AssetMeta.h>
 #include <Assets/AssetReference.h>
 #include <Assets/SerializedFile.h>

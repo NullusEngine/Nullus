@@ -7,12 +7,12 @@
 #include <Engine/SceneSystem/Scene.h>
 #include <Engine/Assets/ModelPrefabBuilder.h>
 #include <Rendering/Assets/SceneImportPipeline.h>
-#include <Rendering/Assets/SceneModelReader.h>
+#include <ModelImport/IModelParser.h>
 #include <Assets/AssetMeta.h>
 #include <Assets/SerializedFile.h>
 #include <Assets/ArtifactWriter.h>
 #include <AnimationCompiler/AnimationSourceCompiler.h>
-#include <AnimationCompiler/GltfAnimationImporter.h>
+#include <Rendering/Assets/SceneImportPipeline.h>
 #include <Components/CameraComponent.h>
 #include <Components/LightComponent.h>
 #include <Rendering/Entities/Camera.h>
@@ -63,8 +63,10 @@ TEST(AnimationScene,GeneratedCharacterPrefabContainsAnimatorAndSkinnedRenderer)
     namespace Assets = NLS::Core;namespace Render=NLS::Render;
     const auto path=std::filesystem::path(NLS_ROOT_DIR)/"Templates/Animation/TwoBoneCharacter.gltf";
     auto meta=AssetMeta::Load(GetAssetMetaPath(path));ASSERT_TRUE(meta);
-    Render::ImportedScene scene;std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials,dependencies;std::string error;
-    ASSERT_TRUE(Render::ReadModelSource(path,*meta,NLS::Render::EModelParserFlags::TRIANGULATE,meshes,materials,dependencies,scene,error))<<error;
+    auto decoded = Render::ReadModelSource({path, meta->id, path.stem().string(), Render::ReadSceneImportSettings(meta->settings)});
+    ASSERT_TRUE(decoded.document) << decoded.error;
+    auto& scene = decoded.document->scene;
+    std::string error;
     ASSERT_TRUE(scene.animationData);const auto generated=Render::GenerateSceneSubAssets(scene);
     auto result=E::BuildGeneratedModelPrefab(scene,generated,{});
     bool animator=false,skinned=false;for(const auto& object:result.artifact.graph.objects)
@@ -212,7 +214,11 @@ TEST(AnimationScene,DistributedSampleCameraContainsTheAnimatedBounds)
     auto loaded=E::ObjectGraphInstantiator::InstantiateScene(*document,policy);ASSERT_TRUE(loaded.scene);
     ASSERT_EQ(loaded.scene->GetFastAccessComponents().lights.size(),1u);EXPECT_EQ(loaded.scene->GetFastAccessComponents().lights[0]->GetLightType(),NLS::Render::ELightType::AMBIENT_SPHERE);
     auto* camera=loaded.scene->FindMainCamera();ASSERT_NE(camera,nullptr);camera->GetCamera()->CacheMatrices(1280,720);
-    A::ImportSettings settings;std::string error;auto model=C::ImportGltfAnimation(root/"TwoBoneCharacter.gltf",settings,error);ASSERT_TRUE(model)<<error;
+    std::string error;
+    auto decoded = NLS::Render::ReadModelSource({root / "TwoBoneCharacter.gltf"});
+    ASSERT_TRUE(decoded.document) << decoded.error;
+    auto model = decoded.document->scene.animationData;
+    ASSERT_TRUE(model) << error;
     for(double time:{0.,.25,.5,.75,1.})
     {
         A::Pose pose;A::SamplingContext sampler;ASSERT_TRUE(A::Sample(model->skeleton,model->clips[1],time,pose,sampler,error));

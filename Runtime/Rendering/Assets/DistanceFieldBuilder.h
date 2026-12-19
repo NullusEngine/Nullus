@@ -7,7 +7,7 @@
 #include "Assets/ArtifactWriter.h"
 #include "Rendering/Assets/StaticMeshBuildDef.h"
 #include "Rendering/Assets/MeshArtifact.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/DistanceField/DistanceFieldTypes.h"
 
 namespace NLS::Render

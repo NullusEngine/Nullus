@@ -1,0 +1,23 @@
+#pragma once
+
+#include <array>
+#include <string_view>
+
+namespace NLS::Render
+{
+/// @brief Model source families declared by format modules.
+enum class SceneModelSourceFormat
+{
+    @format_types@
+};
+
+/// @brief One normalized source extension and its model family.
+struct ModelFormatEntry
+{
+    std::string_view extension;
+    SceneModelSourceFormat format;
+};
+
+inline constexpr std::array ModelFormats{
+@format_entries@};
+}

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Assets/ArtifactManifest.h"
-#include "RenderDef.h"
 #include <Animation/ImportSettings.h>
 
 #include <cstdint>

@@ -4,7 +4,7 @@
 #include "Engine/Assets/PrefabAsset.h"
 #include "EngineDef.h"
 #include "Rendering/Assets/HlodProxySchema.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 
 #include <vector>
 

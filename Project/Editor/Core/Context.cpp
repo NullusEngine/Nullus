@@ -1,3 +1,4 @@
+#include <Cook/ModelCooker.h>
 #include "Engine/Assets/GpuAssetLoaders.h"
 #include "Core/Filesystem/FileSystem.h"
 #include "Core/Filesystem/FileSystemQuery.h"
@@ -1004,6 +1005,7 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
             "Startup asset watcher failed; editor UI will not open because post-open asset changes could be missed.");
     }
 
+    NLS::Cook::PrepareBuiltinMeshes(engineAssetsPath, projectPath);
     MeshManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);
     TextureManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);
     ShaderManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);

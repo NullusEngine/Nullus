@@ -1,3 +1,4 @@
+#include <Filesystem/IniFile.h>
 #include "Assets/AssetReference.h"
 #include "Assets/AssetPipelineVersions.h"
 #include "Core/Filesystem/FileSystemQuery.h"
@@ -11,7 +12,7 @@
 #include "Rendering/Assets/HlodProxyBuilder.h"
 #include "Rendering/Assets/MeshArtifact.h"
 #include "Rendering/Assets/AnimationArtifacts.h"
-#include "Rendering/Assets/SceneModelReader.h"
+#include "ModelImport/IModelParser.h"
 #include "Rendering/Assets/DistanceFieldBuilder.h"
 #include "Rendering/Assets/DistanceFieldBuildService.h"
 #include "Rendering/Assets/TextureArtifact.h"
@@ -19,9 +20,9 @@
 #include "Rendering/Assets/SceneImportPipeline.h"
 #include "Rendering/Assets/StaticMeshBuilder.h"
 #include "Rendering/Assets/ArtifactFileReader.h"
-#include "Rendering/Resources/Parsers/AssimpParser.h"
+#include "ModelImport/AssimpParser.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
-#include "Rendering/Resources/Parsers/IModelParser.h"
+#include "ModelData/ModelGeometry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -64,18 +65,6 @@ std::string ToLower(std::string value)
         value.begin(),
         [](const unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return value;
-}
-
-std::optional<SceneModelSourceFormat> FormatForExtension(const std::filesystem::path& path)
-{
-    const auto extension = ToLower(path.extension().string());
-    if (extension == ".gltf" || extension == ".glb")
-        return SceneModelSourceFormat::Gltf;
-    if (extension == ".fbx")
-        return SceneModelSourceFormat::Fbx;
-    if (extension == ".obj")
-        return SceneModelSourceFormat::Obj;
-    return std::nullopt;
 }
 
 MaterialSourceModel SourceModelForFormat(const SceneModelSourceFormat format)
@@ -305,91 +294,75 @@ void AddParserSourceFileDependencies(
     }
 }
 
-void AddObjMaterialFileDependencies(
-    const CookOptions& options,
-    const std::filesystem::path& modelSource,
-    std::vector<AssetDependencyRecord>& dependencies)
+EModelParserFlags GetModelMetadata(const std::string& path)
 {
-    if (ToLower(modelSource.extension().string()) != ".obj")
-        return;
+    auto metaFile = NLS::Filesystem::IniFile(path + ".meta");
+    EModelParserFlags flags = EModelParserFlags::NONE;
 
-    std::ifstream objInput(modelSource, std::ios::binary);
-    if (!objInput)
-        return;
+    if (metaFile.GetOrDefault("CALC_TANGENT_SPACE", true))
+        flags |= EModelParserFlags::CALC_TANGENT_SPACE;
+    if (metaFile.GetOrDefault("JOIN_IDENTICAL_VERTICES", true))
+        flags |= EModelParserFlags::JOIN_IDENTICAL_VERTICES;
+    if (metaFile.GetOrDefault("MAKE_LEFT_HANDED", false))
+        flags |= EModelParserFlags::MAKE_LEFT_HANDED;
+    if (metaFile.GetOrDefault("TRIANGULATE", true))
+        flags |= EModelParserFlags::TRIANGULATE;
+    if (metaFile.GetOrDefault("REMOVE_COMPONENT", false))
+        flags |= EModelParserFlags::REMOVE_COMPONENT;
+    if (metaFile.GetOrDefault("GEN_NORMALS", false))
+        flags |= EModelParserFlags::GEN_NORMALS;
+    if (metaFile.GetOrDefault("GEN_SMOOTH_NORMALS", true))
+        flags |= EModelParserFlags::GEN_SMOOTH_NORMALS;
+    if (metaFile.GetOrDefault("SPLIT_LARGE_MESHES", false))
+        flags |= EModelParserFlags::SPLIT_LARGE_MESHES;
+    if (metaFile.GetOrDefault("PRE_TRANSFORM_VERTICES", false))
+        flags |= EModelParserFlags::PRE_TRANSFORM_VERTICES;
+    if (metaFile.GetOrDefault("LIMIT_BONE_WEIGHTS", false))
+        flags |= EModelParserFlags::LIMIT_BONE_WEIGHTS;
+    if (metaFile.GetOrDefault("VALIDATE_DATA_STRUCTURE", false))
+        flags |= EModelParserFlags::VALIDATE_DATA_STRUCTURE;
+    if (metaFile.GetOrDefault("IMPROVE_CACHE_LOCALITY", true))
+        flags |= EModelParserFlags::IMPROVE_CACHE_LOCALITY;
+    if (metaFile.GetOrDefault("REMOVE_REDUNDANT_MATERIALS", false))
+        flags |= EModelParserFlags::REMOVE_REDUNDANT_MATERIALS;
+    if (metaFile.GetOrDefault("FIX_INFACING_NORMALS", false))
+        flags |= EModelParserFlags::FIX_INFACING_NORMALS;
+    if (metaFile.GetOrDefault("SORT_BY_PTYPE", false))
+        flags |= EModelParserFlags::SORT_BY_PTYPE;
+    if (metaFile.GetOrDefault("FIND_DEGENERATES", false))
+        flags |= EModelParserFlags::FIND_DEGENERATES;
+    if (metaFile.GetOrDefault("FIND_INVALID_DATA", true))
+        flags |= EModelParserFlags::FIND_INVALID_DATA;
+    if (metaFile.GetOrDefault("GEN_UV_COORDS", true))
+        flags |= EModelParserFlags::GEN_UV_COORDS;
+    if (metaFile.GetOrDefault("TRANSFORM_UV_COORDS", false))
+        flags |= EModelParserFlags::TRANSFORM_UV_COORDS;
+    if (metaFile.GetOrDefault("FIND_INSTANCES", true))
+        flags |= EModelParserFlags::FIND_INSTANCES;
+    if (metaFile.GetOrDefault("OPTIMIZE_MESHES", true))
+        flags |= EModelParserFlags::OPTIMIZE_MESHES;
+    if (metaFile.GetOrDefault("OPTIMIZE_GRAPH", false))
+        flags |= EModelParserFlags::OPTIMIZE_GRAPH;
+    if (metaFile.GetOrDefault("FLIP_UVS", false))
+        flags |= EModelParserFlags::FLIP_UVS;
+    if (metaFile.GetOrDefault("FLIP_WINDING_ORDER", false))
+        flags |= EModelParserFlags::FLIP_WINDING_ORDER;
+    if (metaFile.GetOrDefault("SPLIT_BY_BONE_COUNT", false))
+        flags |= EModelParserFlags::SPLIT_BY_BONE_COUNT;
+    if (metaFile.GetOrDefault("DEBONE", true))
+        flags |= EModelParserFlags::DEBONE;
+    if (metaFile.GetOrDefault("GLOBAL_SCALE", true))
+        flags |= EModelParserFlags::GLOBAL_SCALE;
+    if (metaFile.GetOrDefault("EMBED_TEXTURES", false))
+        flags |= EModelParserFlags::EMBED_TEXTURES;
+    if (metaFile.GetOrDefault("FORCE_GEN_NORMALS", false))
+        flags |= EModelParserFlags::FORCE_GEN_NORMALS;
+    if (metaFile.GetOrDefault("DROP_NORMALS", false))
+        flags |= EModelParserFlags::DROP_NORMALS;
+    if (metaFile.GetOrDefault("GEN_BOUNDING_BOXES", false))
+        flags |= EModelParserFlags::GEN_BOUNDING_BOXES;
 
-    std::set<std::filesystem::path> materialPaths;
-    std::string line;
-    while (std::getline(objInput, line))
-    {
-        std::istringstream tokens(line);
-        std::string directive;
-        tokens >> directive;
-        if (directive != "mtllib")
-            continue;
-
-        std::string uri;
-        while (tokens >> uri)
-        {
-            const auto materialPath = ResolveTextureSource(options, modelSource, uri);
-            if (!materialPath.has_value())
-                continue;
-            materialPaths.insert(*materialPath);
-            AddResolvedSourceFileDependency(options, *materialPath, dependencies);
-        }
-    }
-
-    for (const auto& materialPath : materialPaths)
-    {
-        std::ifstream materialInput(materialPath, std::ios::binary);
-        if (!materialInput)
-            continue;
-
-        while (std::getline(materialInput, line))
-        {
-            std::istringstream tokens(line);
-            std::string directive;
-            tokens >> directive;
-            if (directive.rfind("map_", 0u) != 0u)
-                continue;
-
-            std::string uri;
-            std::string candidate;
-            while (tokens >> candidate)
-                uri = candidate;
-            const auto texturePath = ResolveTextureSource(options, materialPath, uri);
-            if (texturePath.has_value())
-                AddResolvedSourceFileDependency(options, *texturePath, dependencies);
-        }
-    }
-}
-
-const ParsedMeshData* FindParsedMesh(
-    const std::unordered_map<std::string, std::vector<const ParsedMeshData*>>& meshesByKey,
-    const std::vector<ParsedMeshData>& meshes,
-    const std::string& meshKey)
-{
-    if (const auto found = meshesByKey.find(meshKey); found != meshesByKey.end() && !found->second.empty())
-        return found->second.front();
-
-    if (const auto primitive = NLS::Render::ParsePrimitiveMeshSourceKey(meshKey);
-        primitive.has_value())
-    {
-        if (const auto found = meshesByKey.find(primitive->first); found != meshesByKey.end())
-        {
-            if (primitive->second < found->second.size())
-                return found->second[primitive->second];
-            return nullptr;
-        }
-    }
-
-    for (const auto& mesh : meshes)
-    {
-        if (mesh.sourceKey == meshKey)
-            return &mesh;
-    }
-    if (meshes.size() == 1u)
-        return &meshes.front();
-    return nullptr;
+    return flags;
 }
 
 bool AssembleMesh(const std::vector<const ParsedMeshData*>& parts, NLS::Render::MeshArtifactData& mesh)
@@ -400,19 +373,18 @@ bool AssembleMesh(const std::vector<const ParsedMeshData*>& parts, NLS::Render::
     size_t indexCount = 0;
     for (const auto* part : parts)
     {
-        if (!part || part->vertices.size() > UINT32_MAX - vertexCount || part->indices.size() > UINT32_MAX - indexCount || (parts.size() > 1 && (part->indices.empty() || part->indices.size() % 3u != 0)))
+        if (!part || part->vertices.size() > UINT32_MAX - vertexCount || part->indices.size() > UINT32_MAX - indexCount || (part->indices.empty() || part->indices.size() % 3u != 0))
             return false;
         vertexCount += part->vertices.size();
         indexCount += part->indices.size();
     }
     mesh.vertices.reserve(vertexCount);
     mesh.indices.reserve(indexCount);
-    mesh.materialIndex = parts.size() == 1u ? parts.front()->materialIndex : 0u;
+    mesh.materialIndex = 0u;
     for (const auto* part : parts)
     {
         const auto offset = static_cast<uint32_t>(mesh.vertices.size());
-        if (parts.size() > 1u)
-            mesh.subMeshes.push_back({static_cast<uint32_t>(mesh.indices.size()), static_cast<uint32_t>(part->indices.size()), static_cast<uint32_t>(mesh.subMeshes.size()), part->materialIndex});
+        mesh.subMeshes.push_back({static_cast<uint32_t>(mesh.indices.size()), static_cast<uint32_t>(part->indices.size()), static_cast<uint32_t>(mesh.subMeshes.size()), part->materialIndex});
         mesh.vertices.insert(mesh.vertices.end(), part->vertices.begin(), part->vertices.end());
         for (const auto index : part->indices)
         {
@@ -661,6 +633,67 @@ std::optional<std::filesystem::path> CookEmbeddedTexture(
 }
 } // namespace
 
+bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem::path& destination, bool editorHelper)
+{
+    NLS::Render::ModelReadRequest request;
+    request.source = source;
+    request.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    request.flags = editorHelper ? EModelParserFlags::TRIANGULATE | EModelParserFlags::GLOBAL_SCALE : GetModelMetadata(source.string());
+    request.settings.importSkeleton = false;
+    request.settings.importAnimations = false;
+    auto result = NLS::Render::ReadModelSource(request);
+    if (!result.document || result.document->geometry.empty())
+        return false;
+    auto& geometry = result.document->geometry;
+    std::vector<const ParsedMeshData*> parts;
+    for (const auto& primitive : geometry)
+    {
+        if (primitive.sourceKey != geometry.front().sourceKey)
+            return false;
+        parts.push_back(&primitive);
+    }
+    NLS::Render::MeshArtifactData mesh;
+    if (!AssembleMesh(parts, mesh))
+        return false;
+    const auto bytes = NLS::Render::SerializeMeshArtifact(mesh);
+    if (bytes.empty())
+        return false;
+    std::error_code ec;
+    std::filesystem::create_directories(destination.parent_path(), ec);
+    if (ec)
+        return false;
+    const auto temp = destination.string() + "." + NLS::Guid::New().ToString() + ".tmp";
+    std::ofstream file(temp, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    if (file)
+        std::filesystem::rename(temp, destination, ec);
+    if (file && !ec)
+        return true;
+    std::filesystem::remove(temp, ec);
+    return false;
+}
+
+void PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot)
+{
+    std::error_code ec;
+    const auto models = engineRoot / "Models";
+    if (!std::filesystem::is_directory(models, ec))
+        return;
+    for (std::filesystem::recursive_directory_iterator it(models, ec), end; !ec && it != end; it.increment(ec))
+    {
+        const auto& source = it->path();
+        if (!it->is_regular_file(ec) || !NLS::Render::ModelFormatForPath(source))
+            continue;
+        const auto relative = source.lexically_relative(engineRoot);
+        const auto name = NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + relative.generic_string());
+        const auto key = std::filesystem::path("Library") / "BuiltinArtifacts" / relative.parent_path() / name;
+        if (std::filesystem::is_regular_file(engineRoot / key, ec) || std::filesystem::is_regular_file(projectRoot / key, ec))
+            continue;
+        CookBuiltinMesh(source, projectRoot / key, false);
+    }
+}
+
 bool CookModelAsset(
     const CookOptions& options,
     const std::filesystem::path& source,
@@ -671,108 +704,35 @@ bool CookModelAsset(
 {
     output = {};
 
-    const auto format = FormatForExtension(source);
+    const auto format = NLS::Render::ModelFormatForPath(source);
     if (!format.has_value())
     {
         error = "model format is not supported by the shared cooker (gltf/glb/fbx/obj)";
         return false;
     }
 
-    std::vector<ParsedMeshData> meshes;
-    std::vector<std::string> materialNames;
-    std::vector<std::string> externalDependencies;
-    ImportedScene scene;
-    const auto parserFlags =
-        EModelParserFlags::TRIANGULATE |
-        EModelParserFlags::CALC_TANGENT_SPACE |
-        EModelParserFlags::JOIN_IDENTICAL_VERTICES |
-        EModelParserFlags::GEN_SMOOTH_NORMALS |
-        EModelParserFlags::FIND_INVALID_DATA |
-        EModelParserFlags::IMPROVE_CACHE_LOCALITY |
-        EModelParserFlags::OPTIMIZE_MESHES |
-        EModelParserFlags::REMOVE_REDUNDANT_MATERIALS;
-    const auto loaded = NLS::Render::ReadModelSource(
-        source, meta, parserFlags, meshes, materialNames, externalDependencies, scene, error);
-    for (const auto& diagnostic : scene.diagnostics)
+    NLS::Render::ModelReadRequest request{source, meta.id, source.stem().string(), NLS::Render::ReadSceneImportSettings(meta.settings)};
+    request.flags = EModelParserFlags::TRIANGULATE | EModelParserFlags::CALC_TANGENT_SPACE | EModelParserFlags::JOIN_IDENTICAL_VERTICES | EModelParserFlags::GEN_SMOOTH_NORMALS | EModelParserFlags::FIND_INVALID_DATA | EModelParserFlags::IMPROVE_CACHE_LOCALITY;
+    request.cancel = options.cancel;
+    auto result = NLS::Render::ReadModelSource(request);
+    if (!result.document)
     {
-        const bool readerDiagnostic = diagnostic.code == "fbx-reader-fallback" || diagnostic.code == "assimp-fbx-unavailable";
-        const auto code = readerDiagnostic ? "external-model-importer-" + diagnostic.code : diagnostic.code;
-        output.diagnostics.push_back({CookSeverity::Warning, code, diagnostic.message, source.string()});
-    }
-    if (!loaded)
-    {
-        if (error.empty())
-            error = "The model parser rejected the source file.";
+        error = std::move(result.error);
+        for (const auto& diagnostic : result.diagnostics)
+            output.diagnostics.push_back({CookSeverity::Error, "external-model-importer-" + diagnostic.code, diagnostic.message, source.string()});
         output.diagnostics.push_back({CookSeverity::Error, "external-model-importer-source-parse-failed", error, source.string()});
         return false;
     }
-
-    // Honor the importer-owned scene import settings the way the editor scene
-    // import pipeline does: disabled material/attribute channels produce no
-    // artifacts, and mesh payloads carry zeroed data for disabled channels.
+    auto& model = *result.document;
+    auto& meshes = model.geometry;
+    auto& scene = model.scene;
+    auto& externalDependencies = model.externalFiles;
+    if (!NLS::Render::AttachAnimationSceneData(source, scene, database, options.projectRoot, options.target.artifactPlatform, error))
+        return false;
+    for (const auto& diagnostic : scene.diagnostics)
     {
-        const auto& importSettings = scene.importSettings;
-        if (!importSettings.importMaterials)
-        {
-            scene.materials.clear();
-            for (auto& sceneMesh : scene.meshes)
-                for (auto& primitive : sceneMesh.primitives)
-                    primitive.materialKey.clear();
-        }
-
-        const auto keepAttribute = [&importSettings](const std::string& attribute)
-        {
-            if (!importSettings.importNormals && attribute == "NORMAL")
-                return false;
-            if (!importSettings.importTangents && attribute == "TANGENT")
-                return false;
-            if (!importSettings.importUvs && attribute.rfind("TEXCOORD", 0u) == 0u)
-                return false;
-            return true;
-        };
-        for (auto& sceneMesh : scene.meshes)
-        {
-            sceneMesh.attributes.erase(
-                std::remove_if(
-                    sceneMesh.attributes.begin(),
-                    sceneMesh.attributes.end(),
-                    [&keepAttribute](const std::string& attribute)
-                    {
-                        return !keepAttribute(attribute);
-                    }),
-                sceneMesh.attributes.end());
-            for (auto& primitive : sceneMesh.primitives)
-            {
-                primitive.vertexStreams.erase(
-                    std::remove_if(
-                        primitive.vertexStreams.begin(),
-                        primitive.vertexStreams.end(),
-                        [&keepAttribute](const NLS::Render::ImportedSceneVertexStream& stream)
-                        {
-                            return !keepAttribute(stream.semantic);
-                        }),
-                    primitive.vertexStreams.end());
-            }
-        }
-
-        if (!importSettings.importNormals || !importSettings.importTangents || !importSettings.importUvs)
-        {
-            for (auto& parsedMesh : meshes)
-            {
-                for (auto& vertex : parsedMesh.vertices)
-                {
-                    if (!importSettings.importNormals)
-                        vertex.normals[0] = vertex.normals[1] = vertex.normals[2] = 0.0f;
-                    if (!importSettings.importTangents)
-                    {
-                        vertex.tangent[0] = vertex.tangent[1] = vertex.tangent[2] = 0.0f;
-                        vertex.bitangent[0] = vertex.bitangent[1] = vertex.bitangent[2] = 0.0f;
-                    }
-                    if (!importSettings.importUvs)
-                        vertex.texCoords[0] = vertex.texCoords[1] = 0.0f;
-                }
-            }
-        }
+        const auto code = diagnostic.code == "fbx-reader-fallback" ? "external-model-importer-" + diagnostic.code : diagnostic.code;
+        output.diagnostics.push_back({CookSeverity::Warning, code, diagnostic.message, source.string()});
     }
 
     output.dependencies.insert(output.dependencies.end(),scene.dependencies.begin(),scene.dependencies.end());
@@ -797,7 +757,6 @@ bool CookModelAsset(
         source,
         externalDependencies,
         output.dependencies);
-    AddObjMaterialFileDependencies(options, source, output.dependencies);
 
     // Assimp exposes glTF material textures as generic channels. Map those
     // channels back to the named PBR slots the shared material converter
@@ -881,23 +840,38 @@ bool CookModelAsset(
     // artifact when importMeshLODs is on, matching the editor importer's
     // grouping. Runs after identity stabilization so keys are stable.
     std::unordered_map<std::string, std::vector<const ParsedMeshData*>> meshesByKey;
-    for (size_t index = 0u; index < meshes.size(); ++index)
+    std::unordered_map<std::string, const ParsedMeshData*> sections;
+    for (const auto& mesh : meshes)
     {
-        const auto key = meshes[index].sourceKey.empty() ? "parser/mesh/" + std::to_string(index) : meshes[index].sourceKey;
-        const auto primitive = NLS::Render::ParsePrimitiveMeshSourceKey(key);
-        const auto baseKey = primitive ? primitive->first : key;
-        const auto stable = parserMeshKeys.find(baseKey);
-        auto& bucket = meshesByKey[stable == parserMeshKeys.end() ? baseKey : stable->second];
-        if (primitive)
+        const auto stable = parserMeshKeys.find(mesh.sourceKey);
+        if (stable == parserMeshKeys.end() || mesh.primitiveIndex >= 65536u)
         {
-            if (bucket.size() <= primitive->second)
-                bucket.resize(primitive->second + 1u, nullptr);
-            bucket[primitive->second] = &meshes[index];
+            error = "Unresolved source primitive in " + mesh.sourceKey;
+            return false;
         }
-        else
+        auto& parts = meshesByKey[stable->second];
+        if (parts.size() <= mesh.primitiveIndex)
+            parts.resize(mesh.primitiveIndex + 1u);
+        if (parts[mesh.primitiveIndex])
         {
-            bucket.push_back(&meshes[index]);
+            error = "Duplicate primitive in " + mesh.sourceKey;
+            return false;
         }
+        parts[mesh.primitiveIndex] = &mesh;
+    }
+    for (const auto& record : scene.meshes)
+    {
+        const auto found = meshesByKey.find(record.sourceKey);
+        if (found == meshesByKey.end() || found->second.size() != (std::max)(size_t{1}, record.primitives.size()) || std::find(found->second.begin(), found->second.end(), nullptr) != found->second.end())
+        {
+            error = "Incomplete geometry for source mesh " + record.sourceKey;
+            return false;
+        }
+        const auto& parts = found->second;
+        for (size_t ordinal = 0; ordinal < parts.size(); ++ordinal)
+            sections.emplace(NLS::Render::BuildPrimitiveMeshSourceKey(record.sourceKey, ordinal), parts[ordinal]);
+        if (parts.size() == 1)
+            sections.emplace(record.sourceKey, parts.front());
     }
 
     std::unordered_map<std::string, std::vector<NLS::Render::StaticMeshSourceModel>>
@@ -1621,7 +1595,8 @@ bool CookModelAsset(
 
         NLS::Render::MeshArtifactData mesh;
         const auto parts = meshesByKey.find(subAsset.sourceKey);
-        const auto* single = parts == meshesByKey.end() ? FindParsedMesh(meshesByKey, meshes, subAsset.sourceKey) : nullptr;
+        const auto section = sections.find(subAsset.sourceKey);
+        const auto* single = parts == meshesByKey.end() && section != sections.end() ? section->second : nullptr;
         if (!(single ? AssembleMesh({single}, mesh) : parts != meshesByKey.end() && AssembleMesh(parts->second, mesh)))
         {
             error = "the model mesh sub-asset '" + subAsset.key + "' has missing or invalid geometry";
@@ -1688,9 +1663,10 @@ bool CookModelAsset(
         const auto resolveMesh = [&](const std::string& meshKey)
             -> std::optional<NLS::Render::MeshArtifactData>
         {
-            const auto* parsed = FindParsedMesh(meshesByKey, meshes, meshKey);
-            if (parsed == nullptr)
+            const auto section = sections.find(meshKey);
+            if (section == sections.end())
                 return std::nullopt;
+            const auto* parsed = section->second;
             NLS::Render::MeshArtifactData mesh;
             mesh.vertices = parsed->vertices;
             mesh.indices = parsed->indices;

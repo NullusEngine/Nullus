@@ -1,3 +1,4 @@
+#include <ModelImport/IModelParser.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -37,7 +38,7 @@
 #include "Assets/TextureEncoding/DirectXTexTextureEncoder.h"
 #include "Guid.h"
 #include "Profiling/PerformanceStageStats.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/Assets/MaterialAsset.h"
 #include "Rendering/Assets/MaterialConversion.h"
 #include "Rendering/Assets/MeshArtifact.h"
@@ -47,8 +48,8 @@
 #include "Rendering/Assets/TextureEncoder.h"
 #include "Rendering/Assets/TextureFormatResolver.h"
 #include "Rendering/Assets/TextureMipGenerator.h"
-#include "Rendering/Resources/Parsers/AssimpParser.h"
-#include "Rendering/Resources/Parsers/IModelParser.h"
+#include "ModelImport/AssimpParser.h"
+#include "ModelData/ModelGeometry.h"
 #include "Serialize/ObjectGraphReader.h"
 #include "Tests/Support/ModelTestFixtures.h"
 
@@ -225,81 +226,6 @@ std::vector<uint8_t> MakeGlb(const std::string& json, const std::vector<uint8_t>
     glb.insert(glb.end(), binChunk.begin(), binChunk.end());
     return glb;
 }
-
-class FakeModelParser final : public NLS::Render::IModelParser
-{
-public:
-    bool LoadModel(
-        const std::string&,
-        std::vector<NLS::Render::Mesh*>& meshes,
-        std::vector<std::string>& materials,
-        NLS::Render::EModelParserFlags) override
-    {
-        loadCalled = true;
-        if (!this->meshes.empty())
-            meshes = this->meshes;
-        else
-            meshes.resize(meshCount, nullptr);
-        materials = materialNames;
-        return result;
-    }
-
-    bool result = true;
-    bool loadCalled = false;
-    size_t meshCount = 0u;
-    std::vector<NLS::Render::Mesh*> meshes;
-    std::vector<std::string> materialNames;
-};
-
-class DetailedFakeModelParser final :
-    public NLS::Render::IModelParser,
-    public NLS::Render::IImportedSceneParserDataProvider
-{
-public:
-    bool LoadModel(
-        const std::string&,
-        std::vector<NLS::Render::Mesh*>& meshes,
-        std::vector<std::string>& materials,
-        NLS::Render::EModelParserFlags) override
-    {
-        loadCalled = true;
-        meshes.resize(meshCount, nullptr);
-        materials = materialNames;
-        return result;
-    }
-
-    bool PopulateImportedSceneData(
-        const std::filesystem::path&,
-        NLS::Render::SceneModelSourceFormat,
-        NLS::Render::ImportedScene& scene) override
-    {
-        scene.nodes.insert(scene.nodes.end(), nodes.begin(), nodes.end());
-        scene.meshes.insert(scene.meshes.end(), meshes.begin(), meshes.end());
-        scene.materials.insert(scene.materials.end(), materials.begin(), materials.end());
-        scene.textures.insert(scene.textures.end(), textures.begin(), textures.end());
-        scene.skeletons.insert(scene.skeletons.end(), skeletons.begin(), skeletons.end());
-        scene.skins.insert(scene.skins.end(), skins.begin(), skins.end());
-        scene.animations.insert(scene.animations.end(), animations.begin(), animations.end());
-        scene.morphTargets.insert(scene.morphTargets.end(), morphTargets.begin(), morphTargets.end());
-        scene.diagnostics.insert(scene.diagnostics.end(), diagnostics.begin(), diagnostics.end());
-        return detailedResult;
-    }
-
-    bool result = true;
-    bool detailedResult = true;
-    bool loadCalled = false;
-    size_t meshCount = 0u;
-    std::vector<std::string> materialNames;
-    std::vector<NLS::Render::ImportedSceneNode> nodes;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> meshes;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> materials;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> textures;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> skeletons;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> skins;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> animations;
-    std::vector<NLS::Render::ImportedSceneNamedRecord> morphTargets;
-    std::vector<NLS::Render::ImportedSceneDiagnostic> diagnostics;
-};
 
 const NLS::Render::ImportedSceneMaterialChannel* FindMaterialChannel(
     const NLS::Render::ImportedSceneNamedRecord& material,
@@ -1038,33 +964,15 @@ private:
 };
 }
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, DefaultRegistrySelectsSceneImportersByExtension)
+TEST(AssetImportPipelineTests, ModelSourceReadersMatchDeclaredExtensions)
 {
-    auto registry = NLS::Render::SceneImporterRegistry::CreateDefault();
-    const auto currentModelSceneImporterVersion =
-        NLS::Core::GetCurrentImporterVersion(NLS::Core::AssetType::ModelScene);
-
-    const auto* gltf = registry.FindImporterForPath("Assets/Models/Hero.gltf");
-    ASSERT_NE(gltf, nullptr);
-    EXPECT_EQ(gltf->importerId, "gltf-scene");
-    EXPECT_EQ(gltf->importerVersion, currentModelSceneImporterVersion);
-
-    const auto* glb = registry.FindImporterForPath("Assets/Models/Hero.GLB");
-    ASSERT_NE(glb, nullptr);
-    EXPECT_EQ(glb->importerId, "gltf-scene");
-    EXPECT_EQ(glb->importerVersion, currentModelSceneImporterVersion);
-
-    const auto* fbx = registry.FindImporterForPath("Assets/Models/Hero.fbx");
-    ASSERT_NE(fbx, nullptr);
-    EXPECT_EQ(fbx->importerId, "fbx-scene");
-    EXPECT_EQ(fbx->importerVersion, currentModelSceneImporterVersion);
-
-    const auto* obj = registry.FindImporterForPath("Assets/Models/Hero.obj");
-    ASSERT_NE(obj, nullptr);
-    EXPECT_EQ(obj->importerId, "obj-scene");
-    EXPECT_EQ(obj->importerVersion, currentModelSceneImporterVersion);
-
-    EXPECT_EQ(registry.FindImporterForPath("Assets/Textures/Hero.png"), nullptr);
+    using namespace NLS::Render;
+    EXPECT_EQ(ModelFormatForPath("Hero.gltf"), SceneModelSourceFormat::Gltf);
+    EXPECT_EQ(ModelFormatForPath("Hero.GLB"), SceneModelSourceFormat::Gltf);
+    EXPECT_EQ(ModelFormatForPath("Hero.fbx"), SceneModelSourceFormat::Fbx);
+    EXPECT_EQ(ModelFormatForPath("Hero.OBJ"), SceneModelSourceFormat::Obj);
+    EXPECT_FALSE(ModelFormatForPath("Hero.png"));
+    EXPECT_EQ(ReadModelSource({"Hero.png"}).status, ModelReadStatus::Unsupported);
 }
 
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ModelSceneImporterVersionInvalidatesMaterialTextureSlotArtifacts)
@@ -2540,7 +2448,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GltfImport
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("88888888-8888-4888-8888-888888888888")),
         "HeroGltf");
@@ -2635,7 +2543,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GlbImporte
     binaryChunk[34] = 0x4Eu;
     binaryChunk[35] = 0x47u;
 
-    const auto scene = NLS::Render::ImportGltfSceneBytes(
+    const auto scene = NLS::Render::ReadModelMetadata(
         MakeGlb(json, binaryChunk),
         NLS::Core::AssetId(NLS::Guid::Parse("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")),
         "TriangleGlb");
@@ -2681,8 +2589,8 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GlbImporte
     const auto sourceAsset = NLS::Core::AssetId(
         NLS::Guid::Parse("cccccccc-cccc-4ccc-8ccc-cccccccccccc"));
 
-    const auto invalidHeader = NLS::Render::ImportGltfSceneBytes(
-        {0x67u, 0x6Cu, 0x54u},
+    const auto invalidHeader = NLS::Render::ReadModelMetadata(
+        std::vector<uint8_t>{0x67u, 0x6Cu, 0x54u, 0x46u},
         sourceAsset,
         "InvalidHeader");
     ASSERT_EQ(invalidHeader.diagnostics.size(), 1u);
@@ -2694,7 +2602,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GlbImporte
     AppendU32(badLength, 256u);
     AppendU32(badLength, 0u);
     AppendU32(badLength, 0x4E4F534Au);
-    const auto outOfRangeLength = NLS::Render::ImportGltfSceneBytes(
+    const auto outOfRangeLength = NLS::Render::ReadModelMetadata(
         badLength,
         sourceAsset,
         "BadLength");
@@ -2707,7 +2615,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GlbImporte
     AppendU32(badChunk, 20u);
     AppendU32(badChunk, 16u);
     AppendU32(badChunk, 0x4E4F534Au);
-    const auto outOfRangeChunk = NLS::Render::ImportGltfSceneBytes(
+    const auto outOfRangeChunk = NLS::Render::ReadModelMetadata(
         badChunk,
         sourceAsset,
         "BadChunk");
@@ -2715,98 +2623,32 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GlbImporte
     EXPECT_EQ(outOfRangeChunk.diagnostics[0].code, "glb-chunk-out-of-range");
 }
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ObjImporterConvertsParserMeshesAndReportsFormatLimits)
+TEST(AssetImportPipelineTests, ObjGeometryMaterialsAndDependenciesBelongToOneRead)
 {
-    FakeModelParser parser;
-    parser.meshCount = 2u;
-    parser.materialNames = {"BodyMat", "BladeMat"};
-
-    const auto scene = NLS::Render::ImportParserModelScene(
-        parser,
-        "Assets/Models/Hero.obj",
-        NLS::Render::SceneModelSourceFormat::Obj,
-        NLS::Core::AssetId(NLS::Guid::Parse("99999999-9999-4999-8999-999999999999")),
-        "HeroObj");
-
-    EXPECT_TRUE(parser.loadCalled);
-    EXPECT_EQ(scene.sceneKey, "HeroObj");
-    EXPECT_EQ(scene.meshes.size(), 2u);
-    EXPECT_EQ(scene.materials.size(), 2u);
-    EXPECT_EQ(scene.materials[0].name, "BodyMat");
-    EXPECT_EQ(scene.materials[1].name, "BladeMat");
-    ASSERT_EQ(scene.diagnostics.size(), 1u);
-    EXPECT_EQ(scene.diagnostics[0].code, "obj-no-skeleton-animation-support");
-}
-
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ObjImporterPreservesMtlMaterialsAndTextureDependencies)
-{
-    DetailedFakeModelParser parser;
-    parser.meshCount = 1u;
-    parser.materialNames = {"BodyPaint"};
-
-    NLS::Render::ImportedSceneNamedRecord mesh;
-    mesh.sourceKey = "obj/mesh/body";
-    mesh.name = "Body";
-    mesh.primitiveCount = 1u;
-    parser.meshes.push_back(mesh);
-
-    NLS::Render::ImportedSceneNamedRecord diffuse;
-    diffuse.sourceKey = "mtl/texture/body-diffuse";
-    diffuse.name = "body_diffuse";
-    diffuse.uri = "Textures/body_diffuse.png";
-    parser.textures.push_back(diffuse);
-
-    NLS::Render::ImportedSceneNamedRecord normal;
-    normal.sourceKey = "mtl/texture/body-normal";
-    normal.name = "body_normal";
-    normal.uri = "Textures/body_normal.png";
-    parser.textures.push_back(normal);
-
-    NLS::Render::ImportedSceneNamedRecord material;
-    material.sourceKey = "mtl/material/BodyPaint";
-    material.name = "BodyPaint";
-    material.materialChannels.push_back({"diffuse", diffuse.sourceKey, {0.8, 0.7, 0.6}, false, 0.0});
-    material.materialChannels.push_back({"normal", normal.sourceKey, {}, false, 0.0});
-    material.materialChannels.push_back({"shininess", {}, {}, true, 64.0});
-    material.materialChannels.push_back({"opacity", {}, {}, true, 0.75});
-    parser.materials.push_back(material);
-
-    const auto scene = NLS::Render::ImportParserModelScene(
-        parser,
-        "Assets/Models/Hero.obj",
-        NLS::Render::SceneModelSourceFormat::Obj,
-        NLS::Core::AssetId(NLS::Guid::Parse("12121212-1212-4212-8212-121212121212")),
-        "HeroObjMtl");
-
-    EXPECT_TRUE(parser.loadCalled);
-    ASSERT_EQ(scene.meshes.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].sourceKey, "obj/mesh/body");
-    ASSERT_EQ(scene.textures.size(), 2u);
-    EXPECT_EQ(scene.textures[0].uri, "Textures/body_diffuse.png");
-    EXPECT_EQ(scene.textures[1].uri, "Textures/body_normal.png");
-
-    ASSERT_EQ(scene.materials.size(), 1u);
-    const auto* diffuseChannel = FindMaterialChannel(scene.materials[0], "diffuse");
-    ASSERT_NE(diffuseChannel, nullptr);
-    EXPECT_EQ(diffuseChannel->textureKey, "mtl/texture/body-diffuse");
-    ASSERT_EQ(diffuseChannel->values.size(), 3u);
-    EXPECT_DOUBLE_EQ(diffuseChannel->values[0], 0.8);
-
-    const auto* normalChannel = FindMaterialChannel(scene.materials[0], "normal");
-    ASSERT_NE(normalChannel, nullptr);
-    EXPECT_EQ(normalChannel->textureKey, "mtl/texture/body-normal");
-
-    const auto* opacityChannel = FindMaterialChannel(scene.materials[0], "opacity");
-    ASSERT_NE(opacityChannel, nullptr);
-    EXPECT_TRUE(opacityChannel->hasScalar);
-    EXPECT_DOUBLE_EQ(opacityChannel->scalar, 0.75);
-
-    const auto generated = NLS::Render::GenerateSceneSubAssets(scene);
-    const auto keys = ExtractKeys(generated);
-    EXPECT_TRUE(Contains(keys, "texture:mtl/texture/body-diffuse"));
-    EXPECT_TRUE(Contains(keys, "texture:mtl/texture/body-normal"));
-    ASSERT_EQ(scene.diagnostics.size(), 1u);
-    EXPECT_EQ(scene.diagnostics[0].code, "obj-no-skeleton-animation-support");
+    const auto root = MakeImportTestRoot();
+    ScopedImportTestRoot cleanup(root);
+    WriteTextFile(root / "Mesh.mtl", "newmtl Paint\nKd 0.8 0.7 0.6\nmap_Kd color.png\nd 0.75\n");
+    WriteTextFile(root / "Mesh.obj", "mtllib Mesh.mtl\no Shape\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Paint\nf 1 2 3\n");
+    auto result = NLS::Render::ReadModelSource({root / "Mesh.obj"});
+    ASSERT_TRUE(result.document) << result.error;
+    const auto& model = *result.document;
+    ASSERT_EQ(model.geometry.size(), 1u);
+    ASSERT_EQ(model.scene.meshes.size(), 1u);
+    EXPECT_EQ(model.geometry.front().sourceKey, model.scene.meshes.front().sourceKey);
+    ASSERT_EQ(model.scene.textures.size(), 1u);
+    EXPECT_EQ(model.scene.textures.front().uri, "color.png");
+    ASSERT_LT(model.geometry.front().materialIndex, model.scene.materials.size());
+    const auto& mat = model.scene.materials[model.geometry.front().materialIndex];
+    EXPECT_EQ(mat.name, "Paint");
+    const auto* diffuse = FindMaterialChannel(mat, "diffuse");
+    ASSERT_NE(diffuse, nullptr);
+    EXPECT_EQ(diffuse->textureKey, model.scene.textures.front().sourceKey);
+    const auto* opacity = FindMaterialChannel(mat, "opacity");
+    ASSERT_NE(opacity, nullptr);
+    EXPECT_NEAR(opacity->scalar, 0.75, 1e-5);
+    EXPECT_TRUE(Contains(model.externalFiles, "color.png"));
+    ASSERT_FALSE(model.scene.diagnostics.empty());
+    EXPECT_EQ(model.scene.diagnostics.back().code, "obj-no-skeleton-animation-support");
 }
 
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpParserReportsMaterialTextureDependencies)
@@ -2839,12 +2681,14 @@ f 1/1/1 2/2/1 3/3/1
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        (root / "Assets" / "Models" / "Hero.obj").string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{(root / "Assets" / "Models" / "Hero.obj").string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     EXPECT_TRUE(Contains(externalDependencies, "../Textures/HeroDiffuse.png"));
 
@@ -2867,9 +2711,16 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpObjP
         std::vector<NLS::Render::ParsedMeshData> meshes;
         std::vector<std::string> materials;
         std::vector<std::string> dependencies;
-        ASSERT_TRUE(parser.LoadModelData(path.string(), meshes, materials, NLS::Render::EModelParserFlags::TRIANGULATE, &dependencies));
+        NLS::Render::ModelReadRequest parserRequest{path.string()};
+        parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+        parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+        auto parserResult = parser.Read(parserRequest);
+        ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+        meshes = std::move(parserResult.document->geometry);
+        materials = std::move(parserResult.document->materials);
+        dependencies = std::move(parserResult.document->externalFiles);
         NLS::Render::ImportedScene scene;
-        ASSERT_TRUE(parser.PopulateImportedSceneData(path, NLS::Render::SceneModelSourceFormat::Obj, scene));
+        scene = std::move(parserResult.document->scene);
         ASSERT_EQ(scene.textures.size(), 1u);
         EXPECT_EQ(scene.textures.front().uri, texture);
         EXPECT_TRUE(Contains(dependencies, texture));
@@ -2919,21 +2770,20 @@ f 1/1/1 2/2/1 3/3/1
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        (root / "Assets" / "Models" / "Hero.obj").string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{(root / "Assets" / "Models" / "Hero.obj").string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929292"));
     scene.sceneKey = "HeroObj";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        root / "Assets" / "Models" / "Hero.obj",
-        NLS::Render::SceneModelSourceFormat::Obj,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     const auto material = std::find_if(
         scene.materials.begin(),
@@ -3018,20 +2868,19 @@ f 4//2 5//2 6//2
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        (root / "Assets" / "Models" / "Multi.obj").string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest parserRequest{(root / "Assets" / "Models" / "Multi.obj").string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("94949494-9494-4494-8494-949494949494"));
     scene.sceneKey = "Multi";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        root / "Assets" / "Models" / "Multi.obj",
-        NLS::Render::SceneModelSourceFormat::Obj,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     std::vector<std::string> nodeKeys;
     for (const auto& node : scene.nodes)
@@ -3115,9 +2964,15 @@ Connections:  {
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> geometry;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(path.string(), geometry, materials, NLS::Render::EModelParserFlags::TRIANGULATE, nullptr, false));
+    NLS::Render::ModelReadRequest parserRequest{path.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    geometry = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(path, NLS::Render::SceneModelSourceFormat::Fbx, scene));
+    scene = std::move(parserResult.document->scene);
     std::filesystem::remove_all(root);
     ASSERT_EQ(scene.nodes.size(), 2u);
     const auto& panel = scene.nodes.back();
@@ -3135,8 +2990,10 @@ Connections:  {
     ASSERT_EQ(sections.size(), 2u);
     EXPECT_NE(sections[0].materialKey, sections[1].materialKey);
     ASSERT_EQ(geometry.size(), 2u);
-    EXPECT_EQ(geometry[0].sourceKey, panel.meshKey + "/primitive/0");
-    EXPECT_EQ(geometry[1].sourceKey, panel.meshKey + "/primitive/1");
+    EXPECT_EQ(geometry[0].sourceKey, panel.meshKey);
+    EXPECT_EQ(geometry[0].primitiveIndex, 0u);
+    EXPECT_EQ(geometry[1].sourceKey, panel.meshKey);
+    EXPECT_EQ(geometry[1].primitiveIndex, 1u);
 }
 #endif
 
@@ -3195,20 +3052,19 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929293"));
     scene.sceneKey = "TemplateDiffuseBox";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* diffuse = FindMaterialChannel(scene.materials.front(), "diffuse");
@@ -3254,20 +3110,19 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929294"));
     scene.sceneKey = "NeutralDiffuseBox";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* diffuse = FindMaterialChannel(scene.materials.front(), "diffuse");
@@ -3313,20 +3168,19 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929295"));
     scene.sceneKey = "ColoredDiffuseBox";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* diffuse = FindMaterialChannel(scene.materials.front(), "diffuse");
@@ -3384,21 +3238,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
         std::vector<NLS::Render::ParsedMeshData> meshes;
         std::vector<std::string> materials;
         std::vector<std::string> externalDependencies;
-        ASSERT_TRUE(parser.LoadModelData(
-            sourcePath.string(),
-            meshes,
-            materials,
-            NLS::Render::EModelParserFlags::TRIANGULATE,
-            &externalDependencies));
+        NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+        parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+        parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+        auto parserResult = parser.Read(parserRequest);
+        ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+        meshes = std::move(parserResult.document->geometry);
+        materials = std::move(parserResult.document->materials);
+        externalDependencies = std::move(parserResult.document->externalFiles);
 
         NLS::Render::ImportedScene scene;
         scene.sourceAssetId = NLS::Core::AssetId(
             NLS::Guid::Parse("92929292-9292-4292-8292-929292929296"));
         scene.sceneKey = sceneKey;
-        ASSERT_TRUE(parser.PopulateImportedSceneData(
-            sourcePath,
-            NLS::Render::SceneModelSourceFormat::Fbx,
-            scene));
+        scene = std::move(parserResult.document->scene);
 
         ASSERT_EQ(scene.materials.size(), 1u);
         const auto* opacity = FindMaterialChannel(scene.materials.front(), "opacity");
@@ -3909,21 +3762,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929297"));
     scene.sceneKey = "Bump2dNormal";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* bump = FindMaterialChannel(scene.materials.front(), "bump");
@@ -3983,21 +3835,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929299"));
     scene.sceneKey = "BinaryBump2dNormal";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_GE(scene.materials.size(), 2u);
     const auto targetMaterial = std::find_if(
@@ -4121,21 +3972,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929302"));
     scene.sceneKey = "AmbiguousBinaryBump2dNormal";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     bool hasDuplicateMaterialName = false;
     for (size_t first = 0u; first < scene.materials.size() && !hasDuplicateMaterialName; ++first)
@@ -4198,21 +4048,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929298"));
     scene.sceneKey = "Explicit3dsMaxNormal";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* normal = FindMaterialChannel(scene.materials.front(), "normal");
@@ -4254,21 +4103,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     std::vector<std::string> externalDependencies;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    externalDependencies = std::move(parserResult.document->externalFiles);
 
     NLS::Render::ImportedScene scene;
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("92929292-9292-4292-8292-929292929300"));
     scene.sceneKey = "UnrecognizedNormalCamera";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.materials.size(), 1u);
     const auto* normal = FindMaterialChannel(scene.materials.front(), "normal");
@@ -4289,7 +4137,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpFbxP
 #endif
 }
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpParserKeepsSharedMeshPayloadInSourceSpaceAndStoresNodeTransforms)
+NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, GltfReaderPreservesMeshInstancesAndSourceSpace)
 {
     const auto root = MakeImportTestRoot();
     const auto sourcePath = root / "Assets" / "Models" / "SharedMesh.gltf";
@@ -4325,17 +4173,19 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpPars
             ]
         })");
 
-    NLS::Render::AssimpParser parser;
+
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest nativeGltfRequest{sourcePath.string()};
+    nativeGltfRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    nativeGltfRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto nativeGltfResult = NLS::Render::ReadModelSource(nativeGltfRequest);
+    ASSERT_TRUE(nativeGltfResult.document.has_value()) << nativeGltfResult.error;
+    meshes = std::move(nativeGltfResult.document->geometry);
+    materials = std::move(nativeGltfResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
-    EXPECT_EQ(meshes[0].sourceKey, "parser/mesh/0");
+    EXPECT_EQ(meshes[0].sourceKey, "mesh/0");
     ASSERT_GE(meshes[0].vertices.size(), 2u);
     EXPECT_FLOAT_EQ(meshes[0].vertices[0].position[0], 0.0f);
     EXPECT_FLOAT_EQ(meshes[0].vertices[0].position[1], 0.0f);
@@ -4345,10 +4195,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpPars
     scene.sourceAssetId = NLS::Core::AssetId(
         NLS::Guid::Parse("96969696-9696-4696-8696-969696969696"));
     scene.sceneKey = "SharedMesh";
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Gltf,
-        scene));
+    scene = std::move(nativeGltfResult.document->scene);
 
     const auto instanceA = std::find_if(
         scene.nodes.begin(),
@@ -4358,7 +4205,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpPars
             return node.name == "InstanceA";
         });
     ASSERT_NE(instanceA, scene.nodes.end());
-    EXPECT_EQ(instanceA->meshKey, "parser/mesh/0");
+    EXPECT_EQ(instanceA->meshKey, "mesh/0");
     ASSERT_GE(instanceA->translation.size(), 3u);
     EXPECT_DOUBLE_EQ(instanceA->translation[0], 10.0);
 
@@ -4370,7 +4217,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpPars
             return node.name == "InstanceB";
         });
     ASSERT_NE(instanceB, scene.nodes.end());
-    EXPECT_EQ(instanceB->meshKey, "parser/mesh/0");
+    EXPECT_EQ(instanceB->meshKey, "mesh/0");
     ASSERT_GE(instanceB->translation.size(), 3u);
     EXPECT_DOUBLE_EQ(instanceB->translation[1], 5.0);
 
@@ -4474,13 +4321,13 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBake
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        nullptr,
-        true));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
     ASSERT_FALSE(meshes[0].vertices.empty());
@@ -4501,12 +4348,7 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBake
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBakedNormalMatrixIsPrecomputedPerMesh)
 {
     const auto source = ReadTextFile(
-        std::filesystem::path(NLS_ROOT_DIR) /
-        "Runtime" /
-        "Rendering" /
-        "Resources" /
-        "Parsers" /
-        "AssimpParser.cpp");
+        std::filesystem::path(NLS_ROOT_DIR) / "Runtime" / "ModelImport" / "AssimpParser.cpp");
 
     ASSERT_FALSE(source.empty());
     EXPECT_NE(source.find("BuildDirectionTransforms(meshTransformation)"), std::string::npos)
@@ -4523,25 +4365,14 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBake
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpRawFbxOpacityCompatibilityIsFbxScoped)
 {
     const auto source = ReadTextFile(
-        std::filesystem::path(NLS_ROOT_DIR) /
-        "Runtime" /
-        "Rendering" /
-        "Resources" /
-        "Parsers" /
-        "AssimpParser.cpp");
+        std::filesystem::path(NLS_ROOT_DIR) / "Runtime" / "ModelImport" / "AssimpParser.cpp");
 
     ASSERT_FALSE(source.empty());
-    const auto buildMaterials = SliceBetween(source, "void BuildMaterials(", "void BuildMeshRecord");
+    const auto buildMaterials = SliceBetween(source, "void BuildMaterials(", "std::string BuildMeshRecord");
     ASSERT_FALSE(buildMaterials.empty());
     EXPECT_NE(buildMaterials.find("sourceFormat == SceneModelSourceFormat::Fbx"), std::string::npos)
         << "Raw 3ds Max opacity compatibility is an FBX-only parser shim.";
     EXPECT_NE(buildMaterials.find("AddRawTextureChannel"), std::string::npos);
-
-    const auto processMaterials = SliceBetween(source, "void AssimpParser::ProcessMaterials(", "bool AssimpParser::PopulateImportedSceneData");
-    ASSERT_FALSE(processMaterials.empty());
-    EXPECT_NE(processMaterials.find("p_sourceFormat == SceneModelSourceFormat::Fbx"), std::string::npos)
-        << "Raw FBX opacity texture dependencies must not be collected for non-FBX parser inputs.";
-    EXPECT_NE(processMaterials.find("AddRawTextureDependency"), std::string::npos);
 }
 
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBakedDirectionStreamsStayFiniteForScaledNodes)
@@ -4647,13 +4478,15 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpBake
         NLS::Render::AssimpParser parser;
         std::vector<NLS::Render::ParsedMeshData> meshes;
         std::vector<std::string> materials;
-        EXPECT_TRUE(parser.LoadModelData(
-            sourcePath.string(),
-            meshes,
-            materials,
-            NLS::Render::EModelParserFlags::TRIANGULATE,
-            nullptr,
-            true));
+        NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+        parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+        parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+        auto parserResult = parser.Read(parserRequest);
+        EXPECT_TRUE(parserResult.document.has_value()) << parserResult.error;
+        if (!parserResult.document)
+            return NLS::Render::Vertex{};
+        meshes = std::move(parserResult.document->geometry);
+        materials = std::move(parserResult.document->materials);
         EXPECT_EQ(meshes.size(), 1u);
         EXPECT_FALSE(meshes.empty() || meshes[0].vertices.empty());
         return meshes.empty() || meshes[0].vertices.empty()
@@ -4736,11 +4569,13 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalMo
     NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
     NLS::Core::AssetMeta meta;
     meta.id = NLS::Core::AssetId(
         NLS::Guid::Parse("95959595-9595-4595-8595-959595959595"));
@@ -9240,21 +9075,9 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, AssimpPars
 {
     const auto root = MakeImportTestRoot();
     NLS::Render::AssimpParser parser;
-    std::vector<NLS::Render::ParsedMeshData> meshes(1u);
-    std::vector<std::string> materials {"stale-material"};
-    std::vector<std::string> externalDependencies {"stale-texture.png"};
-
-    EXPECT_FALSE(parser.LoadModelData(
-        (root / "Assets" / "Models" / "Missing.fbx").string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE,
-        &externalDependencies));
-
-    EXPECT_TRUE(meshes.empty());
-    EXPECT_TRUE(materials.empty());
-    EXPECT_TRUE(externalDependencies.empty());
-
+    const auto failed = parser.Read({root / "Assets" / "Models" / "Missing.fbx"});
+    EXPECT_FALSE(failed.document);
+    EXPECT_EQ(failed.status, NLS::Render::ModelReadStatus::Invalid);
     std::filesystem::remove_all(root);
 }
 
@@ -10861,13 +10684,13 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalMo
     NLS::Render::AssimpParser uvReferenceParser;
     std::vector<NLS::Render::ParsedMeshData> uvReferenceMeshes;
     std::vector<std::string> uvReferenceMaterials;
-    ASSERT_TRUE(uvReferenceParser.LoadModelData(
-        sourcePath.string(),
-        uvReferenceMeshes,
-        uvReferenceMaterials,
-        NLS::Render::EModelParserFlags::TRIANGULATE |
-            NLS::Render::EModelParserFlags::GLOBAL_SCALE |
-            NLS::Render::EModelParserFlags::FLIP_UVS));
+    NLS::Render::ModelReadRequest uvReferenceParserRequest{sourcePath.string()};
+    uvReferenceParserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE | NLS::Render::EModelParserFlags::GLOBAL_SCALE | NLS::Render::EModelParserFlags::FLIP_UVS;
+    uvReferenceParserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto uvReferenceParserResult = uvReferenceParser.Read(uvReferenceParserRequest);
+    ASSERT_TRUE(uvReferenceParserResult.document.has_value()) << uvReferenceParserResult.error;
+    uvReferenceMeshes = std::move(uvReferenceParserResult.document->geometry);
+    uvReferenceMaterials = std::move(uvReferenceParserResult.document->materials);
     ASSERT_FALSE(uvReferenceMeshes.empty());
     ASSERT_EQ(mesh->vertices.size(), uvReferenceMeshes.front().vertices.size());
     for (size_t vertexIndex = 0u; vertexIndex < mesh->vertices.size(); ++vertexIndex)
@@ -11241,178 +11064,20 @@ NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ExternalAs
 }
 #endif
 
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, FbxImporterConvertsParserDataAndReportsParserExposureLimits)
+TEST(AssetImportPipelineTests, ModelReaderFailureCannotExposePreviousScene)
 {
-    FakeModelParser parser;
-    std::vector<NLS::Render::Mesh*> parserMeshes;
-    parserMeshes.push_back(new NLS::Render::Mesh({}, {}, 1u));
-    parser.meshes = parserMeshes;
-    parser.materialNames = {"HeroFbxMat", "Stone"};
-
-    const auto scene = NLS::Render::ImportParserModelScene(
-        parser,
-        "Assets/Models/Hero.fbx",
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        NLS::Core::AssetId(NLS::Guid::Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")),
-        "HeroFbx");
-
-    EXPECT_TRUE(parser.loadCalled);
-    EXPECT_EQ(scene.sceneKey, "HeroFbx");
-    ASSERT_EQ(scene.meshes.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].sourceKey, "parser/mesh/0");
-    ASSERT_EQ(scene.meshes[0].primitives.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].primitives[0].materialKey, "parser/material/1");
-    ASSERT_EQ(scene.materials.size(), 2u);
-    EXPECT_EQ(scene.materials[0].sourceKey, "parser/material/0");
-    ASSERT_EQ(scene.nodes.size(), 1u);
-    EXPECT_EQ(scene.nodes[0].sourceKey, "parser/node/0");
-    EXPECT_EQ(scene.nodes[0].meshKey, "parser/mesh/0");
-    ASSERT_EQ(scene.diagnostics.size(), 1u);
-    EXPECT_EQ(scene.diagnostics[0].code, "fbx-parser-limited-scene-data");
-}
-
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ParsedFbxMeshDataBuildsImporterSceneWithoutSecondParserLoad)
-{
-    std::vector<NLS::Render::ParsedMeshData> meshes;
-    NLS::Render::ParsedMeshData mesh;
-    mesh.materialIndex = 1u;
-    meshes.push_back(std::move(mesh));
-
-    const auto scene = NLS::Render::ImportParsedModelScene(
-        meshes,
-        {"Unused", "HeroFbxMat"},
-        "Assets/Models/Hero.fbx",
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        NLS::Core::AssetId(NLS::Guid::Parse("a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1")),
-        "HeroFbx");
-
-    EXPECT_EQ(scene.sceneKey, "HeroFbx");
-    ASSERT_EQ(scene.meshes.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].sourceKey, "parser/mesh/0");
-    ASSERT_EQ(scene.meshes[0].primitives.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].primitives[0].materialKey, "parser/material/1");
-    ASSERT_EQ(scene.materials.size(), 2u);
-    EXPECT_EQ(scene.materials[1].name, "HeroFbxMat");
-    ASSERT_EQ(scene.nodes.size(), 1u);
-    EXPECT_EQ(scene.nodes[0].meshKey, "parser/mesh/0");
-    ASSERT_EQ(scene.diagnostics.size(), 1u);
-    EXPECT_EQ(scene.diagnostics[0].code, "fbx-parser-limited-scene-data");
-}
-
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, FbxImporterConsumesParserExposedSceneHierarchyAndRigData)
-{
-    DetailedFakeModelParser parser;
-    parser.meshCount = 1u;
-    parser.materialNames = {"HeroSurface"};
-
-    parser.nodes.push_back({"fbx/node/root", "HeroRoot", "", "", ""});
-    parser.nodes.push_back({"fbx/node/body", "HeroBody", "fbx/node/root", "fbx/mesh/body", "fbx/skin/body"});
-
-    NLS::Render::ImportedSceneNamedRecord mesh;
-    mesh.sourceKey = "fbx/mesh/body";
-    mesh.name = "HeroBodyMesh";
-    mesh.primitiveCount = 2u;
-    mesh.attributes = {"POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"};
-    parser.meshes.push_back(mesh);
-
-    parser.textures.push_back({"fbx/texture/diffuse", "HeroDiffuse", "Textures/Hero_D.png"});
-    parser.textures.push_back({"fbx/texture/normal", "HeroNormal", "Textures/Hero_N.png"});
-
-    NLS::Render::ImportedSceneNamedRecord material;
-    material.sourceKey = "fbx/material/HeroSurface";
-    material.name = "HeroSurface";
-    material.materialChannels.push_back({"diffuse", "fbx/texture/diffuse", {1.0, 0.9, 0.8}, false, 0.0});
-    material.materialChannels.push_back({"normal", "fbx/texture/normal", {}, false, 0.0});
-    material.materialChannels.push_back({"roughness", {}, {}, true, 0.35});
-    parser.materials.push_back(material);
-
-    parser.skeletons.push_back({"fbx/skeleton/hero", "HeroSkeleton"});
-
-    NLS::Render::ImportedSceneNamedRecord skin;
-    skin.sourceKey = "fbx/skin/body";
-    skin.name = "BodySkin";
-    skin.skeletonKey = "fbx/skeleton/hero";
-    skin.joints = {"fbx/node/root", "fbx/node/body"};
-    parser.skins.push_back(skin);
-
-    NLS::Render::ImportedSceneNamedRecord animation;
-    animation.sourceKey = "fbx/animation/run";
-    animation.name = "Run";
-    animation.targets = {"fbx/node/body:translation", "fbx/node/body:rotation"};
-    parser.animations.push_back(animation);
-
-    NLS::Render::ImportedSceneNamedRecord morph;
-    morph.sourceKey = "fbx/morph/smile";
-    morph.name = "Smile";
-    morph.meshKey = "fbx/mesh/body";
-    parser.morphTargets.push_back(morph);
-
-    const auto scene = NLS::Render::ImportParserModelScene(
-        parser,
-        "Assets/Models/Hero.fbx",
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        NLS::Core::AssetId(NLS::Guid::Parse("34343434-3434-4434-8434-343434343434")),
-        "HeroFbxDetailed");
-
-    EXPECT_TRUE(parser.loadCalled);
-    ASSERT_EQ(scene.nodes.size(), 2u);
-    EXPECT_EQ(scene.nodes[1].parentKey, "fbx/node/root");
-    EXPECT_EQ(scene.nodes[1].meshKey, "fbx/mesh/body");
-    EXPECT_EQ(scene.nodes[1].skinKey, "fbx/skin/body");
-
-    ASSERT_EQ(scene.materials.size(), 1u);
-    const auto* diffuseChannel = FindMaterialChannel(scene.materials[0], "diffuse");
-    ASSERT_NE(diffuseChannel, nullptr);
-    EXPECT_EQ(diffuseChannel->textureKey, "fbx/texture/diffuse");
-    const auto* roughnessChannel = FindMaterialChannel(scene.materials[0], "roughness");
-    ASSERT_NE(roughnessChannel, nullptr);
-    EXPECT_TRUE(roughnessChannel->hasScalar);
-    EXPECT_DOUBLE_EQ(roughnessChannel->scalar, 0.35);
-
-    ASSERT_EQ(scene.textures.size(), 2u);
-    EXPECT_EQ(scene.textures[0].uri, "Textures/Hero_D.png");
-    EXPECT_EQ(scene.textures[1].uri, "Textures/Hero_N.png");
-
-    ASSERT_EQ(scene.skeletons.size(), 1u);
-    EXPECT_EQ(scene.skeletons[0].sourceKey, "fbx/skeleton/hero");
-    ASSERT_EQ(scene.skins.size(), 1u);
-    EXPECT_EQ(scene.skins[0].skeletonKey, "fbx/skeleton/hero");
-    ASSERT_EQ(scene.skins[0].joints.size(), 2u);
-    ASSERT_EQ(scene.animations.size(), 1u);
-    EXPECT_EQ(scene.animations[0].targets[1], "fbx/node/body:rotation");
-    ASSERT_EQ(scene.morphTargets.size(), 1u);
-    EXPECT_EQ(scene.morphTargets[0].meshKey, "fbx/mesh/body");
-    EXPECT_TRUE(scene.diagnostics.empty());
-}
-
-NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ParserDetailedSceneFailureFallsBackWithoutPartialData)
-{
-    DetailedFakeModelParser parser;
-    parser.meshCount = 1u;
-    parser.materialNames = {"FallbackMaterial"};
-    parser.detailedResult = false;
-    parser.nodes.push_back({"broken/node", "BrokenPartial", "", "", ""});
-    parser.meshes.push_back({"broken/mesh", "BrokenMesh"});
-    parser.diagnostics.push_back({"parser-detail-broken", "Partial detailed data should not escape."});
-
-    const auto scene = NLS::Render::ImportParserModelScene(
-        parser,
-        "Assets/Models/Hero.fbx",
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        NLS::Core::AssetId(NLS::Guid::Parse("56565656-5656-4656-8656-565656565656")),
-        "HeroFbxFallback");
-
-    ASSERT_EQ(scene.meshes.size(), 1u);
-    EXPECT_EQ(scene.meshes[0].sourceKey, "parser/mesh/0");
-    ASSERT_EQ(scene.materials.size(), 1u);
-    EXPECT_EQ(scene.materials[0].name, "FallbackMaterial");
-    ASSERT_EQ(scene.nodes.size(), 1u);
-    EXPECT_EQ(scene.nodes[0].sourceKey, "parser/node/0");
-    EXPECT_EQ(scene.nodes[0].name, "Mesh 0");
-    EXPECT_EQ(scene.nodes[0].meshKey, "parser/mesh/0");
-    ASSERT_EQ(scene.diagnostics.size(), 2u);
-    EXPECT_EQ(scene.diagnostics[0].code, "parser-detailed-scene-data-failed");
-    EXPECT_EQ(scene.diagnostics[1].code, "fbx-parser-limited-scene-data");
+    using namespace NLS::Render;
+    const auto root = MakeImportTestRoot();
+    ScopedImportTestRoot cleanup(root);
+    WriteTextFile(root / "Triangle.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    AssimpParser reader;
+    auto first = reader.Read({root / "Triangle.obj"});
+    ASSERT_TRUE(first.document) << first.error;
+    auto second = reader.Read({root / "Missing.fbx"});
+    EXPECT_FALSE(second.document);
+    EXPECT_FALSE(second.diagnostics.empty());
+    ASSERT_EQ(first.document->geometry.size(), 1u);
+    EXPECT_EQ(first.document->geometry[0].indices.size(), 3u);
 }
 
 NLS_LONG_RUNNING_TEST(AssetImportPipelineIntegrationPerformanceTests, ArtifactLoadTelemetrySummarizesStageBaselineForPrefabPathComparison)

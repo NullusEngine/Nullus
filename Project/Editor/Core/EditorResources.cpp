@@ -15,8 +15,7 @@
 #include <Rendering/Resources/Loaders/ShaderLoader.h>
 #include <Rendering/Resources/Loaders/TextureLoader.h>
 #include <Rendering/Resources/Mesh.h>
-#include <Rendering/Resources/Parsers/AssimpParser.h>
-#include <Rendering/Resources/Parsers/FbxSdkParser.h>
+#include <Cook/ModelCooker.h>
 #include <Rendering/Resources/Texture2D.h>
 #include <Rendering/Settings/ETextureFilteringMode.h>
 #include <Utils/PathParser.h>
@@ -36,13 +35,7 @@
 using namespace NLS;
 using namespace NLS::Editor;
 
-#ifndef NLS_HAS_ASSIMP_FBX_IMPORTER
-#define NLS_HAS_ASSIMP_FBX_IMPORTER 0
-#endif
 
-#ifndef NLS_HAS_AUTODESK_FBX_SDK
-#define NLS_HAS_AUTODESK_FBX_SDK 0
-#endif
 
 namespace
 {
@@ -89,73 +82,6 @@ namespace
         return path;
     }
 
-    template<typename Parser>
-    bool LoadEditorHelperMeshData(
-        Parser& parser,
-        const std::filesystem::path& sourcePath,
-        std::vector<NLS::Render::ParsedMeshData>& meshes,
-        std::vector<std::string>& materials)
-    {
-        return parser.LoadModelData(
-            sourcePath.string(),
-            meshes,
-            materials,
-            NLS::Render::EModelParserFlags::TRIANGULATE |
-                NLS::Render::EModelParserFlags::GLOBAL_SCALE,
-            nullptr,
-            true);
-    }
-
-    bool GenerateEditorHelperMeshArtifact(
-        const std::filesystem::path& sourcePath,
-        const std::filesystem::path& artifactPath)
-    {
-        std::vector<NLS::Render::ParsedMeshData> meshes;
-        std::vector<std::string> materials;
-        bool loaded = false;
-#if NLS_HAS_ASSIMP_FBX_IMPORTER
-        {
-            NLS::Render::AssimpParser parser;
-            loaded = LoadEditorHelperMeshData(parser, sourcePath, meshes, materials);
-        }
-#endif
-#if NLS_HAS_AUTODESK_FBX_SDK
-        if (!loaded)
-        {
-            NLS::Render::FbxSdkParser parser;
-            loaded = LoadEditorHelperMeshData(parser, sourcePath, meshes, materials);
-        }
-#endif
-        if (!loaded || meshes.size() != 1u)
-        {
-            NLS_LOG_WARNING(
-                "[EditorResources] Failed to generate editor helper mesh artifact from " +
-                sourcePath.string());
-            return false;
-        }
-
-        std::error_code error;
-std::string directoryDiagnostics;
-    if (!artifactPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(artifactPath.parent_path().string(), &directoryDiagnostics))
-
-            return false;
-
-        NLS::Render::MeshArtifactData artifact;
-        artifact.vertices = meshes.front().vertices;
-        artifact.indices = meshes.front().indices;
-        artifact.materialIndex = meshes.front().materialIndex;
-        const auto bytes = NLS::Render::SerializeMeshArtifact(artifact);
-        if (bytes.empty())
-            return false;
-
-        std::ofstream output(artifactPath, std::ios::binary | std::ios::trunc);
-        if (!output)
-            return false;
-
-        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        return output.good();
-    }
-
     std::optional<std::filesystem::path> EnsureEditorHelperMeshArtifact(
         const std::string& projectAssetsPath,
         const std::string& meshId,
@@ -174,7 +100,7 @@ std::string directoryDiagnostics;
         if (NLS::Core::FilesystemQuery::IsRegularFile(resourcePath).value)
             return resourcePath;
 
-        if (GenerateEditorHelperMeshArtifact(sourcePath, resourcePath))
+        if (NLS::Cook::CookBuiltinMesh(sourcePath, resourcePath, true))
             return resourcePath;
 
         return std::nullopt;

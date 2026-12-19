@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "RenderDef.h"
 
 #include <Math/Matrix4.h>

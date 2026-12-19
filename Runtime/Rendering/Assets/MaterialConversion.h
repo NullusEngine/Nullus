@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Assets/ArtifactWriter.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/Assets/MaterialAsset.h"
 #include "RenderDef.h"
 

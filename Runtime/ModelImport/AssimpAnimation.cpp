@@ -1,5 +1,5 @@
 #include "AssimpAnimation.h"
-#include <AnimationCompiler/GltfAnimationImporter.h>
+#include <AnimationCompiler/SkeletonBinding.h>
 #include <assimp/scene.h>
 #include <assimp/metadata.h>
 #include <assimp/version.h>

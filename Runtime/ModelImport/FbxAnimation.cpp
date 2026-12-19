@@ -1,5 +1,5 @@
 #include "FbxAnimation.h"
-#include <AnimationCompiler/GltfAnimationImporter.h>
+#include <AnimationCompiler/SkeletonBinding.h>
 #include <Math/Vector4.h>
 #include <algorithm>
 #include <cmath>

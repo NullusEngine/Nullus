@@ -994,6 +994,8 @@ add_subdirectory("Packages")
 add_subdirectory("Base")
 add_subdirectory("ECS")
 
+add_subdirectory("ModelData")
+add_subdirectory("ModelImport")
 add_subdirectory("Rendering")
 add_subdirectory("MaterialCompiler")
 add_subdirectory("UI")

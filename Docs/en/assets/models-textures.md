@@ -15,6 +15,14 @@ Model import supports glTF, FBX, OBJ, and related formats. One import produces s
 
 After import, the relationships between model, meshes, materials, and textures are recorded in the asset database and the artifact manifest, and resolved at runtime through asset IDs.
 
+### Reading model sources
+
+Keep the model and its external dependencies in the project with their relative paths intact. Text glTF and binary GLB use the same reader. Meshes, materials, skeletons and animations come from one document. Missing geometry buffers, invalid indices and malformed GLB chunks fail the import. Fix the source or dependency and reimport the model.
+
+For FBX, choose Autodesk or Assimp. An explicitly selected reader reports an error when unavailable. Automatic selection tries Assimp when the Autodesk backend is unavailable. OBJ imports track material files and relative texture paths.
+
+Import the model before opening its animation preview. The animation workbench reads published skeleton, skin, mesh and clip artifacts. Reimport changed sources and reopen the preview to see the updated animation.
+
 ### Static meshes with multiple materials
 
 Expand an imported FBX or glTF model in the Asset Browser to browse meshes by source geometry. Drag the model into a scene, select the original mesh node, and replace a material in the MeshRenderer's Materials array. A mesh with two material sections has one MeshFilter and one MeshRenderer. Each SubMesh specifies a triangle index range and a material slot. Sections follow source order, including repeated materials and empty slots.

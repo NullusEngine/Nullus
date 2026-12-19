@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -24,10 +23,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "Assets/ArtifactManifest.h"
 #include "Debug/Logger.h"
-#include "Rendering/Resources/Parsers/AssimpParser.h"
-#include "Rendering/Resources/Parsers/AssimpAnimation.h"
+#include "AssimpParser.h"
+#include "AssimpAnimation.h"
 
 namespace NLS::Render
 {
@@ -38,62 +36,6 @@ std::mutex& AssimpReadMutex()
 {
     static std::mutex mutex;
     return mutex;
-}
-
-// Share only self-contained parses. Sidecar lookups depend on the source directory.
-struct AssimpParseCacheEntry
-{
-    std::string key;
-    bool hadExternalDependencies = false;
-    std::vector<ParsedMeshData> meshes;
-    std::vector<std::string> materials;
-    std::vector<std::string> externalDependencies;
-    ImportedScene scene;
-};
-
-std::mutex& AssimpParseCacheMutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::vector<AssimpParseCacheEntry>& AssimpParseCacheEntries()
-{
-    static std::vector<AssimpParseCacheEntry> entries;
-    return entries;
-}
-
-std::string AssimpParseCacheKey(
-    const std::string& fileName,
-    const EModelParserFlags flags,
-    const bool bakeNodeTransforms,
-    const NLS::Animation::ImportSettings& animationSettings)
-{
-    const auto contentHash = NLS::Core::BuildArtifactStorageFileNameFromFile(fileName);
-    if (contentHash.empty())
-        return {};
-    std::string key = contentHash;
-    const auto append = [&](std::string_view value)
-    {
-        key += std::to_string(value.size());
-        key += ':';
-        key += value;
-    };
-    append(std::filesystem::path(fileName).extension().generic_string());
-    append(std::to_string(static_cast<unsigned int>(flags)));
-    append(bakeNodeTransforms ? "1" : "0");
-    append(animationSettings.importSkeleton ? "1" : "0");
-    append(animationSettings.importAnimations ? "1" : "0");
-    append(std::to_string(std::bit_cast<uint64_t>(animationSettings.sampleRate)));
-    append(std::to_string(std::bit_cast<uint64_t>(animationSettings.globalScale)));
-    append(animationSettings.sourceId);
-    append(animationSettings.axisConversion);
-    append(animationSettings.unitConversion);
-    append(std::to_string(static_cast<unsigned int>(animationSettings.fbxReader)));
-    append(animationSettings.targetSkeleton ? animationSettings.targetSkeleton->Signature() : std::string{});
-    for (const auto& take : animationSettings.takes)
-        append(take);
-    return key;
 }
 
 using NLS::Render::ImportedScene;
@@ -143,11 +85,8 @@ public:
 	DependencyTrackingIOSystem(const std::filesystem::path& source, std::vector<std::string>& dependencies)
 		: m_source(std::filesystem::absolute(source).lexically_normal()), m_dependencies(dependencies) {}
 
-    bool HasExternalFileAccess() const { return m_externalFileAccess; }
-
     bool Exists(const char* path) const override
     {
-        TrackAccess(path);
         if (m_default.Exists(path))
             return true;
         const auto resolved = ResolveCandidate(path);
@@ -160,7 +99,6 @@ public:
 	}
 	Assimp::IOStream* Open(const char* path, const char* mode = "rb") override
 	{
-        TrackAccess(path);
         auto* stream = m_default.Open(path, mode);
         std::filesystem::path openedFile(path);
 		if (!stream && mode && mode[0] == 'r')
@@ -207,14 +145,6 @@ private:
 		return std::nullopt;
 	}
 
-    void TrackAccess(const char* path) const
-    {
-        // Even a missing sidecar can change the next parse when it appears.
-        if (!path || std::filesystem::absolute(path).lexically_normal() != m_source)
-            m_externalFileAccess = true;
-    }
-
-    mutable bool m_externalFileAccess = false;
     Assimp::DefaultIOSystem m_default;
     std::filesystem::path m_source;
 	std::vector<std::string>& m_dependencies;
@@ -293,20 +223,10 @@ std::string LowerExtension(const std::filesystem::path& path)
 	return extension;
 }
 
-SceneModelSourceFormat SourceFormatForPath(const std::filesystem::path& path)
-{
-	const auto extension = LowerExtension(path);
-	if (extension == ".fbx")
-		return SceneModelSourceFormat::Fbx;
-	if (extension == ".obj")
-		return SceneModelSourceFormat::Obj;
-	return SceneModelSourceFormat::Gltf;
-}
-
-void ConfigureAssimpImporterForEditorCache(
-	Assimp::Importer& importer,
-	const std::filesystem::path& sourcePath,
-	const NLS::Animation::ImportSettings* animation = nullptr)
+void ConfigureAssimpImporter(
+    Assimp::Importer& importer,
+    const std::filesystem::path& sourcePath,
+    const NLS::Animation::ImportSettings* animation = nullptr)
 {
 	const auto extension = LowerExtension(sourcePath);
 	if (extension != ".fbx")
@@ -1841,7 +1761,11 @@ std::string BuildMeshRecord(const aiScene& source, std::span<const unsigned> ind
     for (const auto index : indices)
     {
         if (indices.size() > 1u)
-            (*layout.geometry)[index].sourceKey = BuildPrimitiveMeshSourceKey(key, record.primitives.size());
+        {
+            auto& part = (*layout.geometry)[index];
+            part.sourceKey = key;
+            part.primitiveIndex = static_cast<uint32_t>(record.primitives.size());
+        }
         const auto material = source.mMeshes[index]->mMaterialIndex;
         auto& primitive = record.primitives.emplace_back();
         if (material < scene.materials.size())
@@ -1896,84 +1820,26 @@ void BuildNodeRecords(const aiNode* node, const aiScene* source, const std::stri
 }
 }
 
-bool AssimpParser::LoadModel(const std::string & p_fileName, std::vector<Mesh*>& p_meshes, std::vector<std::string>& p_materials, EModelParserFlags p_parserFlags)
+
+ModelReadResult AssimpParser::Read(const ModelReadRequest& request)
 {
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-
-	Assimp::Importer import;
-	ConfigureAssimpImporterForEditorCache(import, p_fileName);
-    const aiScene* scene = nullptr;
-    {
-        std::lock_guard readLock(AssimpReadMutex());
-        scene = import.ReadFile(p_fileName, static_cast<unsigned int>(p_parserFlags));
-    }
-
-    if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
-	{
-		NLS_LOG_ERROR("[AssetImport][Assimp] Failed to read " + p_fileName + ": " + import.GetErrorString());
-		return false;
-	}
-
-	const auto sourceFormat = SourceFormatForPath(p_fileName);
-	ProcessMaterials(scene, sourceFormat, p_materials, nullptr);
-
-	std::vector<ParsedMeshData> parsedMeshes;
-	aiMatrix4x4 identity;
-	ProcessNode(&identity, scene->mRootNode, scene, parsedMeshes);
-
-	for (auto& mesh : parsedMeshes)
-		p_meshes.push_back(new Mesh(mesh.vertices, mesh.indices, mesh.materialIndex));
-
-	BuildImportedSceneData(scene, sourceFormat, m_lastImportedScene);
-	if (sourceFormat == SceneModelSourceFormat::Fbx)
-		RecoverFbxBump2dTextureChains(p_fileName, m_lastImportedScene, nullptr);
-	m_hasImportedSceneData = true;
-
-	return true;
-}
-
-bool AssimpParser::LoadModelData(
-	const std::string& p_fileName,
-	std::vector<ParsedMeshData>& p_meshes,
-	std::vector<std::string>& p_materials,
-	EModelParserFlags p_parserFlags,
-	std::vector<std::string>* p_externalDependencies,
-	bool p_bakeNodeTransforms,
-	const NLS::Animation::ImportSettings& p_animationSettings)
-{
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-	if (p_externalDependencies)
-		p_externalDependencies->clear();
-
-    const auto cacheKey = AssimpParseCacheKey(p_fileName, p_parserFlags, p_bakeNodeTransforms, p_animationSettings);
-    if (!cacheKey.empty())
-    {
-        std::lock_guard cacheLock(AssimpParseCacheMutex());
-        for (const auto& entry : AssimpParseCacheEntries())
-        {
-            if (entry.key != cacheKey || (p_externalDependencies && !entry.hadExternalDependencies))
-                continue;
-            p_meshes = entry.meshes;
-            p_materials = entry.materials;
-            if (p_externalDependencies)
-                *p_externalDependencies = entry.externalDependencies;
-            m_lastImportedScene = entry.scene;
-            m_hasImportedSceneData = true;
-            return true;
-        }
-    }
-
-    std::vector<std::string> trackedFiles;
+    ModelReadResult result;
+    auto& output = result.document.emplace();
+    auto& p_meshes = output.geometry;
+    auto& p_materials = output.materials;
+    auto* p_externalDependencies = &output.externalFiles;
+    auto& importedScene = output.scene;
+    const auto p_fileName = request.source.string();
+    const auto p_parserFlags = request.flags;
+    const auto p_bakeNodeTransforms = request.purpose == ModelReadPurpose::BakedMesh;
+    const auto p_animationSettings = AnimationSettingsForModel(request);
+    const auto family = ModelFormatForPath(request.source);
+    if (!family)
+        return ModelReadResult::Failure(ModelReadStatus::Unsupported, "model-unsupported", "Unknown model source extension.");
+    const auto sourceFormat = *family;
     Assimp::Importer import;
-    auto* io = new DependencyTrackingIOSystem(p_fileName, p_externalDependencies ? *p_externalDependencies : trackedFiles);
-    import.SetIOHandler(io);
-    ConfigureAssimpImporterForEditorCache(import, p_fileName, &p_animationSettings);
+    import.SetIOHandler(new DependencyTrackingIOSystem(request.source, output.externalFiles));
+    ConfigureAssimpImporter(import, request.source, &p_animationSettings);
     const auto readStart = std::chrono::steady_clock::now();
     const aiScene* scene = nullptr;
     {
@@ -1982,175 +1848,94 @@ bool AssimpParser::LoadModelData(
     }
     const auto readElapsed = MillisecondsSince(readStart);
 
-	if (!scene || !scene->mRootNode || ((scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) && !scene->HasAnimations()))
-	{
-		NLS_LOG_ERROR("[AssetImport][Assimp] Failed to read " + p_fileName + ": " + import.GetErrorString());
-		return false;
-	}
-	LogAssimpImportTiming(p_fileName, "ReadFile", readElapsed, scene->mNumMeshes, scene->mNumMaterials);
-
-	const auto materialsStart = std::chrono::steady_clock::now();
-	const auto sourceFormat = SourceFormatForPath(p_fileName);
-	ProcessMaterials(scene, sourceFormat, p_materials, p_externalDependencies);
-	LogAssimpImportTiming(
-		p_fileName,
-		"ProcessMaterials",
-		MillisecondsSince(materialsStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-
-	const auto meshesStart = std::chrono::steady_clock::now();
-	if (p_bakeNodeTransforms)
-	{
-		aiMatrix4x4 identity;
-		ProcessNode(&identity, scene->mRootNode, scene, p_meshes);
-	}
-	else
-	{
-		ProcessSourceMeshes(scene, p_meshes);
-	}
-	LogAssimpImportTiming(
-		p_fileName,
-		"ProcessMeshes",
-		MillisecondsSince(meshesStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-
-	const auto sceneDataStart = std::chrono::steady_clock::now();
-    BuildImportedSceneData(scene, sourceFormat, m_lastImportedScene, p_bakeNodeTransforms ? nullptr : &p_meshes);
-    LogAssimpImportTiming(
-		p_fileName,
-		"BuildImportedSceneRecords",
-		MillisecondsSince(sceneDataStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-	std::string animationError;
-	const auto animationStart = std::chrono::steady_clock::now();
-	m_lastImportedScene.animationData = BuildAssimpAnimation(*scene, p_meshes, p_animationSettings, animationError);
-	LogAssimpImportTiming(
-		p_fileName,
-		"BuildAssimpAnimation",
-		MillisecondsSince(animationStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-        if(sourceFormat==SceneModelSourceFormat::Fbx&&m_lastImportedScene.animationData)
-        {
-            const auto& bones=m_lastImportedScene.animationData->skeleton.bones;
-            for(size_t i=0;i<bones.size();++i)
-            {
-                const auto key="parser/node/"+std::to_string(i);
-                auto node=std::find_if(m_lastImportedScene.nodes.begin(),m_lastImportedScene.nodes.end(),[&](const auto& n){return n.sourceKey==key;});
-                if(node==m_lastImportedScene.nodes.end())continue;
-                const auto& ref=bones[i].reference;const auto inverseScale=1./p_animationSettings.globalScale;
-                node->translation={ref.translation.x*inverseScale,ref.translation.y*inverseScale,ref.translation.z*inverseScale};
-                node->rotation={ref.rotation.x,ref.rotation.y,ref.rotation.z,ref.rotation.w};node->scale={ref.scale.x,ref.scale.y,ref.scale.z};
-            }
-        }
-	if (!animationError.empty())
-	{
-		NLS_LOG_ERROR(animationError);
-		return false;
-	}
-	if (sourceFormat == SceneModelSourceFormat::Fbx)
-	{
-		const auto recoverStart = std::chrono::steady_clock::now();
-		RecoverFbxBump2dTextureChains(p_fileName, m_lastImportedScene, p_externalDependencies);
-		LogAssimpImportTiming(
-			p_fileName,
-			"RecoverFbxBump2d",
-			MillisecondsSince(recoverStart),
-			scene->mNumMeshes,
-			scene->mNumMaterials);
-	}
-	m_hasImportedSceneData = true;
-	LogAssimpImportTiming(
-		p_fileName,
-		"BuildImportedSceneData",
-		MillisecondsSince(sceneDataStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-	LogAssimpImportTiming(
-		p_fileName,
-		"LoadModelDataTotal",
-		MillisecondsSince(readStart),
-		scene->mNumMeshes,
-		scene->mNumMaterials);
-
-    if (!cacheKey.empty() && !io->HasExternalFileAccess())
+    if (!scene || !scene->mRootNode || ((scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) && !scene->HasAnimations()))
     {
-        std::lock_guard cacheLock(AssimpParseCacheMutex());
-        auto& entries = AssimpParseCacheEntries();
-        AssimpParseCacheEntry entry;
-        entry.key = cacheKey;
-        entry.hadExternalDependencies = p_externalDependencies != nullptr;
-        entry.meshes = p_meshes;
-        entry.materials = p_materials;
-        if (p_externalDependencies)
-            entry.externalDependencies = *p_externalDependencies;
-        entry.scene = m_lastImportedScene;
-        entries.erase(
-            std::remove_if(entries.begin(), entries.end(), [&](const AssimpParseCacheEntry& existing)
-                           { return existing.key == cacheKey; }),
-            entries.end());
-        entries.push_back(std::move(entry));
-        while (entries.size() > 2u)
-            entries.erase(entries.begin());
+        return ModelReadResult::Failure(ModelReadStatus::Invalid, "assimp-read-failed", import.GetErrorString());
+    }
+    LogAssimpImportTiming(p_fileName, "ReadFile", readElapsed, scene->mNumMeshes, scene->mNumMaterials);
+    const auto meshesStart = std::chrono::steady_clock::now();
+    if (p_bakeNodeTransforms)
+    {
+        aiMatrix4x4 identity;
+        ProcessNode(&identity, scene->mRootNode, scene, p_meshes);
+    }
+    else
+    {
+        ProcessSourceMeshes(scene, p_meshes);
+    }
+    LogAssimpImportTiming(
+        p_fileName,
+        "ProcessMeshes",
+        MillisecondsSince(meshesStart),
+        scene->mNumMeshes,
+        scene->mNumMaterials);
+
+    const auto sceneDataStart = std::chrono::steady_clock::now();
+    BuildImportedSceneData(scene, sourceFormat, importedScene, p_bakeNodeTransforms ? nullptr : &p_meshes, p_materials, output.externalFiles);
+    LogAssimpImportTiming(
+        p_fileName,
+        "BuildImportedSceneRecords",
+        MillisecondsSince(sceneDataStart),
+        scene->mNumMeshes,
+        scene->mNumMaterials);
+    std::string animationError;
+    const auto animationStart = std::chrono::steady_clock::now();
+    importedScene.animationData = BuildAssimpAnimation(*scene, p_meshes, p_animationSettings, animationError);
+    LogAssimpImportTiming(
+        p_fileName,
+        "BuildAssimpAnimation",
+        MillisecondsSince(animationStart),
+        scene->mNumMeshes,
+        scene->mNumMaterials);
+    if (sourceFormat == SceneModelSourceFormat::Fbx && importedScene.animationData)
+    {
+        const auto& bones = importedScene.animationData->skeleton.bones;
+        for (size_t i = 0; i < bones.size(); ++i)
+        {
+            const auto key = "parser/node/" + std::to_string(i);
+            auto node = std::find_if(importedScene.nodes.begin(), importedScene.nodes.end(), [&](const auto& n)
+                                     { return n.sourceKey == key; });
+            if (node == importedScene.nodes.end())
+                continue;
+            const auto& ref = bones[i].reference;
+            const auto inverseScale = 1. / p_animationSettings.globalScale;
+            node->translation = {ref.translation.x * inverseScale, ref.translation.y * inverseScale, ref.translation.z * inverseScale};
+            node->rotation = {ref.rotation.x, ref.rotation.y, ref.rotation.z, ref.rotation.w};
+            node->scale = {ref.scale.x, ref.scale.y, ref.scale.z};
+        }
     }
 
-    return true;
-}
+    if (!animationError.empty())
+        return ModelReadResult::Failure(ModelReadStatus::Invalid, "assimp-animation-invalid", std::move(animationError));
+    if (sourceFormat == SceneModelSourceFormat::Fbx)
+    {
+        const auto recoverStart = std::chrono::steady_clock::now();
+        RecoverFbxBump2dTextureChains(p_fileName, importedScene, p_externalDependencies);
+        LogAssimpImportTiming(
+            p_fileName,
+            "RecoverFbxBump2d",
+            MillisecondsSince(recoverStart),
+            scene->mNumMeshes,
+            scene->mNumMaterials);
+    }
+    LogAssimpImportTiming(
+        p_fileName,
+        "BuildImportedSceneData",
+        MillisecondsSince(sceneDataStart),
+        scene->mNumMeshes,
+        scene->mNumMaterials);
+    LogAssimpImportTiming(
+        p_fileName,
+        "ReadTotal",
+        MillisecondsSince(readStart),
+        scene->mNumMeshes,
+        scene->mNumMaterials);
 
-void AssimpParser::ProcessMaterials(
-	const aiScene * p_scene,
-	const SceneModelSourceFormat p_sourceFormat,
-	std::vector<std::string>& p_materials,
-	std::vector<std::string>* p_externalDependencies)
-{
-	for (uint32_t i = 0; i < p_scene->mNumMaterials; ++i)
-	{
-		aiMaterial* material = p_scene->mMaterials[i];
-		if (material)
-		{
-			aiString name;
-			aiGetMaterialString(material, AI_MATKEY_NAME, &name);
-			p_materials.push_back(name.C_Str());
-
-			if (p_externalDependencies)
-			{
-				for (const auto slot : MaterialTextureSlots())
-					AddTextureDependencies(*material, slot, p_externalDependencies);
-				if (p_sourceFormat == SceneModelSourceFormat::Fbx)
-				{
-					for (const auto slot : RawFbxCompatibilityTextureSlots())
-						AddRawTextureDependency(*material, slot, p_externalDependencies);
-				}
-			}
-		}
-	}
-}
-
-bool AssimpParser::PopulateImportedSceneData(
-	const std::filesystem::path&,
-	NLS::Render::SceneModelSourceFormat p_sourceFormat,
-	NLS::Render::ImportedScene& p_scene)
-{
-	if (!m_hasImportedSceneData)
-		return false;
-
-	auto scene = m_lastImportedScene;
-	scene.sourceAssetId = p_scene.sourceAssetId;
-	scene.sceneKey = p_scene.sceneKey;
-	scene.importSettings = p_scene.importSettings;
-	p_scene = std::move(scene);
-
-	if (p_sourceFormat == NLS::Render::SceneModelSourceFormat::Obj)
-	{
-		p_scene.diagnostics.push_back({
-			"obj-no-skeleton-animation-support",
-			"OBJ does not define native skeleton, skin, animation, or morph data."
-		});
-	}
-	return true;
+    if (sourceFormat == SceneModelSourceFormat::Obj)
+        importedScene.diagnostics.push_back({"obj-no-skeleton-animation-support", "OBJ does not define native skeleton, skin, animation, or morph data."});
+    result.reader = "assimp";
+    result.status = ModelReadStatus::Ready;
+    return result;
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS) && NLS_ENABLE_TEST_HOOKS
@@ -2223,11 +2008,11 @@ void AssimpParser::BuildImportedSceneData(
     const aiScene* p_scene,
     NLS::Render::SceneModelSourceFormat p_sourceFormat,
     NLS::Render::ImportedScene& p_outScene,
-    std::vector<ParsedMeshData>* geometry)
+    std::vector<ParsedMeshData>* geometry, std::vector<std::string>& materials,
+    std::vector<std::string>& dependencies)
 {
-    std::vector<std::string> unusedMaterialNames;
-    BuildMaterials(p_scene, p_sourceFormat, p_outScene, unusedMaterialNames, nullptr);
-	PopulateEmbeddedTextureBytes(p_scene, p_outScene);
+    BuildMaterials(p_scene, p_sourceFormat, p_outScene, materials, &dependencies);
+    PopulateEmbeddedTextureBytes(p_scene, p_outScene);
 
     FbxSourceLayout layout;
     if (p_sourceFormat == SceneModelSourceFormat::Fbx && geometry && geometry->size() == p_scene->mNumMeshes)

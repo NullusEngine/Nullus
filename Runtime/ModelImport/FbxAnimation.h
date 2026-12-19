@@ -1,6 +1,6 @@
 #pragma once
-#include "IModelParser.h"
-#include <Rendering/Assets/ImportedScene.h>
+#include <ModelData/ModelGeometry.h>
+#include <ModelData/ImportedScene.h>
 namespace NLS::Render
 {
 std::shared_ptr<Animation::Model> BuildFbxSdkAnimation(void* sourceScene,

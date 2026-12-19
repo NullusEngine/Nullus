@@ -18,7 +18,7 @@
 #include "Components/MeshRenderer.h"
 #include "Profiling/PerformanceStageStats.h"
 #include "Guid.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 #include "Serialize/ObjectGraphSerializer.h"
 #include "Serialize/ObjectGraphDocument.h"

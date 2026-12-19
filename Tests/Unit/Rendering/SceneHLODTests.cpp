@@ -5,7 +5,7 @@
 #include "Engine/Assets/PrefabAsset.h"
 #include "Rendering/Assets/HlodProxyBuilder.h"
 #include "Rendering/Assets/HlodProxySchema.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/Assets/MeshArtifact.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 #include "Rendering/SceneHLOD.h"

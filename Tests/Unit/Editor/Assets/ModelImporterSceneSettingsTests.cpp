@@ -2,7 +2,7 @@
 #include "Assets/AssetImporterSettings.h"
 #include "Assets/ImporterConfigSettings.h"
 
-#include <Rendering/Assets/ImportedScene.h>
+#include <ModelData/ImportedScene.h>
 
 #include <gtest/gtest.h>
 

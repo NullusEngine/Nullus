@@ -1,5 +1,5 @@
 #include "AnimationArtifacts.h"
-#include <AnimationCompiler/GltfAnimationImporter.h>
+#include <AnimationCompiler/SkeletonBinding.h>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -10,40 +10,30 @@
 
 namespace NLS::Render
 {
-Animation::ImportSettings AnimationSettingsForScene(const ImportedScene& scene)
+bool AttachAnimationSceneData(const std::filesystem::path& source, ImportedScene& scene, const Core::ImportedAssetDB& database, const std::filesystem::path& project, const std::string& platform, std::string& error)
 {
-    Animation::ImportSettings settings;settings.sourceId=scene.sourceAssetId.ToString();
-    settings.importSkeleton=scene.importSettings.importSkeleton;settings.importAnimations=scene.importSettings.importAnimations;
-    settings.sampleRate=scene.importSettings.animationSampleRate;settings.globalScale=scene.importSettings.globalScale;
-    settings.axisConversion=scene.importSettings.axisConversion;settings.unitConversion=scene.importSettings.unitConversion;
-    settings.takes=scene.importSettings.animationTakes;settings.fbxReader=scene.importSettings.fbxReaderSelection;return settings;
-}
-bool AttachAnimationSceneData(const std::filesystem::path& source,ImportedScene& scene,std::string& error)
-{
-    auto extension=source.extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
-    if((extension==".gltf"||extension==".glb")&&(!scene.skins.empty()||!scene.animations.empty()||scene.animationData))
-    {
-        scene.animationData=AnimationCompiler::ImportGltfAnimation(source,AnimationSettingsForScene(scene),error);
-        if(!error.empty())return false;
-    }
     if(!scene.animationData)return true;
-    for(auto& node:scene.nodes)for(auto& translation:node.translation)translation*=scene.importSettings.globalScale;
     auto& model=*scene.animationData;model.skeleton.id=scene.sourceAssetId.ToString();
     for(auto& clip:model.clips)clip.skeleton=model.skeleton.id;for(auto& skin:model.skins)skin.skeleton=model.skeleton.id;
     if(!scene.importSettings.importAnimations)model.clips.clear();
     if(!scene.importSettings.importSkeleton){model.skins.clear();model.meshes.clear();}
     if(!scene.importSettings.animationTargetSkeleton.empty())
     {
-        auto project=source.parent_path();
-        while(!project.empty()&&project.filename()!="Assets")
-        {auto parent=project.parent_path();if(parent==project){project.clear();break;}project=parent;}
-        project=project.parent_path();
         const auto& reference=scene.importSettings.animationTargetSkeleton;const auto delimiter=reference.find('#');const auto identity=reference.substr(0,delimiter);const auto key=delimiter==std::string::npos?std::string{}:reference.substr(delimiter+1);
         auto guid=NLS::Guid::TryParse(identity);if(!guid){auto meta=NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(project/identity));if(meta)guid=meta->id.GetGuid();}
-        NLS::Core::ImportedAssetDB database;
-        if(project.empty()||!guid||!database.Load(project/"Library"/"ArtifactDB")){error="Animation target skeleton cannot be resolved from the project ArtifactDB";return false;}
-        const auto* record=database.Find(NLS::Core::AssetId(*guid),key,"editor");
-        if(!record)for(const auto* candidate:database.FindBySource(NLS::Core::AssetId(*guid)))if(candidate->artifactType==NLS::Core::ArtifactType::Skeleton&&(key.empty()||key==candidate->subAssetKey)){record=candidate;break;}
+        if (project.empty() || !guid)
+        {
+            error = "Animation target skeleton cannot be resolved from the project ArtifactDB";
+            return false;
+        }
+        const auto* record = database.Find(NLS::Core::AssetId(*guid), key, platform);
+        if (!record)
+            for (const auto* candidate : database.FindBySource(NLS::Core::AssetId(*guid)))
+                if (candidate->targetPlatform == platform && candidate->artifactType == NLS::Core::ArtifactType::Skeleton && (key.empty() || key == candidate->subAssetKey))
+                {
+                    record = candidate;
+                    break;
+                }
         if(!record){error="Animation target reference does not identify an imported skeleton";return false;}
         auto path=std::filesystem::path(record->artifactPath);if(path.is_relative())path=project/path;
         std::ifstream file(path,std::ios::binary);std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};

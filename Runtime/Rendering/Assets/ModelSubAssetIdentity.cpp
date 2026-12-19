@@ -1,6 +1,6 @@
 #include "SceneImportPipeline.h"
 #include <Animation/Animation.h>
-#include <Rendering/Resources/Parsers/IModelParser.h>
+#include <ModelData/ModelGeometry.h>
 #include <Json/json.hpp>
 #include <algorithm>
 #include <map>
@@ -204,8 +204,7 @@ void RecordModelGeometryFingerprints(ImportedScene& scene, const std::vector<Par
     std::unordered_map<std::string, std::vector<std::string>> parts;
     for (const auto& mesh : meshes)
     {
-        const auto primitive = ParsePrimitiveMeshSourceKey(mesh.sourceKey);
-        const auto& key = primitive ? primitive->first : mesh.sourceKey;
+        const auto& key = mesh.sourceKey;
         parts[key].push_back(BufferFingerprint(mesh.vertices) + BufferFingerprint(mesh.indices));
     }
     for (auto& mesh : scene.meshes)

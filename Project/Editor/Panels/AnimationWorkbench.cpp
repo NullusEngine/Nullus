@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <AnimationCompiler/AnimationSourceCompiler.h>
 #include <Assets/SerializedFile.h>
-#include <Rendering/Assets/SceneModelReader.h>
+#include <fstream>
 #include <UI/Core/IdentityScope.h>
 
 #include <algorithm>
@@ -602,13 +602,65 @@ bool AnimationWorkbench::OpenDocument(const std::filesystem::path& path)
     if (extension == ".fbx" || extension == ".gltf" || extension == ".glb")
     {
         auto metadata = Core::AssetMeta::Load(Core::GetAssetMetaPath(path));
-        if (!metadata) metadata = Core::AssetMeta::CreateForAsset(path);
-        Render::ImportedScene scene;
-        std::vector<Render::ParsedMeshData> meshes;
-        std::vector<std::string> materials, dependencies;
-        if (!Render::ReadModelSource(path, *metadata, Render::EModelParserFlags::TRIANGULATE, meshes, materials, dependencies,
-            scene, m->error) || !scene.animationData) return false;
-        m->preview->SetModel(scene.animationData);
+        if (!metadata)
+        {
+            m->error = "Import the model before opening animation preview.";
+            return false;
+        }
+        m->Refresh();
+        const auto manifest = m->database.BuildManifestForSource(metadata->id, "editor");
+        if (!manifest)
+        {
+            m->error = "The model has no published editor artifacts.";
+            return false;
+        }
+        auto preview = std::make_shared<Animation::Model>();
+        for (const auto& artifact : manifest->subAssets)
+        {
+            const auto type = artifact.artifactType;
+            if (type != Core::ArtifactType::Skeleton && type != Core::ArtifactType::Skin && type != Core::ArtifactType::SkeletalMesh && type != Core::ArtifactType::AnimationClip)
+                continue;
+            auto file = std::filesystem::path(artifact.artifactPath);
+            if (file.is_relative())
+                file = m->root / file;
+            std::ifstream stream(file, std::ios::binary);
+            const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(stream), {}};
+            const auto container = Core::ReadSerializedFile(bytes, type, 1);
+            if (!container)
+            {
+                m->error = "Invalid published animation artifact: " + artifact.subAssetKey;
+                return false;
+            }
+            auto fragment = Animation::DeserializeModel(container->payload, m->error);
+            if (!fragment)
+                return false;
+            if (preview->skeleton.bones.empty())
+            {
+                preview->skeleton = fragment->skeleton;
+                preview->reader = fragment->reader;
+            }
+            else if (preview->skeleton.Signature() != fragment->skeleton.Signature())
+            {
+                m->error = "Inconsistent skeletons in published model.";
+                return false;
+            }
+            for (auto& skin : fragment->skins)
+                if (std::none_of(preview->skins.begin(), preview->skins.end(), [&](const auto& entry)
+                                 { return entry.id == skin.id; }))
+                    preview->skins.push_back(std::move(skin));
+            for (auto& mesh : fragment->meshes)
+                preview->meshes.push_back(std::move(mesh));
+            for (auto& clip : fragment->clips)
+                preview->clips.push_back(std::move(clip));
+        }
+        if (preview->skeleton.bones.empty())
+        {
+            m->error = "The imported model contains no skeleton.";
+            return false;
+        }
+        if (!preview->Validate(m->error))
+            return false;
+        m->preview->SetModel(std::move(preview));
         m->previewPath = path.string();
         m->clip = 0;
         m->paused = true;

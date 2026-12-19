@@ -1,3 +1,4 @@
+#include <ModelImport/IModelParser.h>
 #include <gtest/gtest.h>
 
 #include "Rendering/Assets/MaterialConversion.h"
@@ -1518,7 +1519,7 @@ TEST(AssetMaterialConversionTests, GltfPbrConversionMapsTextureSlotsFactorsSampl
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1010101-0101-4101-8101-010101010101")),
         "Hero");
@@ -1609,7 +1610,7 @@ TEST(AssetMaterialConversionTests, ConvertedStandardPbrPropertiesExistInBuiltInS
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1010101-0101-4101-8101-010101010102")),
         "Hero");
@@ -1662,7 +1663,7 @@ TEST(AssetMaterialConversionTests, GltfTextureUrisSerializeAsRuntimeResourcePath
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1020101-0101-4101-8101-010101010101")),
         "Hero");
@@ -1703,7 +1704,7 @@ TEST(AssetMaterialConversionTests, DeferredTextureSourceKeysDoNotSerializeSource
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1020101-0101-4101-8101-010101010103")),
         "Hero");
@@ -1748,7 +1749,7 @@ TEST(AssetMaterialConversionTests, EmbeddedOrUnnamedGltfImagesDoNotSerializeVirt
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1020202-0202-4202-8202-020202020202")),
         "Hero");
@@ -1787,7 +1788,7 @@ TEST(AssetMaterialConversionTests, ConvertedMaterialPayloadUsesShaderLabOnlySche
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110101-0101-4101-8101-010101010101")),
         "Hero");
@@ -1833,7 +1834,7 @@ TEST(AssetMaterialConversionTests, ConvertedMaterialPayloadUsesShaderLabMaterial
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110606-0606-4606-8606-060606060606")),
         "Hero");
@@ -1871,7 +1872,7 @@ TEST(AssetMaterialConversionTests, GltfBlendMaterialWithDecalNameSerializesAsDec
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110303-0303-4303-8303-030303030303")),
         "DecalHero");
@@ -1906,7 +1907,7 @@ TEST(AssetMaterialConversionTests, GltfBlendMaterialWithCamelCaseDecalNameSerial
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110505-0505-4505-8505-050505050505")),
         "CamelDecalHero");
@@ -1938,7 +1939,7 @@ TEST(AssetMaterialConversionTests, GltfBlendMaterialWithAcronymDecalNameSerializ
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110606-0606-4606-8606-060606060606")),
         "AcronymDecalHero");
@@ -1970,7 +1971,7 @@ TEST(AssetMaterialConversionTests, GltfBlendMaterialWithoutDecalTokenStaysTransp
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110404-0404-4404-8404-040404040404")),
         "TransparentHero");
@@ -2004,7 +2005,7 @@ TEST(AssetMaterialConversionTests, MaskAlphaModeDoesNotAdvertiseUnimplementedAlp
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110202-0202-4202-8202-020202020202")),
         "Hero");
@@ -3190,7 +3191,7 @@ TEST(AssetMaterialConversionTests, MaterialConversionReferencesAuthoritativeShad
       "materials": [{ "name": "HeroMaterial" }]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110101-0101-4101-8101-010101010102")),
         "Hero");
@@ -3221,7 +3222,7 @@ TEST(AssetMaterialConversionTests, ImportedModelMaterialsDefaultToDoubleSidedVis
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110202-0202-4202-8202-020202020202")),
         "Hero");
@@ -3269,7 +3270,7 @@ TEST(AssetMaterialConversionTests, ConvertedMaterialPayloadEscapesLineFieldsWith
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1110707-0707-4707-8707-070707070707")),
         "Hero");
@@ -3475,7 +3476,7 @@ TEST(AssetMaterialConversionTests, ConvertedMaterialPayloadLoadsAsRuntimeMateria
       ]
     })";
 
-    const auto scene = NLS::Render::ImportGltfSceneJson(
+    const auto scene = NLS::Render::ReadModelMetadata(
         gltf,
         NLS::Core::AssetId(NLS::Guid::Parse("e1120101-0101-4101-8101-010101010101")),
         "Hero");

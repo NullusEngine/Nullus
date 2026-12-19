@@ -1,6 +1,6 @@
 #pragma once
 #include <Animation/ImportSettings.h>
-#include "IModelParser.h"
+#include <ModelData/ModelGeometry.h>
 struct aiScene;
 namespace NLS::Render
 {

@@ -1,11 +1,11 @@
 #include <Rendering/Assets/SceneImportPipeline.h>
 #include <gtest/gtest.h>
 #include <algorithm>
-#include <AnimationCompiler/GltfAnimationImporter.h>
+#include <Rendering/Assets/SceneImportPipeline.h>
 #include <Animation/Graph.h>
-#include <Rendering/Assets/SceneModelReader.h>
+#include <ModelImport/IModelParser.h>
 #include <Rendering/Assets/AnimationArtifacts.h>
-#include <Rendering/Resources/Parsers/AssimpParser.h>
+#include <ModelImport/AssimpParser.h>
 #include <Assets/AssetMeta.h>
 #include <Assets/ArtifactManifest.h>
 #include <Assets/ContentSource.h>
@@ -89,7 +89,17 @@ TEST_F(AnimationFixture,GltfAndGlbImportSameSkeletonSkinAndAnimation)
     for(bool glb:{false,true})
     {
         std::string error;NLS::Animation::ImportSettings settings;settings.sourceId="fixture";
-        auto model=NLS::AnimationCompiler::ImportGltfAnimation(Gltf(glb),settings,error);ASSERT_TRUE(model)<<error;ASSERT_EQ(model->meshes.size(),1u);ASSERT_EQ(model->clips.size(),1u);ASSERT_EQ(model->skeleton.bones.size(),1u);
+        NLS::Render::ModelReadRequest read{Gltf(glb), {}, settings.sourceId};
+        read.settings.globalScale = settings.globalScale;
+        auto decoded = NLS::Render::ReadModelSource(read);
+        ASSERT_TRUE(decoded.document) << decoded.error;
+        EXPECT_EQ(decoded.reader, "gltf-native-2");
+        ASSERT_EQ(decoded.document->geometry.size(), 1u);
+        auto model = decoded.document->scene.animationData;
+        ASSERT_TRUE(model) << error;
+        ASSERT_EQ(model->meshes.size(), 1u);
+        ASSERT_EQ(model->clips.size(), 1u);
+        ASSERT_EQ(model->skeleton.bones.size(), 1u);
         NLS::Animation::Pose pose;NLS::Animation::SamplingContext cache;ASSERT_TRUE(NLS::Animation::Sample(model->skeleton,model->clips[0],.5,pose,cache,error));EXPECT_NEAR(pose[0].translation.x,1,1e-6);
         EXPECT_EQ(model->meshes[0].vertices[0].influence.weights[0],65535u);
     }
@@ -110,7 +120,11 @@ TEST_F(AnimationFixture,PackagedShaderDependencyLoadsWithoutALooseArtifact)
 }
 TEST_F(AnimationFixture,SparseAccessorOverridesAnimationKeys)
 {
-    std::string error;auto model=NLS::AnimationCompiler::ImportGltfAnimation(Gltf(false,true),{},error);ASSERT_TRUE(model)<<error;
+    std::string error;
+    auto decoded = NLS::Render::ReadModelSource({Gltf(false, true)});
+    ASSERT_TRUE(decoded.document) << decoded.error;
+    auto model = decoded.document->scene.animationData;
+    ASSERT_TRUE(model) << error;
     NLS::Animation::Pose pose;NLS::Animation::SamplingContext cache;ASSERT_TRUE(NLS::Animation::Sample(model->skeleton,model->clips[0],.5,pose,cache,error));EXPECT_NEAR(pose[0].translation.x,1.5,1e-6);
 }
 TEST_F(AnimationFixture,LegacySpirvObjectDrawReflectionLoadsWithTheIndexedObjectAbi)
@@ -134,16 +148,32 @@ TEST_F(AnimationFixture,AnimatedFbxRetainsMeshWeightsAndTake)
     ASSERT_TRUE(std::filesystem::exists(path));NLS::Render::AssimpParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials;
     NLS::Animation::ImportSettings settings;settings.sourceId="fbx-fixture";
-    ASSERT_TRUE(parser.LoadModelData(path.string(),meshes,materials,NLS::Render::EModelParserFlags::TRIANGULATE,nullptr,false,settings));
-    NLS::Render::ImportedScene scene;ASSERT_TRUE(parser.PopulateImportedSceneData(path,NLS::Render::SceneModelSourceFormat::Fbx,scene));ASSERT_TRUE(scene.animationData);
+    NLS::Render::ModelReadRequest parserRequest{path.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    parserRequest.sceneKey = settings.sourceId;
+    parserRequest.settings.importAnimations = settings.importAnimations;
+    parserRequest.settings.importSkeleton = settings.importSkeleton;
+    parserRequest.settings.animationSampleRate = settings.sampleRate;
+    parserRequest.settings.animationTakes = settings.takes;
+    parserRequest.settings.globalScale = settings.globalScale;
+    parserRequest.targetSkeleton = settings.targetSkeleton;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    NLS::Render::ImportedScene scene;
+    scene = std::move(parserResult.document->scene);
+    ASSERT_TRUE(scene.animationData);
     std::string error;ASSERT_TRUE(scene.animationData->Validate(error))<<error;EXPECT_FALSE(scene.animationData->clips.empty());EXPECT_FALSE(scene.animationData->meshes.empty());EXPECT_FALSE(scene.animationData->skins.empty());
 }
 TEST_F(AnimationFixture,ExplicitUnavailableFbxReaderFailsWithoutSilentFallback)
 {
 #if !NLS_HAS_AUTODESK_FBX_SDK
     auto meta=NLS::Core::AssetMeta::CreateForAsset("hero.fbx");meta.settings["MODEL_FBX_READER"]="autodesk";
-    NLS::Render::ImportedScene scene;std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials,dependencies;std::string error;
-    EXPECT_FALSE(NLS::Render::ReadModelSource("hero.fbx",meta,NLS::Render::EModelParserFlags::TRIANGULATE,meshes,materials,dependencies,scene,error));EXPECT_NE(error.find("Autodesk"),std::string::npos);
+    const auto result = NLS::Render::ReadModelSource({"hero.fbx", meta.id, "hero", NLS::Render::ReadSceneImportSettings(meta.settings)});
+    EXPECT_FALSE(result.document);
+    EXPECT_NE(result.error.find("Autodesk"), std::string::npos);
 #endif
 }
 TEST_F(AnimationFixture,AsciiFbxSupportsMultipleTakesSelectionAndSampleRate)
@@ -151,11 +181,31 @@ TEST_F(AnimationFixture,AsciiFbxSupportsMultipleTakesSelectionAndSampleRate)
     const auto path=std::filesystem::path(NLS_ROOT_DIR)/"Templates/Animation/LinearSkinTwoTakes.fbx";
     NLS::Render::AssimpParser parser;std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials;
     NLS::Animation::ImportSettings settings;settings.sourceId="ascii-rig";settings.sampleRate=12;
-    ASSERT_TRUE(parser.LoadModelData(path.string(),meshes,materials,NLS::Render::EModelParserFlags::TRIANGULATE,nullptr,false,settings));
-    NLS::Render::ImportedScene scene;ASSERT_TRUE(parser.PopulateImportedSceneData(path,NLS::Render::SceneModelSourceFormat::Fbx,scene));ASSERT_TRUE(scene.animationData);
+    NLS::Render::ModelReadRequest parserRequest{path.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    parserRequest.sceneKey = settings.sourceId;
+    parserRequest.settings.importAnimations = settings.importAnimations;
+    parserRequest.settings.importSkeleton = settings.importSkeleton;
+    parserRequest.settings.animationSampleRate = settings.sampleRate;
+    parserRequest.settings.animationTakes = settings.takes;
+    parserRequest.settings.globalScale = settings.globalScale;
+    parserRequest.targetSkeleton = settings.targetSkeleton;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
+    NLS::Render::ImportedScene scene;
+    scene = std::move(parserResult.document->scene);
+    ASSERT_TRUE(scene.animationData);
     ASSERT_EQ(scene.animationData->clips.size(),2u);EXPECT_FALSE(scene.animationData->skins.empty());EXPECT_EQ(scene.animationData->clips[0].tracks[0].translation.times.size(),13u);
-    settings.takes={scene.animationData->clips[0].name};ASSERT_TRUE(parser.LoadModelData(path.string(),meshes,materials,NLS::Render::EModelParserFlags::TRIANGULATE,nullptr,false,settings));
-    ASSERT_TRUE(parser.PopulateImportedSceneData(path,NLS::Render::SceneModelSourceFormat::Fbx,scene));ASSERT_EQ(scene.animationData->clips.size(),1u);EXPECT_EQ(scene.animationData->clips[0].name,settings.takes[0]);
+    settings.takes = {scene.animationData->clips[0].name};
+    parserRequest.settings.animationTakes = settings.takes;
+    parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document) << parserResult.error;
+    scene = std::move(parserResult.document->scene);
+    ASSERT_EQ(scene.animationData->clips.size(), 1u);
+    EXPECT_EQ(scene.animationData->clips[0].name, settings.takes[0]);
 }
 TEST_F(AnimationFixture,FbxCentimeterAndMeterSourcesProduceTheSameDeformedVertices)
 {
@@ -165,12 +215,10 @@ TEST_F(AnimationFixture,FbxCentimeterAndMeterSourcesProduceTheSameDeformedVertic
     replace("\"Number\", \"\",100","\"Number\", \"\",1");replace("a: -0.5,0,0,0.5,0,0,0,1,0","a: -50,0,0,50,0,0,0,100,0");
     replace("KeyValueFloat: *2 { a: 0,1 }","KeyValueFloat: *2 { a: 0,100 }");replace("KeyValueFloat: *2 { a: 0,-1 }","KeyValueFloat: *2 { a: 0,-100 }");
     const auto centimeters=root/"Centimeters.fbx";std::ofstream(centimeters)<<text;
-    auto load=[&](const std::filesystem::path& input)
+    auto load = [&](const std::filesystem::path& input)
     {
-        NLS::Render::AssimpParser parser;std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials;
-        NLS::Animation::ImportSettings settings;settings.sourceId="rig";
-        if(!parser.LoadModelData(input.string(),meshes,materials,NLS::Render::EModelParserFlags::TRIANGULATE,nullptr,false,settings))return std::shared_ptr<NLS::Animation::Model>{};
-        NLS::Render::ImportedScene scene;if(!parser.PopulateImportedSceneData(input,NLS::Render::SceneModelSourceFormat::Fbx,scene))return std::shared_ptr<NLS::Animation::Model>{};return scene.animationData;
+        auto result = NLS::Render::AssimpParser{}.Read({input, {}, "rig"});
+        return result.document ? result.document->scene.animationData : nullptr;
     };
     auto meters=load(path),cm=load(centimeters);ASSERT_TRUE(meters);ASSERT_TRUE(cm);ASSERT_EQ(cm->meshes.size(),meters->meshes.size());
     EXPECT_EQ(meters->skeleton.Signature(),cm->skeleton.Signature());
@@ -193,8 +241,14 @@ TEST_F(AnimationFixture,AnimationOnlyFbxBindsACompatibleSkeletonAndRejectsChange
     std::istringstream lines(text);std::string line,animationOnly;while(std::getline(lines,line))
     {if(line.find("C: ")!=std::string::npos&&(line.find(",200,")!=std::string::npos||line.find(",300,")!=std::string::npos||line.find(",301,")!=std::string::npos||line.find(",101,")!=std::string::npos||line.ends_with(",101")||line.ends_with(",300")))continue;animationOnly+=line+"\n";}
     const auto onlyPath=root/"AnimationOnly.fbx";std::ofstream(onlyPath)<<animationOnly;
-    auto load=[&](const std::filesystem::path& input,const A::ImportSettings& settings)
-    {P::AssimpParser parser;std::vector<P::ParsedMeshData> meshes;std::vector<std::string> materials;NLS::Render::ImportedScene scene;if(!parser.LoadModelData(input.string(),meshes,materials,P::EModelParserFlags::TRIANGULATE,nullptr,false,settings))return std::shared_ptr<A::Model>{};if(!parser.PopulateImportedSceneData(input,NLS::Render::SceneModelSourceFormat::Fbx,scene))return std::shared_ptr<A::Model>{};return scene.animationData;};
+    auto load = [&](const std::filesystem::path& input, const A::ImportSettings& settings)
+    {
+        P::ModelReadRequest request{input};
+        request.settings.importSkeleton = settings.importSkeleton;
+        request.targetSkeleton = settings.targetSkeleton;
+        auto result = P::AssimpParser{}.Read(request);
+        return result.document ? result.document->scene.animationData : nullptr;
+    };
     auto character=load(path,{});ASSERT_TRUE(character);A::ImportSettings settings;settings.importSkeleton=false;settings.targetSkeleton=std::make_shared<A::Skeleton>(character->skeleton);
     auto animation=load(onlyPath,settings);ASSERT_TRUE(animation);EXPECT_TRUE(animation->meshes.empty());EXPECT_EQ(animation->clips.size(),2u);EXPECT_EQ(animation->skeleton.Signature(),character->skeleton.Signature());
     auto changed=std::make_shared<A::Skeleton>(character->skeleton);changed->bones[1].reference.translation.x=20;settings.targetSkeleton=changed;EXPECT_FALSE(load(onlyPath,settings));
@@ -202,7 +256,9 @@ TEST_F(AnimationFixture,AnimationOnlyFbxBindsACompatibleSkeletonAndRejectsChange
 TEST_F(AnimationFixture,DuplicateSkeletalPathsAreRejected)
 {
     const auto path=Gltf();std::ifstream input(path);Json json;input>>json;input.close();json["nodes"].push_back({{"name","root"}});std::ofstream(path)<<json.dump();
-    std::string error;EXPECT_FALSE(NLS::AnimationCompiler::ImportGltfAnimation(path,{},error));EXPECT_NE(error.find("Ambiguous"),std::string::npos);
+    const auto result = NLS::Render::ReadModelSource({path});
+    EXPECT_FALSE(result.document);
+    EXPECT_NE(result.error.find("Ambiguous"), std::string::npos);
 }
 TEST_F(AnimationFixture,ReimportPreservesClipReferencesWhenTakesAreInsertedAndReordered)
 {
@@ -221,7 +277,12 @@ TEST_F(AnimationFixture,MeshNodeMatrixAndGlobalScaleUseTheSameSkinningSpace)
     json["nodes"][1]["matrix"]={1,0,0,0,0,1,0,0,0,0,1,0,3,0,0,1};std::ofstream(path)<<json.dump();
     auto meta=NLS::Core::AssetMeta::CreateForAsset(path);meta.settings["MODEL_GLOBAL_SCALE"]="2";
     NLS::Render::ImportedScene scene;std::vector<NLS::Render::ParsedMeshData> meshes;std::vector<std::string> materials,dependencies;std::string error;
-    ASSERT_TRUE(NLS::Render::ReadModelSource(path,meta,NLS::Render::EModelParserFlags::TRIANGULATE,meshes,materials,dependencies,scene,error))<<error;
+    auto document = NLS::Render::ReadModelSource({path, meta.id, {}, NLS::Render::ReadSceneImportSettings(meta.settings)});
+    ASSERT_TRUE(document.document) << document.error;
+    scene = std::move(document.document->scene);
+    meshes = std::move(document.document->geometry);
+    materials = std::move(document.document->materials);
+    dependencies = std::move(document.document->externalFiles);
     auto node=std::find_if(scene.nodes.begin(),scene.nodes.end(),[](const auto& n){return n.sourceKey=="node/1";});ASSERT_NE(node,scene.nodes.end());ASSERT_EQ(node->translation.size(),3u);EXPECT_DOUBLE_EQ(node->translation[0],6);
     ASSERT_TRUE(scene.animationData);EXPECT_NEAR(scene.animationData->skins[0].meshFromSkeleton.data[3],-6,1e-6);
 }

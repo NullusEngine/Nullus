@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "Rendering/Resources/Parsers/FbxSdkParser.h"
+#include "ModelImport/FbxSdkParser.h"
 
 #ifndef NLS_HAS_AUTODESK_FBX_SDK
 #define NLS_HAS_AUTODESK_FBX_SDK 0
@@ -558,11 +558,23 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserImportsSkinnedMeshWeightsAndAni
     std::vector<std::string> materials;
     NLS::Animation::ImportSettings settings;
     settings.sourceId = "sdk-animation-fixture";
-    ASSERT_TRUE(parser.LoadModelData(sourcePath.string(), meshes, materials,
-        NLS::Render::EModelParserFlags::TRIANGULATE, nullptr, false, settings));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::TRIANGULATE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    parserRequest.sceneKey = settings.sourceId;
+    parserRequest.settings.importAnimations = settings.importAnimations;
+    parserRequest.settings.importSkeleton = settings.importSkeleton;
+    parserRequest.settings.animationSampleRate = settings.sampleRate;
+    parserRequest.settings.animationTakes = settings.takes;
+    parserRequest.settings.globalScale = settings.globalScale;
+    parserRequest.targetSkeleton = settings.targetSkeleton;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(sourcePath, NLS::Render::SceneModelSourceFormat::Fbx, scene));
+    scene = std::move(parserResult.document->scene);
     ASSERT_TRUE(scene.animationData);
     std::string error;
     ASSERT_TRUE(scene.animationData->Validate(error)) << error;
@@ -586,13 +598,13 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserTriangulatesQuadPolygonsWithout
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        true));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
     ASSERT_EQ(meshes[0].vertices.size(), 6u);
@@ -619,13 +631,13 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserTriangulatesConcaveNgonsWithout
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        true));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
     ASSERT_EQ(meshes[0].vertices.size(), 18u);
@@ -674,28 +686,27 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserSplitsPolygonMeshByFaceMaterial
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(materials.size(), 2u);
     ASSERT_EQ(meshes.size(), 2u);
     EXPECT_EQ(meshes[0].materialIndex, 0u);
     EXPECT_EQ(meshes[1].materialIndex, 1u);
-    EXPECT_EQ(meshes[0].sourceKey, "parser/mesh/0/primitive/0");
-    EXPECT_EQ(meshes[1].sourceKey, "parser/mesh/0/primitive/1");
+    EXPECT_EQ(meshes[0].sourceKey, "parser/mesh/0");
+    EXPECT_EQ(meshes[0].primitiveIndex, 0u);
+    EXPECT_EQ(meshes[1].sourceKey, "parser/mesh/0");
+    EXPECT_EQ(meshes[1].primitiveIndex, 1u);
     ASSERT_EQ(meshes[0].vertices.size(), 3u);
     ASSERT_EQ(meshes[1].vertices.size(), 3u);
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.meshes.size(), 1u);
     EXPECT_EQ(scene.meshes[0].sourceKey, "parser/mesh/0");
@@ -720,13 +731,13 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserMapsPolygonMaterialsThroughNode
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(materials.size(), 2u);
     EXPECT_EQ(materials[0], "SceneRed");
@@ -736,10 +747,7 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserMapsPolygonMaterialsThroughNode
     EXPECT_EQ(meshes[1].materialIndex, 0u);
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.meshes.size(), 1u);
     ASSERT_EQ(scene.meshes[0].primitives.size(), 2u);
@@ -758,23 +766,20 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserLeavesInvalidNodeLocalMaterialS
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_GE(materials.size(), 2u);
     ASSERT_EQ(meshes.size(), 1u);
     EXPECT_EQ(meshes[0].materialIndex, std::numeric_limits<uint32_t>::max());
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.meshes.size(), 1u);
     ASSERT_EQ(scene.meshes[0].primitives.size(), 1u);
@@ -792,13 +797,13 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserImportsTangentsBinormalsAndUvLa
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        true));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
     ASSERT_EQ(meshes[0].vertices.size(), 3u);
@@ -813,10 +818,7 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserImportsTangentsBinormalsAndUvLa
     }
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.meshes.size(), 1u);
     const auto& attributes = scene.meshes[0].attributes;
@@ -830,13 +832,13 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserImportsTangentsBinormalsAndUvLa
     NLS::Render::FbxSdkParser flippedParser;
     std::vector<NLS::Render::ParsedMeshData> flippedMeshes;
     std::vector<std::string> flippedMaterials;
-    ASSERT_TRUE(flippedParser.LoadModelData(
-        sourcePath.string(),
-        flippedMeshes,
-        flippedMaterials,
-        NLS::Render::EModelParserFlags::FLIP_UVS,
-        nullptr,
-        true));
+    NLS::Render::ModelReadRequest flippedParserRequest{sourcePath.string()};
+    flippedParserRequest.flags = NLS::Render::EModelParserFlags::FLIP_UVS;
+    flippedParserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+    auto flippedParserResult = flippedParser.Read(flippedParserRequest);
+    ASSERT_TRUE(flippedParserResult.document.has_value()) << flippedParserResult.error;
+    flippedMeshes = std::move(flippedParserResult.document->geometry);
+    flippedMaterials = std::move(flippedParserResult.document->materials);
     ASSERT_EQ(flippedMeshes.size(), meshes.size());
     ASSERT_EQ(flippedMeshes[0].vertices.size(), meshes[0].vertices.size());
     for (size_t vertexIndex = 0u; vertexIndex < meshes[0].vertices.size(); ++vertexIndex)
@@ -859,22 +861,19 @@ TEST(FbxSdkIntegrationContractTests, FbxSdkParserReusesSharedMeshDataForMultiple
     NLS::Render::FbxSdkParser parser;
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
-    ASSERT_TRUE(parser.LoadModelData(
-        sourcePath.string(),
-        meshes,
-        materials,
-        NLS::Render::EModelParserFlags::NONE,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest parserRequest{sourcePath.string()};
+    parserRequest.flags = NLS::Render::EModelParserFlags::NONE;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
 
     ASSERT_EQ(meshes.size(), 1u);
     EXPECT_EQ(meshes[0].sourceKey, "parser/mesh/0");
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        sourcePath,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     ASSERT_EQ(scene.meshes.size(), 1u);
     const auto* left = FindNodeByName(scene, "SharedLeft");
@@ -908,13 +907,13 @@ TEST(FbxSdkIntegrationContractTests, GlobalScaleKeepsEditorHelperFbxModelsAtIcon
         std::vector<NLS::Render::ParsedMeshData> meshes;
         std::vector<std::string> materials;
 
-        ASSERT_TRUE(parser.LoadModelData(
-            helperModel.string(),
-            meshes,
-            materials,
-            flags,
-            nullptr,
-            true)) << helperModel.string();
+        NLS::Render::ModelReadRequest parserRequest{helperModel.string()};
+        parserRequest.flags = flags;
+        parserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+        auto parserResult = parser.Read(parserRequest);
+        ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+        meshes = std::move(parserResult.document->geometry);
+        materials = std::move(parserResult.document->materials);
         ASSERT_FALSE(meshes.empty()) << helperModel.string();
 
         const float scaledMaxPosition = MaxAbsVertexPosition(meshes);
@@ -924,13 +923,13 @@ TEST(FbxSdkIntegrationContractTests, GlobalScaleKeepsEditorHelperFbxModelsAtIcon
         NLS::Render::FbxSdkParser unscaledParser;
         std::vector<NLS::Render::ParsedMeshData> unscaledMeshes;
         std::vector<std::string> unscaledMaterials;
-        ASSERT_TRUE(unscaledParser.LoadModelData(
-            helperModel.string(),
-            unscaledMeshes,
-            unscaledMaterials,
-            flagsWithoutGlobalScale,
-            nullptr,
-            true)) << helperModel.string();
+        NLS::Render::ModelReadRequest unscaledParserRequest{helperModel.string()};
+        unscaledParserRequest.flags = flagsWithoutGlobalScale;
+        unscaledParserRequest.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
+        auto unscaledParserResult = unscaledParser.Read(unscaledParserRequest);
+        ASSERT_TRUE(unscaledParserResult.document.has_value()) << unscaledParserResult.error;
+        unscaledMeshes = std::move(unscaledParserResult.document->geometry);
+        unscaledMaterials = std::move(unscaledParserResult.document->materials);
         ASSERT_FALSE(unscaledMeshes.empty()) << helperModel.string();
 
         EXPECT_GT(MaxAbsVertexPosition(unscaledMeshes), scaledMaxPosition * 50.0f)
@@ -951,20 +950,17 @@ TEST(FbxSdkIntegrationContractTests, GlobalScalePreservesUnbakedNodeScaleWhileSc
     std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
 
-    ASSERT_TRUE(parser.LoadModelData(
-        helperModel.string(),
-        meshes,
-        materials,
-        flags,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest parserRequest{helperModel.string()};
+    parserRequest.flags = flags;
+    parserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto parserResult = parser.Read(parserRequest);
+    ASSERT_TRUE(parserResult.document.has_value()) << parserResult.error;
+    meshes = std::move(parserResult.document->geometry);
+    materials = std::move(parserResult.document->materials);
     ASSERT_FALSE(meshes.empty());
 
     NLS::Render::ImportedScene scene;
-    ASSERT_TRUE(parser.PopulateImportedSceneData(
-        helperModel,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        scene));
+    scene = std::move(parserResult.document->scene);
 
     const auto* cylinderNode = FindNodeByName(scene, "Cylinder");
     ASSERT_NE(cylinderNode, nullptr);
@@ -983,20 +979,17 @@ TEST(FbxSdkIntegrationContractTests, GlobalScalePreservesUnbakedNodeScaleWhileSc
     std::vector<NLS::Render::ParsedMeshData> unscaledMeshes;
     std::vector<std::string> unscaledMaterials;
 
-    ASSERT_TRUE(unscaledParser.LoadModelData(
-        helperModel.string(),
-        unscaledMeshes,
-        unscaledMaterials,
-        flagsWithoutGlobalScale,
-        nullptr,
-        false));
+    NLS::Render::ModelReadRequest unscaledParserRequest{helperModel.string()};
+    unscaledParserRequest.flags = flagsWithoutGlobalScale;
+    unscaledParserRequest.purpose = NLS::Render::ModelReadPurpose::Scene;
+    auto unscaledParserResult = unscaledParser.Read(unscaledParserRequest);
+    ASSERT_TRUE(unscaledParserResult.document.has_value()) << unscaledParserResult.error;
+    unscaledMeshes = std::move(unscaledParserResult.document->geometry);
+    unscaledMaterials = std::move(unscaledParserResult.document->materials);
     ASSERT_FALSE(unscaledMeshes.empty());
 
     NLS::Render::ImportedScene unscaledScene;
-    ASSERT_TRUE(unscaledParser.PopulateImportedSceneData(
-        helperModel,
-        NLS::Render::SceneModelSourceFormat::Fbx,
-        unscaledScene));
+    unscaledScene = std::move(unscaledParserResult.document->scene);
 
     const auto* unscaledCylinderNode = FindNodeByName(unscaledScene, "Cylinder");
     ASSERT_NE(unscaledCylinderNode, nullptr);

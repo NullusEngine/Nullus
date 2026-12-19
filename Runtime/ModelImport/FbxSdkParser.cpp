@@ -1,5 +1,5 @@
-#include "Rendering/Resources/Parsers/FbxSdkParser.h"
-#include "Rendering/Resources/Parsers/FbxAnimation.h"
+#include "FbxSdkParser.h"
+#include "FbxAnimation.h"
 
 #ifndef NLS_HAS_AUTODESK_FBX_SDK
 #define NLS_HAS_AUTODESK_FBX_SDK 0
@@ -24,7 +24,6 @@
 
 #include "Debug/Logger.h"
 #include "Profiling/Profiler.h"
-#include "Rendering/Resources/Mesh.h"
 
 namespace NLS::Render
 {
@@ -1011,75 +1010,74 @@ void EmitPolygonVertex(
 }
 
 void ProcessMesh(
-	FbxMesh* mesh,
-	const FbxAMatrix& nodeTransform,
-	const bool bakeNodeTransforms,
-	const double globalScale,
-	FbxNode* node,
-	const FbxMaterialRegistry& materialRegistry,
-	const uint32_t meshIndex,
-	std::vector<ParsedMeshData>& parsedMeshes,
-	std::vector<uint32_t>& primitiveMaterialIndices)
+    FbxMesh* mesh,
+    const FbxAMatrix& nodeTransform,
+    const bool bakeNodeTransforms,
+    const double globalScale,
+    FbxNode* node,
+    const FbxMaterialRegistry& materialRegistry,
+    const uint32_t meshIndex,
+    std::vector<ParsedMeshData>& parsedMeshes,
+    std::vector<uint32_t>& primitiveMaterialIndices)
 {
-	if (!mesh)
-		return;
+    if (!mesh)
+        return;
 
-	const int polygonCount = mesh->GetPolygonCount();
-	if (polygonCount <= 0)
-		return;
+    const int polygonCount = mesh->GetPolygonCount();
+    if (polygonCount <= 0)
+        return;
 
-	PrepareMeshGeometry(mesh);
+    PrepareMeshGeometry(mesh);
 
-	const FbxVector4* controlPoints = mesh->GetControlPoints();
-	std::unordered_map<uint32_t, size_t> primitiveByMaterialIndex;
-	for (int polygonIndex = 0; polygonIndex < polygonCount; ++polygonIndex)
-	{
-		const int polygonSize = mesh->GetPolygonSize(polygonIndex);
-		if (polygonSize < 3)
-			continue;
+    const FbxVector4* controlPoints = mesh->GetControlPoints();
+    std::unordered_map<uint32_t, size_t> primitiveBySlot;
+    for (int polygonIndex = 0; polygonIndex < polygonCount; ++polygonIndex)
+    {
+        const int polygonSize = mesh->GetPolygonSize(polygonIndex);
+        if (polygonSize < 3)
+            continue;
 
-		const uint32_t polygonMaterialIndex = ResolveNodeMaterialIndex(
-			node,
-			ResolvePolygonMaterialIndex(mesh, polygonIndex),
-			materialRegistry);
-		const auto foundPrimitive = primitiveByMaterialIndex.find(polygonMaterialIndex);
-		size_t primitiveIndex = 0u;
-		if (foundPrimitive == primitiveByMaterialIndex.end())
-		{
-			primitiveIndex = parsedMeshes.size();
-			primitiveByMaterialIndex.emplace(polygonMaterialIndex, primitiveIndex);
+        const auto slot = ResolvePolygonMaterialIndex(mesh, polygonIndex);
+        const auto polygonMaterialIndex = ResolveNodeMaterialIndex(node, slot, materialRegistry);
+        const auto foundPrimitive = primitiveBySlot.find(slot);
+        size_t primitiveIndex = 0u;
+        if (foundPrimitive == primitiveBySlot.end())
+        {
+            primitiveIndex = parsedMeshes.size();
+            primitiveBySlot.emplace(slot, primitiveIndex);
 
-			ParsedMeshData parsedMesh;
-			parsedMesh.materialIndex = polygonMaterialIndex;
-			parsedMesh.sourceMeshIndex = meshIndex;
-			parsedMesh.sourceKey = IndexedKey("parser/mesh", meshIndex) + "/primitive/" + std::to_string(primitiveMaterialIndices.size());
-			const auto reserveCount = CountTriangulatedPolygonVertices(mesh);
-			parsedMesh.vertices.reserve(reserveCount);
-			parsedMesh.indices.reserve(reserveCount);
-			parsedMeshes.push_back(std::move(parsedMesh));
-			primitiveMaterialIndices.push_back(polygonMaterialIndex);
-		}
-		else
-		{
-			primitiveIndex = foundPrimitive->second;
-		}
+            ParsedMeshData parsedMesh;
+            parsedMesh.materialIndex = polygonMaterialIndex;
+            parsedMesh.sourceMeshIndex = meshIndex;
+            parsedMesh.sourceKey = IndexedKey("parser/mesh", meshIndex);
+            parsedMesh.primitiveIndex = static_cast<uint32_t>(primitiveMaterialIndices.size());
+            const auto reserveCount = CountTriangulatedPolygonVertices(mesh);
+            parsedMesh.vertices.reserve(reserveCount);
+            parsedMesh.indices.reserve(reserveCount);
+            parsedMeshes.push_back(std::move(parsedMesh));
+            primitiveMaterialIndices.push_back(polygonMaterialIndex);
+        }
+        else
+        {
+            primitiveIndex = foundPrimitive->second;
+        }
 
-		auto triangleVertices = TriangulatePolygon(mesh, controlPoints, polygonIndex);
-		auto& parsedMesh = parsedMeshes[primitiveIndex];
-		for (const int polygonVertexIndex : triangleVertices)
-			EmitPolygonVertex(
-				mesh,
-				controlPoints,
-				polygonIndex,
-				polygonVertexIndex,
-				nodeTransform,
-				bakeNodeTransforms,
-				globalScale,
-				parsedMesh);
-	}
+        auto triangleVertices = TriangulatePolygon(mesh, controlPoints, polygonIndex);
+        auto& parsedMesh = parsedMeshes[primitiveIndex];
+        for (const int polygonVertexIndex : triangleVertices)
+            EmitPolygonVertex(
+                mesh,
+                controlPoints,
+                polygonIndex,
+                polygonVertexIndex,
+                nodeTransform,
+                bakeNodeTransforms,
+                globalScale,
+                parsedMesh);
+    }
 
-	if (primitiveMaterialIndices.size() == 1u && !parsedMeshes.empty())
-		parsedMeshes.back().sourceKey = IndexedKey("parser/mesh", meshIndex);
+    if (primitiveMaterialIndices.size() == 1u && !parsedMeshes.empty())
+        parsedMeshes.back().sourceKey = IndexedKey("parser/mesh", meshIndex);
 }
 
 void ConvertNurbsAndPatches(FbxManager* manager, FbxNode* node)
@@ -1427,128 +1425,33 @@ bool LoadSceneData(
 		MillisecondsSince(meshStart),
 		meshCount,
 		materialCount);
-	LogFbxSdkImportTiming(
-		fileName,
-		"LoadModelDataTotal",
-		MillisecondsSince(readStart),
-		meshCount,
-		materialCount);
+    LogFbxSdkImportTiming(
+        fileName,
+        "ReadTotal",
+        MillisecondsSince(readStart),
+        meshCount,
+        materialCount);
 
-	return !meshes.empty() || (importedScene.animationData && !importedScene.animationData->clips.empty());
+    return !meshes.empty() || (importedScene.animationData && !importedScene.animationData->clips.empty());
 }
-}
+} // namespace
 
-bool FbxSdkParser::LoadModel(
-	const std::string& p_fileName,
-	std::vector<Mesh*>& p_meshes,
-	std::vector<std::string>& p_materials,
-	EModelParserFlags p_parserFlags)
+
+ModelReadResult FbxSdkParser::Read(const ModelReadRequest& request)
 {
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-
-	std::vector<ParsedMeshData> parsedMeshes;
-	if (!LoadModelData(p_fileName, parsedMeshes, p_materials, p_parserFlags, nullptr, true))
-		return false;
-
-	for (auto& mesh : parsedMeshes)
-		p_meshes.push_back(new Mesh(mesh.vertices, mesh.indices, mesh.materialIndex));
-	return true;
-}
-
-bool FbxSdkParser::LoadModelData(
-	const std::string& p_fileName,
-	std::vector<ParsedMeshData>& p_meshes,
-	std::vector<std::string>& p_materials,
-	EModelParserFlags p_parserFlags,
-	std::vector<std::string>* p_externalDependencies,
-	bool p_bakeNodeTransforms,
-	const NLS::Animation::ImportSettings& p_animationSettings)
-{
-	NLS_PROFILE_NAMED_SCOPE("AssetImport::FbxSdk::LoadModelData");
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-	if (p_externalDependencies)
-		p_externalDependencies->clear();
-
-	ImportedScene importedScene;
-	const auto loaded = LoadSceneData(
-		p_fileName,
-		p_parserFlags,
-		p_meshes,
-		p_materials,
-		p_externalDependencies,
-		p_bakeNodeTransforms,
-		importedScene,
-		p_animationSettings);
-	if (!loaded)
-		return false;
-
-	m_lastImportedScene = std::move(importedScene);
-	m_hasImportedSceneData = true;
-	return true;
-}
-
-bool FbxSdkParser::PopulateImportedSceneData(
-	const std::filesystem::path&,
-	SceneModelSourceFormat p_sourceFormat,
-	ImportedScene& p_scene)
-{
-	if (!m_hasImportedSceneData || p_sourceFormat != SceneModelSourceFormat::Fbx)
-		return false;
-
-	auto scene = m_lastImportedScene;
-	scene.sourceAssetId = p_scene.sourceAssetId;
-	scene.sceneKey = p_scene.sceneKey;
-	scene.importSettings = p_scene.importSettings;
-	p_scene = std::move(scene);
-	return true;
+    NLS_PROFILE_NAMED_SCOPE("AssetImport::FbxSdk::Read");
+    ModelReadResult result;
+    auto& model = result.document.emplace();
+    if (!LoadSceneData(request.source.string(), request.flags, model.geometry, model.materials, &model.externalFiles, request.purpose == ModelReadPurpose::BakedMesh, model.scene, AnimationSettingsForModel(request)))
+        return ModelReadResult::Failure(ModelReadStatus::Invalid, "fbx-read-failed", "Autodesk FBX reader rejected the model.");
+    result.reader = "autodesk-fbx";
+    result.status = ModelReadStatus::Ready;
+    return result;
 }
 #else
-bool FbxSdkParser::LoadModel(
-	const std::string&,
-	std::vector<Mesh*>& p_meshes,
-	std::vector<std::string>& p_materials,
-	EModelParserFlags)
+ModelReadResult FbxSdkParser::Read(const ModelReadRequest&)
 {
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-	NLS_LOG_INFO("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build; caller may fall back to another parser.");
-	return false;
-}
-
-bool FbxSdkParser::LoadModelData(
-	const std::string&,
-	std::vector<ParsedMeshData>& p_meshes,
-	std::vector<std::string>& p_materials,
-	EModelParserFlags,
-	std::vector<std::string>* p_externalDependencies,
-	bool,
-	const NLS::Animation::ImportSettings&)
-{
-	p_meshes.clear();
-	p_materials.clear();
-	m_lastImportedScene = {};
-	m_hasImportedSceneData = false;
-	if (p_externalDependencies)
-		p_externalDependencies->clear();
-
-	NLS_LOG_INFO("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build; caller may fall back to another parser.");
-	return false;
-}
-
-bool FbxSdkParser::PopulateImportedSceneData(
-	const std::filesystem::path&,
-	NLS::Render::SceneModelSourceFormat,
-	NLS::Render::ImportedScene&)
-{
-	return false;
+    return ModelReadResult::Failure(ModelReadStatus::Unavailable, "fbx-sdk-unavailable", "Autodesk FBX SDK is unavailable in this build.");
 }
 #endif
-}
+} // namespace NLS::Render

@@ -179,34 +179,6 @@ std::string SourceKeyOrName(const ImportedSceneNamedRecord& record)
     return record.sourceKey.empty() ? record.name : record.sourceKey;
 }
 
-void AddMaterialKeyToSlots(
-    const ImportedScene& scene,
-    const std::string& materialKey,
-    std::vector<std::string>& materialKeys)
-{
-    if (materialKey.empty())
-        return;
-
-    const auto material = std::find_if(
-        scene.materials.begin(),
-        scene.materials.end(),
-        [&materialKey](const ImportedSceneNamedRecord& candidate)
-        {
-            return candidate.sourceKey == materialKey;
-        });
-    if (material != scene.materials.end())
-    {
-        const auto materialSlot = static_cast<size_t>(std::distance(scene.materials.begin(), material));
-        if (materialKeys.size() <= materialSlot)
-            materialKeys.resize(materialSlot + 1u);
-        materialKeys[materialSlot] = materialKey;
-    }
-    else if (std::find(materialKeys.begin(), materialKeys.end(), materialKey) == materialKeys.end())
-    {
-        materialKeys.push_back(materialKey);
-    }
-}
-
 std::vector<std::string> CollectMaterialKeysForMesh(
     const ImportedScene& scene,
     const std::string& meshKey)
@@ -217,10 +189,7 @@ std::vector<std::string> CollectMaterialKeysForMesh(
     {
         for (const auto& primitive : mesh->primitives)
         {
-            if (mesh->primitives.size() > 1u)
-                materialKeys.push_back(primitive.materialKey);
-            else
-                AddMaterialKeyToSlots(scene, primitive.materialKey, materialKeys);
+            materialKeys.push_back(primitive.materialKey);
         }
         return materialKeys;
     }
@@ -229,7 +198,7 @@ std::vector<std::string> CollectMaterialKeysForMesh(
     {
         const auto* parentMesh = FindRecordBySourceKey(scene.meshes, parsed->first);
         if (parentMesh && parsed->second < parentMesh->primitives.size())
-            AddMaterialKeyToSlots(scene, parentMesh->primitives[parsed->second].materialKey, materialKeys);
+            materialKeys.push_back(parentMesh->primitives[parsed->second].materialKey);
     }
 
     return materialKeys;

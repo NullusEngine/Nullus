@@ -2,7 +2,7 @@
 
 #include "Assets/AssetMeta.h"
 #include "Assets/AssetDiagnostics.h"
-#include "Rendering/Assets/ImportedScene.h"
+#include "ModelData/ImportedScene.h"
 #include "Rendering/DistanceField/DistanceFieldTypes.h"
 #include "Reflection/Macros.h"
 #if !defined(__REFLECTION_PARSER__)

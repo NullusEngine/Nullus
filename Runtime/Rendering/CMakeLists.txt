@@ -14,8 +14,7 @@ nls_add_runtime_target(DEBUG_RENDER_INLINING
   # No ImGui. The overlay consumes NLS_UI draw snapshots, and the font atlas reads
   # whatever pixel source was installed rather than io.Fonts. The library used to
   # link ImGui for that one call; it does not any more.
-  Autodesk::FbxSdk
-  assimp
+  NLS_ModelData
   spirv-cross-core
   spirv-cross-glsl
   spirv-cross-util
@@ -31,10 +30,6 @@ target_sources(NLS_Render PRIVATE
   Resources/MaterialParameterSchema.cpp
   Resources/MaterialInstance.cpp
   Resources/SpirvShaderReflection.cpp)
-
-if(TARGET AutodeskFbxSdkRuntime)
-  add_dependencies(NLS_Render AutodeskFbxSdkRuntime)
-endif()
 
 get_target_property(_nls_render_sources NLS_Render SOURCES)
 if(_nls_render_sources)
@@ -63,18 +58,6 @@ if(_nls_render_sources)
   endif()
 
   set_property(TARGET NLS_Render PROPERTY SOURCES "${_nls_render_sources}")
-endif()
-
-# Model parsers are CPU-bound import work (Assimp scene building dominates
-# Debug import time at /Od); optimize them even in Debug builds, mirroring
-# the DirectXTex/Assimp library treatment in ThirdParty.
-if(MSVC)
-  set_source_files_properties(
-    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Parsers/AssimpParser.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Parsers/AssimpAnimation.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Parsers/FbxAnimation.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Parsers/FbxSdkParser.cpp"
-    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:RelWithDebInfo>:/O2>")
 endif()
 
 add_library(NLS_StaticMeshBuild STATIC ${_nls_static_mesh_build_sources})
@@ -123,9 +106,6 @@ target_include_directories(
 target_compile_definitions(NLS_Render PRIVATE NLS_RESOURCE_MANAGEMENT_EXPORT)
 target_compile_definitions(NLS_Render PRIVATE
   NLS_DEVELOPMENT_ENGINE_ASSETS_ROOT="${NLS_ROOT_DIR}/App/Assets/Engine"
-)
-target_compile_definitions(NLS_Render PUBLIC
-  NLS_HAS_ASSIMP_FBX_IMPORTER=$<OR:$<BOOL:${NLS_ENABLE_ASSIMP_FBX_IMPORTER}>,$<BOOL:${NLS_ASSIMP_BUILD_ALL_FORMATS}>>
 )
 target_compile_definitions(NLS_Render PUBLIC
   $<$<BOOL:${NLS_ENABLE_TEST_HOOKS}>:NLS_ENABLE_TEST_HOOKS=1>

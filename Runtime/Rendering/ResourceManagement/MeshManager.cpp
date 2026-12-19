@@ -26,26 +26,14 @@
 
 #include <Guid.h>
 #include "Assets/ArtifactManifest.h"
-#include <Filesystem/IniFile.h>
 #include "Rendering/Assets/MeshArtifact.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
-#include "Rendering/Resources/Parsers/AssimpParser.h"
-#include "Rendering/Resources/Parsers/FbxSdkParser.h"
+#include <ModelData/ModelFormats.h>
 #include "Core/Filesystem/FileSystemQuery.h"
-
-#ifndef NLS_HAS_ASSIMP_FBX_IMPORTER
-#define NLS_HAS_ASSIMP_FBX_IMPORTER 0
-#endif
-
-#ifndef NLS_HAS_AUTODESK_FBX_SDK
-#define NLS_HAS_AUTODESK_FBX_SDK 0
-#endif
 
 namespace
 {
-using EModelParserFlags = NLS::Render::EModelParserFlags;
-
 std::string ToLower(std::string value)
 {
     std::transform(
@@ -85,7 +73,8 @@ std::optional<std::string> PrimitiveAliasToBuiltinModelPath(const std::string& p
 bool IsSourceModelExtension(const std::filesystem::path& path)
 {
     const auto extension = ToLower(path.extension().string());
-    return extension == ".fbx" || extension == ".obj" || extension == ".gltf" || extension == ".glb";
+    return std::any_of(NLS::Render::ModelFormats.begin(), NLS::Render::ModelFormats.end(), [&](const auto& entry)
+                       { return entry.extension == extension; });
 }
 
 bool IsMeshArtifactPath(const std::filesystem::path& path)
@@ -179,109 +168,6 @@ std::filesystem::path NormalizeConfiguredRoot(std::string path)
     return std::filesystem::path(path).lexically_normal();
 }
 
-EModelParserFlags GetModelMetadata(const std::string& path)
-{
-    auto metaFile = NLS::Filesystem::IniFile(path + ".meta");
-    EModelParserFlags flags = EModelParserFlags::NONE;
-
-    if (metaFile.GetOrDefault("CALC_TANGENT_SPACE", true)) flags |= EModelParserFlags::CALC_TANGENT_SPACE;
-    if (metaFile.GetOrDefault("JOIN_IDENTICAL_VERTICES", true)) flags |= EModelParserFlags::JOIN_IDENTICAL_VERTICES;
-    if (metaFile.GetOrDefault("MAKE_LEFT_HANDED", false)) flags |= EModelParserFlags::MAKE_LEFT_HANDED;
-    if (metaFile.GetOrDefault("TRIANGULATE", true)) flags |= EModelParserFlags::TRIANGULATE;
-    if (metaFile.GetOrDefault("REMOVE_COMPONENT", false)) flags |= EModelParserFlags::REMOVE_COMPONENT;
-    if (metaFile.GetOrDefault("GEN_NORMALS", false)) flags |= EModelParserFlags::GEN_NORMALS;
-    if (metaFile.GetOrDefault("GEN_SMOOTH_NORMALS", true)) flags |= EModelParserFlags::GEN_SMOOTH_NORMALS;
-    if (metaFile.GetOrDefault("SPLIT_LARGE_MESHES", false)) flags |= EModelParserFlags::SPLIT_LARGE_MESHES;
-    if (metaFile.GetOrDefault("PRE_TRANSFORM_VERTICES", false)) flags |= EModelParserFlags::PRE_TRANSFORM_VERTICES;
-    if (metaFile.GetOrDefault("LIMIT_BONE_WEIGHTS", false)) flags |= EModelParserFlags::LIMIT_BONE_WEIGHTS;
-    if (metaFile.GetOrDefault("VALIDATE_DATA_STRUCTURE", false)) flags |= EModelParserFlags::VALIDATE_DATA_STRUCTURE;
-    if (metaFile.GetOrDefault("IMPROVE_CACHE_LOCALITY", true)) flags |= EModelParserFlags::IMPROVE_CACHE_LOCALITY;
-    if (metaFile.GetOrDefault("REMOVE_REDUNDANT_MATERIALS", false)) flags |= EModelParserFlags::REMOVE_REDUNDANT_MATERIALS;
-    if (metaFile.GetOrDefault("FIX_INFACING_NORMALS", false)) flags |= EModelParserFlags::FIX_INFACING_NORMALS;
-    if (metaFile.GetOrDefault("SORT_BY_PTYPE", false)) flags |= EModelParserFlags::SORT_BY_PTYPE;
-    if (metaFile.GetOrDefault("FIND_DEGENERATES", false)) flags |= EModelParserFlags::FIND_DEGENERATES;
-    if (metaFile.GetOrDefault("FIND_INVALID_DATA", true)) flags |= EModelParserFlags::FIND_INVALID_DATA;
-    if (metaFile.GetOrDefault("GEN_UV_COORDS", true)) flags |= EModelParserFlags::GEN_UV_COORDS;
-    if (metaFile.GetOrDefault("TRANSFORM_UV_COORDS", false)) flags |= EModelParserFlags::TRANSFORM_UV_COORDS;
-    if (metaFile.GetOrDefault("FIND_INSTANCES", true)) flags |= EModelParserFlags::FIND_INSTANCES;
-    if (metaFile.GetOrDefault("OPTIMIZE_MESHES", true)) flags |= EModelParserFlags::OPTIMIZE_MESHES;
-    if (metaFile.GetOrDefault("OPTIMIZE_GRAPH", false)) flags |= EModelParserFlags::OPTIMIZE_GRAPH;
-    if (metaFile.GetOrDefault("FLIP_UVS", false)) flags |= EModelParserFlags::FLIP_UVS;
-    if (metaFile.GetOrDefault("FLIP_WINDING_ORDER", false)) flags |= EModelParserFlags::FLIP_WINDING_ORDER;
-    if (metaFile.GetOrDefault("SPLIT_BY_BONE_COUNT", false)) flags |= EModelParserFlags::SPLIT_BY_BONE_COUNT;
-    if (metaFile.GetOrDefault("DEBONE", true)) flags |= EModelParserFlags::DEBONE;
-    if (metaFile.GetOrDefault("GLOBAL_SCALE", true)) flags |= EModelParserFlags::GLOBAL_SCALE;
-    if (metaFile.GetOrDefault("EMBED_TEXTURES", false)) flags |= EModelParserFlags::EMBED_TEXTURES;
-    if (metaFile.GetOrDefault("FORCE_GEN_NORMALS", false)) flags |= EModelParserFlags::FORCE_GEN_NORMALS;
-    if (metaFile.GetOrDefault("DROP_NORMALS", false)) flags |= EModelParserFlags::DROP_NORMALS;
-    if (metaFile.GetOrDefault("GEN_BOUNDING_BOXES", false)) flags |= EModelParserFlags::GEN_BOUNDING_BOXES;
-
-    return flags;
-}
-
-bool WriteMeshArtifact(
-    const std::filesystem::path& artifactPath,
-    const NLS::Render::ParsedMeshData& mesh)
-{
-    // `create_directories("")` is a silent success while `CreatePath("")` refuses, so an artifact path with no
-    // parent must skip the create rather than fail on it -- that is the empty-guard's whole job.
-    std::string directoryDiagnostics;
-    if (!artifactPath.parent_path().empty() &&
-        !NLS::Core::GetFileSystem().CreatePath(artifactPath.parent_path().string(), &directoryDiagnostics))
-        return false;
-
-    NLS::Render::MeshArtifactData artifact;
-    artifact.vertices = mesh.vertices;
-    artifact.indices = mesh.indices;
-    artifact.materialIndex = mesh.materialIndex;
-    const auto bytes = NLS::Render::SerializeMeshArtifact(artifact);
-    if (bytes.empty())
-        return false;
-
-    std::ofstream output(artifactPath, std::ios::binary | std::ios::trunc);
-    if (!output)
-        return false;
-
-    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return output.good();
-}
-
-bool GenerateBuiltinMeshArtifact(
-    const std::string& sourcePath,
-    const std::filesystem::path& artifactPath,
-    const EModelParserFlags parserFlags)
-{
-    std::vector<NLS::Render::ParsedMeshData> meshes;
-    std::vector<std::string> materials;
-    const auto extension = ToLower(std::filesystem::path(sourcePath).extension().string());
-    bool loaded = false;
-    if (extension == ".fbx")
-    {
-#if NLS_HAS_ASSIMP_FBX_IMPORTER
-        {
-            NLS::Render::AssimpParser parser;
-            loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
-        }
-#endif
-#if NLS_HAS_AUTODESK_FBX_SDK
-        if (!loaded)
-        {
-            NLS::Render::FbxSdkParser parser;
-            loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
-        }
-#endif
-    }
-    else
-    {
-        NLS::Render::AssimpParser parser;
-        loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
-    }
-    if (!loaded || meshes.size() != 1u)
-        return false;
-
-    return WriteMeshArtifact(artifactPath, meshes.front());
-}
-
 std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
 {
     std::string sourcePathAlias = path;
@@ -316,16 +202,6 @@ std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
         ":" + bundledArtifactPath.generic_string());
     if (NLS::Core::FilesystemQuery::IsRegularFile(realPath).value)
         return realPath;
-
-    if (!projectCachePath.empty())
-    {
-        const auto sourcePath = NLS::Core::MeshManager::ResolveResourcePath(sourcePathAlias);
-        if (NLS::Core::FilesystemQuery::IsRegularFile(sourcePath).value &&
-            GenerateBuiltinMeshArtifact(sourcePath, projectCachePath, GetModelMetadata(sourcePath)))
-        {
-            return projectCachePath.string();
-        }
-    }
 
     return {};
 }

@@ -12,7 +12,7 @@
 #include "Core/EditorTaskProgressService.h"
 #include "Debug/Logger.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
-#include "Rendering/Assets/SceneModelReader.h"
+#include "ModelImport/IModelParser.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
 #include "Core/Filesystem/FileSystemQuery.h"
 
@@ -104,15 +104,16 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
                     ? ca::ComputeSerializedFilePayloadHash(bytes)
                     : ca::BuildArtifactStorageFileName(bytes.data(),bytes.size()));
         if(!sourceMatches)return fail("The source model changed. Import its geometry before migrating distance field metadata.");
-        Render::ImportedScene scene;
-        const auto extension=sourcePath.extension().string();++result.legacySourceReads;
-        if(extension==".gltf" || extension==".glb")
-            scene=Render::ImportGltfSceneBytes(bytes,meta->id,sourcePath.stem().string(),Render::ReadSceneImportSettings(meta->settings));
-        else
-        {
-            std::vector<NLS::Render::ParsedMeshData> parsed;std::vector<std::string> materials,dependencies;std::string error;
-            if(!Render::ReadModelSource(sourcePath,*meta,NLS::Render::EModelParserFlags::TRIANGULATE,parsed,materials,dependencies,scene,error))return fail(error);
-        }
+        ++result.legacySourceReads;
+        const auto format = Render::ModelFormatForPath(sourcePath);
+        Render::ModelReadRequest requestData{sourcePath, meta->id, sourcePath.stem().string(), Render::ReadSceneImportSettings(meta->settings)};
+        requestData.purpose = Render::ModelReadPurpose::Metadata;
+        if (format == Render::SceneModelSourceFormat::Gltf)
+            requestData.bytes = bytes;
+        auto readResult = Render::ReadModelSource(requestData);
+        if (!readResult.document)
+            return fail(readResult.error);
+        auto& scene = readResult.document->scene;
         std::map<std::string,Render::MeshArtifactData> meshes;
         for(const auto& artifact:manifest->subAssets)if(artifact.artifactType==ca::ArtifactType::Mesh)
         {

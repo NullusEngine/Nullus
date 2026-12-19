@@ -1,3 +1,4 @@
+#include <ModelImport/IModelParser.h>
 #include <gtest/gtest.h>
 
 #include "Assets/AssetMeta.h"
@@ -533,7 +534,7 @@ NLS_LONG_RUNNING_TEST(AssetImporterFacadeIntegrationPerformanceTests, ModelImpor
       "lights": [{ "name": "KeyLight" }]
     })";
 
-    auto scene = ImportGltfSceneJson(
+    auto scene = ReadModelMetadata(
         gltf,
         MakeAssetId("33333333-3333-4333-8333-333333333333"),
         "RiggedHero",
@@ -1043,45 +1044,19 @@ NLS_LONG_RUNNING_TEST(AssetImporterFacadeIntegrationPerformanceTests, AssetPostp
     EXPECT_EQ(result.diagnostics[0].code, "late-post");
 }
 
-NLS_LONG_RUNNING_TEST(AssetImporterFacadeIntegrationPerformanceTests, ScriptedImporterRegistryCreatesArtifactsDependenciesAndDiagnostics)
+TEST(AssetImporterFacadeTests, InMemoryMetadataHonorsImportSettingsWithoutExternalBufferAccess)
 {
-    using namespace NLS::Core;
     using namespace NLS::Render;
-
-    SceneImporterRegistry registry;
-    registry.Register({"dialogue-scripted", 5u, {".dialogue"}});
-    registry.RegisterScripted({
-        "dialogue-scripted",
-        5u,
-        {".dialogue"},
-        [](const ScriptedSceneImportRequest& request)
-        {
-            ImportedScene scene;
-            scene.sourceAssetId = request.sourceAssetId;
-            scene.sceneKey = request.sceneKey;
-            scene.materials.push_back({"dialogue/material/default", "DialogueDefault"});
-            scene.diagnostics.push_back({"dialogue-imported", request.sourcePath.generic_string()});
-            scene.dependencies.push_back({AssetDependencyKind::RawPackageFile, "Packages/dialogue.schema", "v1"});
-            return scene;
-        }
-    });
-
-    const auto* importer = registry.FindImporterForPath("Assets/Dialogues/Intro.dialogue");
-    ASSERT_NE(importer, nullptr);
-    EXPECT_EQ(importer->importerId, "dialogue-scripted");
-
-    const auto scene = registry.ImportScripted({
-        "Assets/Dialogues/Intro.dialogue",
-        MakeAssetId("44444444-4444-4444-8444-444444444444"),
-        "IntroDialogue"
-    });
-
-    ASSERT_TRUE(scene.has_value());
-    EXPECT_EQ(scene->sceneKey, "IntroDialogue");
-    ASSERT_EQ(scene->materials.size(), 1u);
-    EXPECT_EQ(scene->materials[0].sourceKey, "dialogue/material/default");
-    ASSERT_EQ(scene->dependencies.size(), 1u);
-    EXPECT_EQ(scene->dependencies[0].value, "Packages/dialogue.schema");
-    ASSERT_EQ(scene->diagnostics.size(), 1u);
-    EXPECT_EQ(scene->diagnostics[0].code, "dialogue-imported");
+    SceneImportSettings settings;
+    settings.importMaterials = false;
+    auto result = ReadModelMetadata(R"({"asset":{"version":"2.0"},"buffers":[{"uri":"absent.bin","byteLength":4}],"materials":[{"name":"M"}],"nodes":[{"name":"Root"}]})",
+                                    MakeAssetId("44444444-4444-4444-8444-444444444444"),
+                                    "Document",
+                                    settings);
+    ASSERT_TRUE(result.diagnostics.empty());
+    EXPECT_TRUE(result.materials.empty());
+    ASSERT_EQ(result.nodes.size(), 1u);
+    EXPECT_EQ(result.nodes[0].name, "Root");
+    ASSERT_EQ(result.buffers.size(), 1u);
+    EXPECT_EQ(result.buffers[0].uri, "absent.bin");
 }

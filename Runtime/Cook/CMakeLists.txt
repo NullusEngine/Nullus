@@ -10,6 +10,7 @@ nls_add_runtime_target(
     NLS_Core
     NLS_Engine
     NLS_Render
+    NLS_ModelImport
     NLS_StaticMeshBuild
     NLS_MaterialCompiler
   )

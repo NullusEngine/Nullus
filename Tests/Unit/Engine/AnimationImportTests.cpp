@@ -207,6 +207,41 @@ TEST_F(AnimationFixture, ModelDocumentCacheRestoresIndependentGeometryAndAnimati
               warm.document->geometry.at(0).vertices.at(1).position[0] * 2);
 }
 
+TEST_F(AnimationFixture, ModelCacheEvictsColdIndicesWithoutRemovingSharedGeometry)
+{
+    using namespace NLS::Render;
+    const auto path = Gltf(true);
+    ModelReadRequest request{path, NLS::Core::AssetId::New()};
+    request.cacheDirectory = root / "Library" / "ModelCache";
+    request.sourceHash = NLS::Core::BuildArtifactStorageFileNameFromFile(path);
+    const auto cold = request.assetId;
+    ASSERT_TRUE(ReadModelSource(request).document);
+    const auto first = request.cacheDirectory / (cold.ToString() + ".model");
+    std::filesystem::last_write_time(first, std::filesystem::file_time_type::clock::now() - std::chrono::hours(2));
+    auto bytes = [](const auto& dir)
+    {
+        uint64_t total = 0;
+        for (const auto& item : std::filesystem::recursive_directory_iterator(dir))
+            if (item.is_regular_file() && item.path().extension() != ".lock")
+                total += item.file_size();
+        return total;
+    };
+    const auto one = bytes(request.cacheDirectory);
+    request.assetId = NLS::Core::AssetId::New();
+    request.cacheBudgetBytes = one + 64;
+    auto second = ReadModelSource(request);
+    ASSERT_TRUE(second.document) << second.error;
+    EXPECT_FALSE(std::filesystem::exists(first));
+    EXPECT_LE(bytes(request.cacheDirectory), request.cacheBudgetBytes);
+    EXPECT_TRUE(ReadModelSource(request).reusedDocument);
+    const auto chunk = std::filesystem::directory_iterator(request.cacheDirectory / "chunks")->path();
+    std::ofstream(chunk, std::ios::binary | std::ios::trunc) << "damaged";
+    auto repaired = ReadModelSource(request);
+    ASSERT_TRUE(repaired.document) << repaired.error;
+    EXPECT_FALSE(repaired.reusedDocument);
+    EXPECT_TRUE(ReadModelSource(request).reusedDocument);
+}
+
 TEST_F(AnimationFixture, ChangedModelBufferBeforePublicationKeepsPreviousMesh)
 {
     using namespace NLS;

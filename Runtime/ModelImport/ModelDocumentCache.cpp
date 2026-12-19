@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <type_traits>
+#include <unordered_set>
 
 namespace NLS::Render
 {
@@ -34,8 +35,9 @@ namespace
 using namespace Render;
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
-constexpr uint64_t kMaxDocumentBytes = uint64_t{2} << 30;
-constexpr uint32_t kCacheVersion = 3;
+constexpr uint64_t kMaxIndexBytes = 64ull << 20;
+constexpr size_t kChunkBytes = 4u << 20;
+constexpr uint32_t kCacheVersion = 4;
 static_assert(sizeof(Vertex) == 14 * sizeof(float) && std::is_trivially_copyable_v<Vertex>);
 
 bool Cancelled(const ModelReadRequest& request)
@@ -73,44 +75,133 @@ bool InputsMatch(const std::map<std::string, std::string>& inputs)
     return true;
 }
 
-// Keep bulk data out of the JSON tree. Every block is length-delimited and checked before allocation.
-template<typename T>
-void WriteBlock(std::ostream& file, const std::vector<T>& values)
+using HashList = std::vector<std::string>;
+
+bool ValidDigest(const std::string& name)
 {
-    static_assert(std::is_trivially_copyable_v<T>);
-    const uint64_t count = values.size();
-    file.write(reinterpret_cast<const char*>(&count), sizeof(count));
-    if (count)
-        file.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(count * sizeof(T)));
+    return name.size() == 64 && name.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 
-class Blocks
+std::string ReadBytes(const fs::path& path, uint64_t limit)
 {
-public:
-    explicit Blocks(std::ifstream& file, uint64_t remaining)
-        : m_file(file), m_remaining(remaining) {}
-    template<typename T>
-    void Read(std::vector<T>& values, uint64_t limit = kMaxDocumentBytes)
-    {
-        static_assert(std::is_trivially_copyable_v<T>);
-        uint64_t count = 0;
-        if (m_remaining < sizeof(count) || !m_file.read(reinterpret_cast<char*>(&count), sizeof(count)))
-            throw std::runtime_error("Missing model cache block");
-        m_remaining -= sizeof(count);
-        if (count > std::min(m_remaining, limit) / sizeof(T))
-            throw std::runtime_error("Invalid model cache range");
-        const auto length = count * sizeof(T);
-        values.resize(static_cast<size_t>(count));
-        if (length && !m_file.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(length)))
-            throw std::runtime_error("Truncated model cache block");
-        m_remaining -= length;
-    }
-    bool Complete() const { return m_remaining == 0; }
+    const auto size = fs::file_size(path);
+    if (!size || size > limit)
+        throw std::runtime_error("Invalid model cache entry length");
+    std::string bytes(static_cast<size_t>(size), '\0');
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(size)))
+        throw std::runtime_error("Truncated model cache entry");
+    return bytes;
+}
 
-private:
-    std::ifstream& m_file;
-    uint64_t m_remaining;
-};
+void Publish(const fs::path& path, std::string_view bytes)
+{
+    auto temporary = path;
+    temporary += "." + Guid::New().ToString() + ".tmp";
+    struct Cleanup
+    {
+        fs::path path;
+        ~Cleanup()
+        {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } cleanup{temporary};
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    Platform::ReplaceFileAtomically(temporary, path);
+}
+
+Json ReadIndex(const fs::path& path)
+{
+    const auto bytes = ReadBytes(path, kMaxIndexBytes + 64);
+    if (bytes.size() <= 64 || bytes.compare(0, 64, Core::BuildArtifactStorageFileName(reinterpret_cast<const uint8_t*>(bytes.data() + 64), bytes.size() - 64)) != 0)
+        throw std::runtime_error("Model cache index checksum mismatch");
+    return Json::from_cbor(bytes.begin() + 64, bytes.end());
+}
+
+std::string ReadChunk(const fs::path& dir, const std::string& hash)
+{
+    if (!ValidDigest(hash))
+        throw std::runtime_error("Invalid model cache chunk identity");
+    auto data = ReadBytes(dir / hash, kChunkBytes);
+    if (Core::BuildArtifactStorageFileName(reinterpret_cast<const uint8_t*>(data.data()), data.size()) != hash)
+        throw std::runtime_error("Invalid model cache chunk content");
+    return data;
+}
+
+// Eviction takes an exclusive lease after all readers and index publishers have left.
+void Trim(const ModelReadRequest& request)
+{
+    const auto& dir = request.cacheDirectory;
+    Platform::InterprocessFileLock lease(dir / "chunks.lock", true, std::chrono::milliseconds(0));
+    struct Index
+    {
+        fs::path path;
+        fs::file_time_type accessed;
+        uint64_t bytes;
+        HashList hashes;
+    };
+    std::vector<Index> indices;
+    std::map<std::string, uint64_t> chunks;
+    uint64_t total = 0;
+    for (const auto& item : fs::directory_iterator(dir / "chunks"))
+    {
+        const auto name = item.path().filename().string();
+        if (!item.is_regular_file() || !ValidDigest(name))
+            continue;
+        total += chunks.emplace(name, item.file_size()).first->second;
+    }
+    for (const auto& item : fs::directory_iterator(dir))
+    {
+        if (item.path().extension() != ".model" || !Guid::TryParse(item.path().stem().string()) || !item.is_regular_file())
+            continue;
+        indices.push_back({item.path(), item.last_write_time(), item.file_size(), {}});
+        total += indices.back().bytes;
+    }
+    if (total <= request.cacheBudgetBytes)
+        return;
+    std::map<std::string, size_t> references;
+    for (auto& index : indices)
+    {
+        Json root;
+        try
+        {
+            root = ReadIndex(index.path);
+        }
+        catch (const std::exception&)
+        {
+            if (fs::remove(index.path))
+                total -= index.bytes;
+            continue;
+        }
+        for (const auto& block : root.at("blocks"))
+            for (const auto& digest : block.at(1))
+            {
+                const auto hash = digest.get<std::string>();
+                ++references[hash];
+                index.hashes.push_back(hash);
+            }
+    }
+    for (const auto& [hash, bytes] : chunks)
+        if (!references.contains(hash) && fs::remove(dir / "chunks" / hash))
+            total -= bytes;
+    std::sort(indices.begin(), indices.end(), [](const Index& a, const Index& b)
+              { return std::tie(a.accessed, a.path) < std::tie(b.accessed, b.path); });
+    for (const auto& index : indices)
+    {
+        if (total <= request.cacheBudgetBytes || Cancelled(request))
+            break;
+        if (!fs::remove(index.path))
+            continue;
+        total -= index.bytes;
+        for (const auto& hash : index.hashes)
+            if (--references.at(hash) == 0 && chunks.contains(hash) && fs::remove(dir / "chunks" / hash))
+                total -= chunks.at(hash);
+    }
+}
 
 Json Metadata(const ModelReadResult& result, const std::string& key)
 {
@@ -124,18 +215,9 @@ Json Metadata(const ModelReadResult& result, const std::string& key)
 
 std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs::path& path, const std::string& key)
 {
-    std::error_code error;
-    const auto size = fs::file_size(path, error);
-    if (error || size > kMaxDocumentBytes || size <= 64)
+    if (!fs::is_regular_file(path))
         return {};
-    std::ifstream file(path, std::ios::binary);
-    std::string digest(64, '\0');
-    if (!file.read(digest.data(), 64))
-        return {};
-    Blocks blocks(file, size - 64);
-    std::vector<uint8_t> metadata;
-    blocks.Read(metadata, 64ull << 20);
-    const auto root = Json::from_cbor(metadata);
+    const auto root = ReadIndex(path);
     if (root.at("version") != kCacheVersion || root.at("key") != key)
         return {};
     ModelReadResult result;
@@ -163,12 +245,30 @@ std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs
     root.at("skinnedSections").get_to(scene.skinnedMeshSections);
     root.at("animations").get_to(scene.animations);
     root.at("morphs").get_to(scene.morphTargets);
-    std::string hashes = Core::BuildArtifactStorageFileName(metadata.data(), metadata.size());
+    const auto& blocks = root.at("blocks");
+    size_t cursor = 0;
     const auto read = [&](auto& values)
     {
-        blocks.Read(values);
-        const auto byteCount = values.size() * sizeof(typename std::decay_t<decltype(values)>::value_type);
-        hashes += Core::BuildArtifactStorageFileName(reinterpret_cast<const uint8_t*>(values.data()), byteCount);
+        using Element = typename std::decay_t<decltype(values)>::value_type;
+        static_assert(std::is_trivially_copyable_v<Element>);
+        const auto& block = blocks.at(cursor++);
+        const auto length = block.at(0).get<uint64_t>();
+        const auto& ids = block.at(1);
+        if (!ids.is_array() || length % sizeof(Element) || length / sizeof(Element) > values.max_size() || length / kChunkBytes + (length % kChunkBytes != 0) != ids.size())
+            throw std::runtime_error("Invalid model cache block");
+        size_t offset = 0;
+        for (const auto& id : ids)
+        {
+            if (Cancelled(request))
+                throw std::runtime_error("Cancelled model cache read");
+            const auto chunk = ReadChunk(request.cacheDirectory / "chunks", id.get<std::string>());
+            if (chunk.size() != std::min<uint64_t>(length - offset, kChunkBytes))
+                throw std::runtime_error("Invalid model cache block size");
+            if (offset == 0)
+                values.resize(static_cast<size_t>(length / sizeof(Element)));
+            std::memcpy(reinterpret_cast<uint8_t*>(values.data()) + offset, chunk.data(), chunk.size());
+            offset += chunk.size();
+        }
     };
     for (const auto& tuple : root.at("geometry"))
     {
@@ -188,7 +288,7 @@ std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs
     std::vector<uint8_t> animation;
     if (root.at("animated").get<bool>())
         read(animation);
-    if (!blocks.Complete() || digest != Core::BuildArtifactStorageFileName(hashes))
+    if (cursor != blocks.size())
         return {};
     if (!animation.empty())
     {
@@ -197,6 +297,8 @@ std::optional<ModelReadResult> Restore(const ModelReadRequest& request, const fs
             return {};
     }
     result.status = ModelReadStatus::Ready;
+    std::error_code ec;
+    fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
     result.reusedDocument = true;
     return result;
 }
@@ -206,30 +308,42 @@ void Save(const ModelReadRequest& request, const ModelReadResult& result, const 
     const auto& doc = *result.document;
     if (!doc.scene.dependencies.empty() || !doc.scene.objectIdentities.empty())
         return;
-    const auto metadata = Json::to_cbor(Metadata(result, key));
-    if (metadata.size() > (64ull << 20))
-        return;
-    const auto temporary = path.string() + "." + Guid::New().ToString() + ".tmp";
-    struct Cleanup
-    {
-        fs::path path;
-        ~Cleanup()
-        {
-            std::error_code ec;
-            fs::remove(path, ec);
-        }
-    } cleanup{temporary};
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file.exceptions(std::ios::badbit | std::ios::failbit);
-    file.write(std::string(64, '0').data(), 64);
-    std::string hashes;
+    auto root = Metadata(result, key);
+    auto& blocks = root["blocks"] = Json::array();
+    const auto dir = request.cacheDirectory / "chunks";
+    fs::create_directories(dir);
+    std::unordered_set<std::string> validated;
     const auto write = [&](const auto& values)
     {
-        WriteBlock(file, values);
-        const auto byteCount = values.size() * sizeof(typename std::decay_t<decltype(values)>::value_type);
-        hashes += Core::BuildArtifactStorageFileName(reinterpret_cast<const uint8_t*>(values.data()), byteCount);
+        using Element = typename std::decay_t<decltype(values)>::value_type;
+        static_assert(std::is_trivially_copyable_v<Element>);
+        const auto length = values.size() * sizeof(Element);
+        HashList ids;
+        for (size_t offset = 0; offset < length; offset += kChunkBytes)
+        {
+            if (Cancelled(request))
+                return;
+            const auto count = std::min(kChunkBytes, length - offset);
+            const auto* data = reinterpret_cast<const uint8_t*>(values.data()) + offset;
+            const auto& hash = ids.emplace_back(Core::BuildArtifactStorageFileName(data, count));
+            if (!validated.insert(hash).second)
+                continue;
+            if (fs::is_regular_file(dir / hash))
+            {
+                try
+                {
+                    ReadChunk(dir, hash);
+                    continue;
+                }
+                catch (const std::exception&)
+                {
+                    // Replace corrupt data even when a second index shares it.
+                }
+            }
+            Publish(dir / hash, {reinterpret_cast<const char*>(data), count});
+        }
+        blocks.push_back(Json::array({length, std::move(ids)}));
     };
-    write(metadata);
     for (const auto& mesh : doc.geometry)
     {
         if (Cancelled(request))
@@ -242,14 +356,14 @@ void Save(const ModelReadRequest& request, const ModelReadResult& result, const 
         write(texture.embeddedBytes);
     if (doc.scene.animationData)
         write(Animation::SerializeModel(*doc.scene.animationData));
-    if (static_cast<uint64_t>(file.tellp()) > kMaxDocumentBytes)
+    if (Cancelled(request))
         return;
-    file.seekp(0);
-    const auto digest = Core::BuildArtifactStorageFileName(hashes);
-    file.write(digest.data(), static_cast<std::streamsize>(digest.size()));
-    file.close();
-    if (!Cancelled(request))
-        Platform::ReplaceFileAtomically(temporary, path);
+    const auto metadata = Json::to_cbor(root);
+    if (metadata.size() > kMaxIndexBytes)
+        return;
+    auto bytes = Core::BuildArtifactStorageFileName(metadata.data(), metadata.size());
+    bytes.append(reinterpret_cast<const char*>(metadata.data()), metadata.size());
+    Publish(path, bytes);
 }
 } // namespace
 
@@ -268,6 +382,7 @@ Render::ModelReadResult ReadThroughCache(const Render::ModelReadRequest& request
     {
         fs::create_directories(request.cacheDirectory);
         lock = std::make_unique<Platform::InterprocessFileLock>(file.string() + ".lock");
+        Platform::InterprocessFileLock lease(request.cacheDirectory / "chunks.lock", false);
         if (auto current = Restore(request, file, key))
             return Cancelled(request) ? failCancelled() : std::move(*current);
     }
@@ -288,7 +403,11 @@ Render::ModelReadResult ReadThroughCache(const Render::ModelReadRequest& request
     {
         try
         {
-            Save(request, result, file, key);
+            {
+                Platform::InterprocessFileLock lease(request.cacheDirectory / "chunks.lock", false);
+                Save(request, result, file, key);
+            }
+            Trim(request);
         }
         catch (const std::exception& ex)
         {

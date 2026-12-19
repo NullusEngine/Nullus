@@ -37,6 +37,8 @@ struct ModelReadRequest
     std::filesystem::path cacheDirectory;
     std::string sourceHash;
     uint32_t importerVersion = 0;
+    /// Limit for shared CPU document indices and immutable data chunks in this project.
+    uint64_t cacheBudgetBytes = uint64_t{8} << 30;
 };
 
 /// @brief A single import attempt owns both hierarchy and primitive streams.

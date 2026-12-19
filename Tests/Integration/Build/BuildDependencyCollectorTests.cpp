@@ -9,7 +9,13 @@
 #include "Assets/ArtifactReader.h"
 #include "Assets/AudioWaveform.h"
 #include "Assets/ArtifactWriter.h"
+#include "Assets/ContentSource.h"
+#include "Engine/Assets/AudioClip.h"
+#include "Engine/Assets/ParticleSystemAsset.h"
 #include "Engine/Assets/RuntimeManifestSerialization.h"
+#include "Engine/Assets/SpriteAsset.h"
+#include "Engine/Serialize/PathNamePersistentManager.h"
+#include "Rendering/Assets/TextureArtifact.h"
 #include "Engine/Serialize/ObjectGraphArtifact.h"
 #include "VFXCompiler/VfxCompiler.h"
 #include "ECS/Core/World.h"
@@ -22,6 +28,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 namespace
@@ -259,8 +266,29 @@ protected:
         collection.manifest.targetPlatform = "win64";
     }
 
+    NLS::Core::ResourceLifetimeRegistry lifetime;
+    NLS::Engine::RuntimeAssetDatabase player;
+    NLS::Tests::ScopedServiceOverride<NLS::Core::ResourceLifetimeRegistry> leases{lifetime};
+    NLS::Tests::ScopedServiceOverride<NLS::Engine::RuntimeAssetDatabase> active{player};
+    std::shared_ptr<NLS::Core::DirectoryContentSource> content;
+
+    void MountPlayer()
+    {
+        using namespace NLS;
+        std::string error;
+        auto manifest = Engine::DeserializeRuntimeAssetManifest(Engine::SerializeRuntimeAssetManifest(collection.manifest), &error);
+        ASSERT_TRUE(manifest) << error;
+        player = Engine::RuntimeAssetDatabase(std::move(*manifest));
+        ASSERT_NE(player.PlayerFiles(), nullptr);
+        std::filesystem::remove_all(root / "Library");
+        content = std::make_shared<Core::DirectoryContentSource>(root / "Player");
+        Core::ContentSourceTable::Get().Mount((root / "Player").generic_string(), content);
+    }
+
     void TearDown() override
     {
+        if (content)
+            NLS::Core::ContentSourceTable::Get().Unmount(root / "Player", content.get());
         std::error_code error;
         std::filesystem::remove_all(root, error);
     }
@@ -313,13 +341,16 @@ protected:
 TEST_F(PlayerTransferTests, AudioTransferPreservesTheEncodedStreamAndRemovesEditorPeaks)
 {
     using namespace NLS;
-    const std::vector<uint8_t> encoded{82, 73, 70, 70, 0, 255, 3};
-    const float samples[]{0.75f, -0.5f};
-    const auto waveform = Core::BuildAudioWaveform(samples, 1);
+    std::ifstream input(std::filesystem::path(NLS_ROOT_DIR) / "Tests/Fixtures/PlayAudio/tone.wav", std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<uint8_t> encoded((std::istreambuf_iterator<char>(input)), {});
+    std::string error;
+    const auto source = Engine::DecodeAudio(encoded, error);
+    ASSERT_TRUE(source) << error;
+    const auto waveform = Core::BuildAudioWaveform(source->samples, source->channels);
     ASSERT_TRUE(waveform);
     const auto clip = Add(ArtifactType::Audio, "Assets/Clip.wav", encoded, "base", Core::AssetId::New(), {}, &*waveform);
     collection.manifest.roots = {clip.Reference()};
-    std::string error;
     ASSERT_TRUE(BuildDependencyCollector::SerializeForPlayer(collection, root / "Player", error)) << error;
     ASSERT_EQ(collection.manifest.entries.size(), 1u);
     const auto& entry = collection.manifest.entries.front();
@@ -333,6 +364,71 @@ TEST_F(PlayerTransferTests, AudioTransferPreservesTheEncodedStreamAndRemovesEdit
     EXPECT_EQ(file->metadata.objects.front().localIdentifierInFile, 1);
     EXPECT_EQ(file->metadata.types.size(), 1u);
     EXPECT_EQ(Core::EncodedAudioBytes(*file).size(), encoded.size());
+
+    ASSERT_NO_FATAL_FAILURE(MountPlayer());
+    Engine::AssetLoadError failure;
+    const auto audio = player.PlayerFiles()->Load<Engine::AudioClip>(entry.Reference(), "clip", failure);
+    ASSERT_TRUE(audio) << failure.message;
+    const auto& pcm = audio->GetPcm();
+    ASSERT_TRUE(pcm);
+    EXPECT_EQ(pcm->channels, 1u);
+    EXPECT_EQ(pcm->sampleRate, 48000u);
+    EXPECT_EQ(pcm->FrameCount(), 4800u);
+    EXPECT_EQ(pcm->samples, source->samples);
+}
+
+TEST_F(PlayerTransferTests, SpriteRetainsItsTextureDependencyAndTrimmedGeometry)
+{
+    using namespace NLS;
+    Render::TextureArtifactData image;
+    image.width = image.height = 8;
+    image.format = Render::TextureFormat::RGBA8;
+    auto& mip = image.mips.emplace_back();
+    mip.width = mip.height = 8;
+    mip.rowPitch = 32;
+    mip.slicePitch = 256;
+    mip.pixels.resize(mip.slicePitch, 255);
+    const auto texture = Add(ArtifactType::Texture, "Assets/Atlas.png", Render::SerializeTextureArtifact(image), "base");
+    Core::SpriteArtifact sprite;
+    sprite.id = Guid::New().ToString();
+    sprite.name = "Icon";
+    sprite.textureAssetId = texture.assetId;
+    sprite.textureSubAssetKey = texture.subAssetKey;
+    sprite.sourceWidth = image.width;
+    sprite.sourceHeight = image.height;
+    sprite.x = 2;
+    sprite.y = 1;
+    sprite.width = 5;
+    sprite.height = 6;
+    sprite.pivot = {0.25f, 0.75f};
+    sprite.trim = Core::SpritePixelRect{1, 1, 3, 4};
+    const auto icon = Add(ArtifactType::Sprite, texture.sourcePath, Core::SerializeSpriteArtifact(sprite), "base", texture.assetId, sprite.SubAssetKey());
+    collection.manifest.roots = {icon.Reference()};
+    std::string error;
+    ASSERT_TRUE(BuildDependencyCollector::SerializeForPlayer(collection, root / "Player", error)) << error;
+    ASSERT_NO_FATAL_FAILURE(MountPlayer());
+    const auto& manifest = player.GetManifest();
+    ASSERT_EQ(manifest.entries.size(), 2u);
+    ASSERT_EQ(manifest.roots.size(), 1u);
+    const auto* entry = player.Resolve(manifest.roots.front());
+    ASSERT_TRUE(entry);
+    ASSERT_EQ(entry->dependencies.size(), 1u);
+    const auto* atlas = player.Resolve(entry->dependencies.front());
+    ASSERT_TRUE(atlas);
+    EXPECT_EQ(atlas->artifactType, ArtifactType::Texture);
+    EXPECT_TRUE(atlas->primary);
+    Engine::AssetLoadError failure;
+    const auto asset = player.PlayerFiles()->Load<Engine::SpriteAsset>(entry->Reference(), "icon", failure);
+    ASSERT_TRUE(asset) << failure.message;
+    const auto& loaded = asset->Capture();
+    ASSERT_TRUE(loaded);
+    EXPECT_FALSE(loaded->textureAssetId.IsValid());
+    EXPECT_EQ(loaded->textureFile, atlas->filePath);
+    EXPECT_EQ(loaded->textureSubAssetKey, texture.subAssetKey);
+    EXPECT_EQ(loaded->SubAssetKey(), sprite.SubAssetKey());
+    EXPECT_EQ(loaded->trim, sprite.trim);
+    EXPECT_EQ(loaded->UvRect(), sprite.UvRect());
+    EXPECT_EQ(loaded->LocalRect(), sprite.LocalRect());
 }
 
 TEST_F(PlayerTransferTests, MeshAndMaterialFromOneSourceKeepTheirSubAssetAndPackagedHash)
@@ -494,17 +590,15 @@ TEST_F(PlayerTransferTests, PlayerTransferFindsGraphEdgesAndDeduplicatesOpaqueCo
     EXPECT_EQ(Engine::SerializeRuntimeAssetManifest(repeated.manifest), serialized);
     EXPECT_EQ(serialized.find(unused.sourcePath), std::string::npos);
     EXPECT_EQ(serialized.find(texture.assetId.ToString()), std::string::npos);
-    auto restored = Engine::DeserializeRuntimeAssetManifest(serialized, &error);
-    ASSERT_TRUE(restored) << error;
-    const Engine::RuntimeAssetDatabase database(std::move(*restored));
-    const auto* level = database.Resolve(manifest.roots.front());
+    ASSERT_NO_FATAL_FAILURE(MountPlayer());
+    const auto* level = player.Resolve(manifest.roots.front());
     ASSERT_TRUE(level);
     ASSERT_EQ(level->dependencies.size(), 1u);
-    const auto* image = database.Resolve(level->dependencies.front());
+    const auto* image = player.Resolve(level->dependencies.front());
     ASSERT_TRUE(image);
     EXPECT_EQ(image->sourcePath, texture.sourcePath);
     ASSERT_EQ(manifest.preloadData.size(), 2u);
-    const auto* effect = database.Resolve(manifest.roots.back());
+    const auto* effect = player.Resolve(manifest.roots.back());
     ASSERT_NE(effect, nullptr);
     EXPECT_EQ(effect->dependencies, level->dependencies);
     Core::ArtifactReadOptions vfxOptions;
@@ -515,18 +609,23 @@ TEST_F(PlayerTransferTests, PlayerTransferFindsGraphEdgesAndDeduplicatesOpaqueCo
     const std::string playerProgram(vfxFile->payload.begin(), vfxFile->payload.end());
     EXPECT_EQ(playerProgram.find(texture.assetId.ToString()), std::string::npos);
     EXPECT_EQ(playerProgram.find(unused.assetId.ToString()), std::string::npos);
-    VFX::CompiledSystem loaded;
-    ASSERT_TRUE(VFX::DeserializeCompiledSystem(playerProgram, loaded, error)) << error;
-    ASSERT_TRUE(loaded.packaged);
-    EXPECT_EQ(loaded.asset.emitters.front().sprite.texture.filePath, image->filePath);
-    EXPECT_EQ(loaded.asset.emitters.front().sprite.texture.localId, image->localIdentifierInFile);
-    EXPECT_TRUE(loaded.asset.emitters.front().ribbon.texture.Empty());
+    Engine::AssetLoadError failure;
+    const auto particles = player.PlayerFiles()->Load<Engine::ParticleSystemAsset>(effect->Reference(), "sparks", failure);
+    ASSERT_TRUE(particles) << failure.message;
+    const auto& loaded = particles->Program();
+    ASSERT_TRUE(loaded && loaded->packaged);
+    ASSERT_FALSE(loaded->asset.emitters.empty());
+    const auto& emitter = loaded->asset.emitters.front();
+    EXPECT_TRUE(emitter.sprite.texture.guid.empty());
+    EXPECT_EQ(emitter.sprite.texture.filePath, image->filePath);
+    EXPECT_EQ(emitter.sprite.texture.localId, image->localIdentifierInFile);
+    EXPECT_TRUE(emitter.ribbon.texture.Empty());
     ASSERT_EQ(manifest.preloadData.front().objects.size(), 2u);
     EXPECT_EQ(manifest.preloadData.front().objects.front(), image->Reference());
     EXPECT_EQ(manifest.preloadData.front().objects.back(), level->Reference());
     ASSERT_EQ(manifest.assetPacks.size(), 1u);
     ASSERT_EQ(manifest.assetPacks.front().entries.size(), 1u);
-    const auto* other = database.Resolve(manifest.assetPacks.front().entries.front().reference);
+    const auto* other = player.Resolve(manifest.assetPacks.front().entries.front().reference);
     ASSERT_TRUE(other);
     EXPECT_NE(other->filePath, image->filePath);
     EXPECT_EQ(other->artifactPath, image->artifactPath);
@@ -549,7 +648,7 @@ TEST_F(PlayerTransferTests, PlayerTransferFindsGraphEdgesAndDeduplicatesOpaqueCo
     EXPECT_EQ(sceneGraph->objects.front().localIdentifierInFile, 1);
     const auto& reference = sceneGraph->objects.front().properties.front().value.GetObjectReference();
     EXPECT_FALSE(reference.guid.IsValid());
-    EXPECT_EQ(database.ResolveObject(reference), image);
+    EXPECT_EQ(player.ResolveObject(reference), image);
     options.expectedType = ArtifactType::Texture;
     const auto data = Core::ReadArtifactFileChunked(root / "Player" / image->artifactPath, options, &error, image->contentHash);
     ASSERT_TRUE(data) << error;

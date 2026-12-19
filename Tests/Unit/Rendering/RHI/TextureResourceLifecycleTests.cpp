@@ -785,6 +785,48 @@ TEST(TextureResourceLifecycleTests, TextureMipRangeChecksSelectedBytesIndependen
     EXPECT_FALSE(LoadTextureArtifact(file.path));
 }
 
+TEST(TextureResourceLifecycleTests, PreviewMipChainRebasesOnlyTheSelectedLevels)
+{
+    using namespace NLS::Render;
+    TextureMipFile file;
+    auto bytes = SerializeTextureArtifact(file.texture);
+    const auto header = NLS::Core::ReadSerializedFileHeader(bytes, bytes.size());
+    ASSERT_TRUE(header);
+    const auto container = NLS::Core::ReadSerializedFile(bytes, NLS::Core::ArtifactType::Texture, 4);
+    ASSERT_TRUE(container);
+    const auto* base = container->metadata.FindObject(-1);
+    ASSERT_NE(base, nullptr);
+    bytes.at(header->payloadOffset + base->byteStart) ^= 1;
+    WriteBytes(file.path, bytes);
+
+    const auto chain = LoadTextureArtifactForSize(file.path, 5, TextureMipSelection::FitMipChain);
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->width, 4u);
+    EXPECT_EQ(chain->height, 2u);
+    ASSERT_EQ(chain->mips.size(), 2u);
+    ASSERT_EQ(chain->subresources.size(), 2u);
+    for (size_t i = 0; i < chain->mips.size(); ++i)
+    {
+        EXPECT_EQ(chain->mips[i].level, i);
+        EXPECT_EQ(chain->mips[i].pixels, file.texture.mips[i + 1].pixels);
+        EXPECT_EQ(chain->subresources[i].level, i);
+        EXPECT_EQ(chain->subresources[i].dataOffset, i == 0 ? 0u : 32u);
+    }
+    EXPECT_FALSE(LoadTextureArtifactForSize(file.path, 8, TextureMipSelection::FitMipChain));
+}
+
+TEST(TextureResourceLifecycleTests, PreviewMipChainRejectsCorruptSmallerLevels)
+{
+    using namespace NLS::Render;
+    TextureMipFile file;
+    auto bytes = SerializeTextureArtifact(file.texture);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= 1;
+    WriteBytes(file.path, bytes);
+    EXPECT_TRUE(LoadTextureArtifactForSize(file.path, 4, TextureMipSelection::Fit));
+    EXPECT_FALSE(LoadTextureArtifactForSize(file.path, 4, TextureMipSelection::FitMipChain));
+}
+
 TEST(TextureResourceLifecycleTests, TextureMipRangeValidatesDirectoryAndObjectExtents)
 {
     using namespace NLS::Render;
@@ -847,6 +889,10 @@ TEST(TextureResourceLifecycleTests, SingleObjectTextureVerifiesEntirePayloadBefo
     ASSERT_EQ(mip->mips.size(), 1u);
     EXPECT_EQ(mip->mips.front().PixelSize(), 32u);
     EXPECT_EQ(mip->mips.front().PixelData()[0], 73u);
+    const auto chain = LoadTextureArtifactForSize(file.path, 4, TextureMipSelection::FitMipChain);
+    ASSERT_TRUE(chain);
+    ASSERT_EQ(chain->mips.size(), 2u);
+    EXPECT_EQ(chain->mips[1].PixelData()[0], 115u);
     bytes.back() ^= 1;
     WriteBytes(file.path, bytes);
     EXPECT_FALSE(LoadTextureArtifactForSize(file.path, 4, TextureMipSelection::Fit));

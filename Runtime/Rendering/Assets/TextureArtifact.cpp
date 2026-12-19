@@ -1232,7 +1232,7 @@ std::optional<TextureArtifactData> LoadTextureArtifactForSize(
     {
         const auto& mip = texture->mips[i];
         const auto extent = (std::max)(mip.width, mip.height);
-        if (selection == TextureMipSelection::Fit && extent <= dimension)
+        if (selection != TextureMipSelection::Cover && extent <= dimension)
         {
             selected = i;
             break;
@@ -1241,32 +1241,43 @@ std::optional<TextureArtifactData> LoadTextureArtifactForSize(
             selected = i;
     }
 
-    auto mip = std::move(texture->mips[selected]);
-    if (indexed)
+    if (texture->mips.empty() || texture->subresources.size() != texture->mips.size())
+        return std::nullopt;
+    const auto& first = texture->mips[selected];
+    texture->width = first.width;
+    texture->height = first.height;
+    const bool keepChain = selection == TextureMipSelection::FitMipChain && (std::max)(first.width, first.height) <= dimension;
+    const size_t count = keepChain ? texture->mips.size() - selected : 1u;
+    texture->mips.erase(texture->mips.begin(), texture->mips.begin() + selected);
+    texture->subresources.erase(texture->subresources.begin(), texture->subresources.begin() + selected);
+    texture->mips.resize(count);
+    texture->subresources.resize(count);
+
+    uint64_t offset = 0u;
+    for (size_t i = 0u; i < count; ++i)
     {
         if (cancelled())
             return std::nullopt;
-        const auto begin = std::chrono::steady_clock::now();
-        auto bytes = stream.ReadObject(*prefix, -1 - static_cast<int64_t>(selected), mip.slicePitch, cancellationFlag);
-        if (!bytes || cancelled() || bytes->size() != mip.slicePitch)
-            return std::nullopt;
-        RecordTextureArtifactTelemetry(Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
-                                       begin,
-                                       std::chrono::steady_clock::now(),
-                                       bytes->size(),
-                                       path);
-        mip.pixels = std::move(*bytes);
+        auto& mip = texture->mips[i];
+        if (indexed)
+        {
+            const auto begin = std::chrono::steady_clock::now();
+            auto bytes = stream.ReadObject(*prefix, -1 - static_cast<int64_t>(selected + i), mip.slicePitch, cancellationFlag);
+            if (!bytes || cancelled() || bytes->size() != mip.slicePitch)
+                return std::nullopt;
+            RecordTextureArtifactTelemetry(Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
+                                           begin,
+                                           std::chrono::steady_clock::now(),
+                                           bytes->size(),
+                                           path);
+            mip.pixels = std::move(*bytes);
+        }
+        auto& range = texture->subresources[i];
+        mip.level = static_cast<uint32_t>(i);
+        range.level = mip.level;
+        range.dataOffset = offset;
+        offset += range.dataSize;
     }
-
-    auto range = texture->subresources[selected];
-    range.level = 0u;
-    range.dataOffset = 0u;
-    mip.level = 0u;
-    texture->width = mip.width;
-    texture->height = mip.height;
-    texture->mips.clear();
-    texture->mips.push_back(std::move(mip));
-    texture->subresources.assign(1u, range);
     return texture;
 }
 

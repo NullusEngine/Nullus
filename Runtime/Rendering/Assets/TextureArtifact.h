@@ -131,18 +131,19 @@ NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifact(const std:
 NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifact(
     const std::filesystem::path& path,
     const std::atomic_bool* cancellationFlag);
-/// @brief Selects a stored mip by its longer edge.
+/// @brief Selects a stored mip or mip chain by its longer edge.
 enum class TextureMipSelection
 {
     Cover,
-    Fit
+    Fit,
+    FitMipChain
 };
 
 /**
- * @brief Reads one verified 2D mip as a standalone texture. Cubemaps retain all faces and levels.
+ * @brief Reads verified 2D mip levels as a standalone texture. Cubemaps retain all faces and levels.
  * @param path Native texture artifact.
  * @param dimension Target length of the longer edge in pixels.
- * @param selection Cover selects the smallest sufficient mip. Fit selects the largest mip within the limit.
+ * @param selection Cover selects the smallest sufficient mip. Fit selects the largest mip within the limit. FitMipChain also retains its smaller levels.
  * @param cancellationFlag Optional cancellation signal owned by the caller.
  * @return The selected texture, or no value for invalid, unavailable or cancelled input.
  * @note If no mip satisfies the constraint, the base level is returned for the caller to resize.

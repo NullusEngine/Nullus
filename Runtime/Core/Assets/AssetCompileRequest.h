@@ -8,6 +8,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -69,6 +70,8 @@ struct CookOptions
     uint32_t maxTextureSize = 0u;
     // Optional case-insensitive substring filter for targeted bake runs.
     std::string pathFilter;
+    /// A worker supplies an empty token for discovery or the exact revision to resume.
+    std::optional<std::string> modelContinuation;
     std::atomic_bool* cancel = nullptr;
     std::function<void(const std::string& assetPath, size_t completed, size_t total)> progress;
     std::function<void(const std::filesystem::path&, CookAssetStage)> assetProgress;
@@ -120,10 +123,18 @@ struct AssetCompileRequest
     const ArtifactManifest* incrementalBase = nullptr;
 };
 
+/// @brief Unpublished model inputs needed before artifact construction can proceed.
+struct CookDependencyPlan
+{
+    std::string revision;
+    std::vector<AssetId> sources;
+};
+
 /// @brief Payloads, references and dependencies produced by a source compiler.
 struct CanonicalAssetResult
 {
     bool incrementalModel = false;
+    CookDependencyPlan pending;
     std::string error;
     std::string primarySubAssetKey;
     std::vector<std::string> removedSubAssets;

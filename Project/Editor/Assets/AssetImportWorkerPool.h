@@ -34,6 +34,7 @@ struct AssetImportWorkerRequest
     uint32_t targetMaxTextureSize = 0u;
     uint32_t maxTextureSize = 0u;
     bool force = false;
+    std::string modelContinuation;
 };
 
 /// @brief Cook diagnostic forwarded by an isolated worker.
@@ -52,6 +53,7 @@ struct AssetImportWorkerResult
     enum class Status
     {
         Succeeded,
+        Dependencies,
         Failed,
         Crashed,
         Cancelled,
@@ -63,6 +65,8 @@ struct AssetImportWorkerResult
     size_t failed = 0u;
     std::string sourceContentHash;
     std::string metaContentHash;
+    std::string revision;
+    std::vector<Core::AssetId> requiredSources;
     std::vector<NLS::Core::ArtifactManifest> manifests;
     std::vector<AssetImportWorkerDiagnostic> diagnostics;
     std::string error;

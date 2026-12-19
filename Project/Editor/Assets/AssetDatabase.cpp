@@ -6,6 +6,7 @@
 #include "Core/Filesystem/FileSystem.h"
 #include <Engine/Assets/PhysicsAssetCompiler.h>
 #include "Assets/AssetPipelineVersions.h"
+#include "Assets/AssetReference.h"
 #include "Assets/AssetResolver.h"
 #include "Assets/EditorAssetResolver.h"
 #include "Assets/AssetImportManager.h"
@@ -3683,6 +3684,19 @@ bool TryCookViaWorker(State& dbState, const NLS::Cook::CookOptions& options, con
     request.targetMaxTextureSize = options.target.maxTextureSize;
     request.maxTextureSize = options.maxTextureSize;
     request.force = options.force;
+    request.modelContinuation = summary.pending.revision;
+    for (const auto& id : summary.pending.sources)
+    {
+        const auto platform = NLS::Core::ResolveArtifactTargetPlatform(NLS::Core::AssetType::Texture, options.target.artifactPlatform);
+        auto prepared = workingDatabase.BuildManifestForSource(id, platform);
+        if (!prepared || !prepared->FindPrimaryArtifact())
+        {
+            summary.AddDiagnostic(NLS::Cook::CookSeverity::Error, "model-dependency-not-ready", "No prepared artifact for " + id.ToString(), absolutePath.generic_string());
+            ++summary.failed;
+            return true;
+        }
+        request.pendingManifests.push_back(std::move(*prepared));
+    }
 
     std::optional<ImportCancellationTokenHandle> cancelToken;
     const std::atomic_bool* cancelFlag = nullptr;
@@ -3716,6 +3730,12 @@ bool TryCookViaWorker(State& dbState, const NLS::Cook::CookOptions& options, con
 
     summary = {};
     summary.total = 1u;
+    if (workerResult.status == AssetImportWorkerResult::Status::Dependencies)
+    {
+        summary.pending.revision = workerResult.revision;
+        summary.pending.sources = workerResult.requiredSources;
+        return true;
+    }
     summary.cooked = workerResult.cooked;
     summary.skipped = workerResult.skipped;
     summary.failed = workerResult.failed;
@@ -3889,27 +3909,10 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
     const bool handledByWorker = isolated && TryCookViaWorker(dbState, options, absolutePath, *meta, workingDatabase, progressTracker, job, summary);
     if (!handledByWorker)
         summary = NLS::Cook::AssetCompiler::CookAsset(options, absolutePath, *meta, workingDatabase, !syntheticMeta);
-    if (summary.Succeeded() && !cancelled() && !summary.assets.empty() && !summary.assets.front().subAssetKey.empty())
+    if ((!summary.pending.sources.empty() || (summary.Succeeded() && !summary.assets.empty() && !summary.assets.front().subAssetKey.empty())) && !cancelled())
     {
         std::vector<std::pair<std::filesystem::path, NLS::Cook::CookAssetOutcome>> publicationInputs;
         std::vector<NLS::Cook::CookOptions> publicationOptions;
-        publicationInputs.emplace_back(absolutePath, summary.assets.front());
-        publicationOptions.push_back(options);
-        if (summary.skipped != 0u && !workingDatabase.IsSnapshotCurrent(options.artifactDatabasePath))
-        {
-            AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "assetdatabase-artifactdb-conflict", options.artifactDatabasePath, "ArtifactDB changed while the cached import was checked; retry the import.");
-            return false;
-        }
-        manifest = workingDatabase.BuildManifestForSource(meta->id, options.target.artifactPlatform);
-        if (!manifest || !manifest->FindPrimaryArtifact())
-            return false;
-
-        // Cook the complete hard dependency closure in this same ArtifactDB
-        // transaction. This keeps Editor import and headless Cook on the
-        // same dependency semantics and makes a one-file refresh publish a
-        // usable parent/child set. The closure is discovered from the
-        // canonical manifest emitted by the compiler, so no asset type gets
-        // a material-specific source-reading side path.
         std::unordered_set<NLS::Core::AssetId> cookedDependencies;
         std::function<bool(const NLS::Core::ArtifactManifest&)> cookDependencies;
         cookDependencies = [&](const NLS::Core::ArtifactManifest& dependencyManifest)
@@ -3919,8 +3922,9 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
                 if (!IsDependencyKindAssetReference(dependency.kind))
                     continue;
                 const auto dependencyId = ParseAssetId(dependency.value);
-                if (!dependencyId.IsValid() || !cookedDependencies.insert(dependencyId).second)
+                if (!dependencyId.IsValid() || (cookedDependencies.contains(dependencyId) && !dependencyStack.contains(dependencyId)))
                     continue;
+                cookedDependencies.insert(dependencyId);
                 if (!dependencyStack.insert(dependencyId).second)
                 {
                     AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "assetdatabase-dependency-cycle", absolutePath, "Asset import dependency cycle detected at " + dependencyId.ToString());
@@ -3983,6 +3987,14 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
                     dependencyOptions = options;
                     dependencyOptions.force = false;
                 }
+                // A dependency in a mounted library must share the parent transaction's
+                // content root so its portable artifact path resolves inside the worker.
+                if (!summary.pending.sources.empty() && dependencyOptions.artifactDatabasePath != options.artifactDatabasePath)
+                {
+                    dependencyOptions.artifactRoot = options.artifactRoot;
+                    dependencyOptions.stagingRoot = options.stagingRoot;
+                    dependencyOptions.artifactDatabasePath = options.artifactDatabasePath;
+                }
                 if (options.force)
                 {
                     const auto cached = workingDatabase.BuildManifestForSource(
@@ -4024,6 +4036,39 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
             }
             return true;
         };
+        if (!summary.pending.sources.empty())
+        {
+            NLS::Core::ArtifactManifest inputs;
+            for (const auto& id : summary.pending.sources)
+                NLS::Core::AddAssetReferenceDependency(inputs.dependencies, id, "texture:main");
+            if (!cookDependencies(inputs) || cancelled())
+                return false;
+
+            auto dependencies = std::move(summary);
+            summary = {};
+            summary.pending = std::move(dependencies.pending);
+            if (!TryCookViaWorker(dbState, options, absolutePath, *meta, workingDatabase, progressTracker, job, summary) || !summary.Succeeded() || summary.assets.empty() || cancelled())
+            {
+                for (const auto& diagnostic : summary.diagnostics)
+                    AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, diagnostic.code, absolutePath, diagnostic.message);
+                return false;
+            }
+            summary.cooked += dependencies.cooked;
+            summary.skipped += dependencies.skipped;
+            summary.diagnostics.insert(summary.diagnostics.end(), dependencies.diagnostics.begin(), dependencies.diagnostics.end());
+            summary.assets.insert(summary.assets.end(), dependencies.assets.begin(), dependencies.assets.end());
+        }
+        publicationInputs.insert(publicationInputs.begin(), {absolutePath, summary.assets.front()});
+        publicationOptions.insert(publicationOptions.begin(), options);
+        if (summary.assets.front().skipped && !workingDatabase.IsSnapshotCurrent(options.artifactDatabasePath))
+        {
+            AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "assetdatabase-artifactdb-conflict", options.artifactDatabasePath, "ArtifactDB changed while the cached import was checked; retry the import.");
+            return false;
+        }
+        manifest = workingDatabase.BuildManifestForSource(meta->id, options.target.artifactPlatform);
+        if (!manifest || !manifest->FindPrimaryArtifact())
+            return false;
+
         if (!cookDependencies(*manifest))
             return false;
 
@@ -4033,6 +4078,11 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
         // against the updated snapshot so publication validates.
         if (!NLS::Cook::AssetCompiler::AreArtifactBuildInputsCurrent(*manifest, workingDatabase))
         {
+            if (meta->assetType == NLS::Core::AssetType::ModelScene && handledByWorker)
+            {
+                AddDiagnostic(dbState, NLS::Core::AssetDiagnosticSeverity::Error, "model-dependency-changed", absolutePath, "Model dependencies changed before publication. Retry import.");
+                return false;
+            }
             auto recookSummary = NLS::Cook::AssetCompiler::CookAsset(
                 options, absolutePath, *meta, workingDatabase, !syntheticMeta);
             if (!recookSummary.Succeeded() || recookSummary.assets.empty())

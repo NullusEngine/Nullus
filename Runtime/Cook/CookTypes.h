@@ -41,7 +41,9 @@ struct NLS_COOK_API CookSummary
     std::vector<CookDiagnostic> diagnostics;
     std::vector<CookAssetOutcome> assets;
 
-    bool Succeeded() const { return failed == 0u; }
+    Core::CookDependencyPlan pending;
+
+    bool Succeeded() const { return failed == 0u && pending.sources.empty(); }
     size_t ErrorCount() const;
     size_t WarningCount() const;
     void AddDiagnostic(CookSeverity severity, std::string code, std::string message, std::string path = {});

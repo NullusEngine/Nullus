@@ -34,6 +34,7 @@ NLS_COOK_API bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot,
 
 struct ModelCookOutput
 {
+    Core::CookDependencyPlan pending;
     std::vector<NLS::Core::ArtifactPayload> payloads;
     std::vector<NLS::Core::AssetDependencyRecord> dependencies;
     std::vector<CookDiagnostic> diagnostics;

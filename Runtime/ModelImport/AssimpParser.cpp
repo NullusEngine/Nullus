@@ -1,5 +1,6 @@
 #include <assimp/Importer.hpp>
 #include <assimp/DefaultIOSystem.h>
+#include <assimp/MemoryIOWrapper.h>
 #include <assimp/config.h>
 #include <assimp/scene.h>
 #include <assimp/matrix4x4.h>
@@ -117,6 +118,29 @@ public:
         if (stream && mode && mode[0] == 'r')
         {
             const auto file = std::filesystem::absolute(openedFile).lexically_normal();
+            if (file == m_source && ModelFormatForPath(file) == SceneModelSourceFormat::Obj)
+            {
+                // Assimp dispatches OBJ directives by the first byte of the line.
+                const auto size = stream->FileSize();
+                auto bytes = std::make_unique<uint8_t[]>(size);
+                const auto count = stream->Read(bytes.get(), 1, size);
+                m_default.Close(stream);
+                if (count != size)
+                    return nullptr;
+                size_t used = 0;
+                bool leading = true;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const auto ch = bytes[i];
+                    if (leading && (ch == ' ' || ch == '\t'))
+                        continue;
+                    bytes[used++] = ch;
+                    leading = ch == '\n' || ch == '\r';
+                }
+                if (!used)
+                    return nullptr;
+                return new Assimp::MemoryIOStream(bytes.release(), used, true);
+            }
             const auto value = file.generic_string();
             if (file != m_source && !m_inputs.contains(value))
                 m_inputs.emplace(value, Core::BuildArtifactStorageFileNameFromFile(file));

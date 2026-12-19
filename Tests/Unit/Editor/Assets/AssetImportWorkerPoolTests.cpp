@@ -80,6 +80,61 @@ TEST(AssetImportWorkerPoolTests, ManifestRowsRetainObjectIdentitiesAndRejectMixe
     EXPECT_FALSE(DecodeArtifactManifestRows(rows));
 }
 
+TEST(AssetImportWorkerPoolTests, ModelDiscoveryPublishesNothingAndRejectsAnObsoleteContinuation)
+{
+    using namespace NLS::Core;
+    AssetImportWorkerPool pool;
+    if (!pool.Available())
+        GTEST_SKIP() << "Requires the Windows Editor import worker";
+    struct Project
+    {
+        std::filesystem::path root = std::filesystem::temp_directory_path() / ("model-worker-" + NLS::Guid::New().ToString());
+        ~Project()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(root, error);
+        }
+    } project;
+    const auto assets = project.root / "Assets";
+    const auto library = project.root / "Library";
+    std::filesystem::create_directories(assets);
+    std::filesystem::create_directories(library);
+    const auto model = assets / "shared.gltf";
+    const auto texture = assets / "base.png";
+    std::ofstream(texture) << "unbuilt";
+    const auto textureMeta = AssetMeta::CreateForAsset(texture);
+    ASSERT_TRUE(textureMeta.Save(GetAssetMetaPath(texture)));
+    std::ofstream(model) << NLS::Tests::NormalizeModelGltfFixture(
+        R"({"asset":{"version":"2.0"},"images":[{"uri":"base.png"},{"uri":"base.png"}],"textures":[{"source":0},{"source":1}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"nodes":[{"name":"Root"}],"scenes":[{"nodes":[0]}]})");
+    const auto meta = AssetMeta::CreateForAsset(model);
+    ASSERT_TRUE(meta.Save(GetAssetMetaPath(model)));
+    AssetImportWorkerRequest request;
+    request.projectRoot = project.root.generic_string();
+    request.assetsRoot = assets.generic_string();
+    request.artifactRoot = (library / "Artifacts").generic_string();
+    request.stagingRoot = (library / "Staging").generic_string();
+    request.databasePath = (library / "ArtifactDB").generic_string();
+    request.sourcePath = model.generic_string();
+    request.metaPath = GetAssetMetaPath(model).generic_string();
+    request.targetArtifactPlatform = "editor";
+    const auto discovery = pool.Submit(request, {}, nullptr);
+    ASSERT_EQ(discovery.status, WorkerStatus::Dependencies) << discovery.error;
+    EXPECT_EQ(discovery.requiredSources, (std::vector<AssetId>{textureMeta.id}));
+    EXPECT_TRUE(discovery.manifests.empty());
+    EXPECT_FALSE(std::filesystem::exists(request.databasePath));
+    request.modelContinuation = discovery.revision;
+    std::ofstream(model, std::ios::app) << " ";
+    const auto stale = pool.Submit(request, {}, nullptr);
+    EXPECT_EQ(stale.status, WorkerStatus::Failed);
+    EXPECT_TRUE(stale.manifests.empty());
+    EXPECT_TRUE(std::any_of(stale.diagnostics.begin(), stale.diagnostics.end(), [](const auto& item)
+                            { return item.message.find("changed while resolving dependencies") != std::string::npos; }));
+    request.modelContinuation.clear();
+    const auto next = pool.Submit(request, {}, nullptr);
+    EXPECT_EQ(next.status, WorkerStatus::Dependencies);
+    EXPECT_NE(next.revision, discovery.revision);
+}
+
 TEST(AssetImportWorkerPoolTests, RealWorkerRecoversFromBadInputAndCancellation)
 {
     using namespace NLS::Core;

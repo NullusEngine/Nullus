@@ -773,292 +773,6 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
     auto& model = *result.document;
     auto& meshes = model.geometry;
     auto& scene = model.scene;
-    if (!NLS::Render::AttachAnimationSceneData(source, scene, database, options.projectRoot, options.target.artifactPlatform, error))
-        return false;
-    for (const auto& diagnostic : scene.diagnostics)
-    {
-        const auto code = diagnostic.code == "fbx-reader-fallback" ? "external-model-importer-" + diagnostic.code : diagnostic.code;
-        output.diagnostics.push_back({CookSeverity::Warning, code, diagnostic.message, source.string()});
-    }
-
-    output.dependencies.insert(output.dependencies.end(),scene.dependencies.begin(),scene.dependencies.end());
-    {
-        std::ostringstream lodIdentity;
-        lodIdentity << "lodGroup=" << scene.importSettings.lodGroup
-            << "|importMeshLODs=" << (scene.importSettings.importMeshLODs ? 1u : 0u)
-            << "|minLOD=" << scene.importSettings.minLOD
-            << "|maxLOD=" << scene.importSettings.maxLOD
-            << "|autoScreen=" << (scene.importSettings.autoComputeLODScreenSize ? 1u : 0u);
-        output.dependencies.push_back({
-            AssetDependencyKind::RuntimeComponentCapability,
-            "static-mesh-lod-settings",
-            lodIdentity.str()});
-        output.dependencies.push_back({
-            AssetDependencyKind::PostprocessorVersion,
-            "static-mesh-lod-build-pipeline",
-            "2"});
-    }
-    if (!RecordModelInputs(options, source, model, output.dependencies, error))
-        return false;
-
-    for (auto& material : scene.materials)
-    {
-        const auto findChannel = [&material](const std::string_view name)
-            -> const NLS::Render::ImportedSceneMaterialChannel*
-        {
-            const auto lowered = ToLower(std::string(name));
-            for (const auto& channel : material.materialChannels)
-            {
-                if (!channel.textureKey.empty() && ToLower(channel.name) == lowered)
-                    return &channel;
-            }
-            return nullptr;
-        };
-
-        if (material.baseColorTextureKey.empty())
-        {
-            if (const auto* channel = findChannel("diffuse"))
-                material.baseColorTextureKey = channel->textureKey;
-            else if (const auto* channel = findChannel("basecolor"))
-                material.baseColorTextureKey = channel->textureKey;
-        }
-        if (material.normalTextureKey.empty())
-        {
-            if (const auto* channel = findChannel("normal"))
-                material.normalTextureKey = channel->textureKey;
-        }
-        if (material.occlusionTextureKey.empty())
-        {
-            if (const auto* channel = findChannel("occlusion"))
-                material.occlusionTextureKey = channel->textureKey;
-        }
-        if (material.emissiveTextureKey.empty())
-        {
-            if (const auto* channel = findChannel("emissive"))
-                material.emissiveTextureKey = channel->textureKey;
-        }
-        if (material.metallicRoughnessTextureKey.empty())
-        {
-            if (const auto* channel = findChannel("metallicroughness"))
-                material.metallicRoughnessTextureKey = channel->textureKey;
-            else
-            {
-                const auto* metallic = findChannel("metallic");
-                const auto* roughness = findChannel("roughness");
-                if (metallic != nullptr && roughness != nullptr &&
-                    metallic->textureKey == roughness->textureKey)
-                {
-                    material.metallicRoughnessTextureKey = metallic->textureKey;
-                }
-            }
-        }
-    }
-
-    auto previousManifest = database.BuildManifestForSource(meta.id, options.target.artifactPlatform);
-    if (!previousManifest)
-    {
-        // A first cook for a new target can inherit the source identity history
-        // already published by Editor or another target in the same ArtifactDB.
-        for (const auto* record : database.FindBySource(meta.id))
-            if (!previousManifest || record->targetPlatform == "editor" ||
-                (previousManifest->targetPlatform != "editor" && record->targetPlatform < previousManifest->targetPlatform))
-                previousManifest = database.BuildManifestForSource(meta.id, record->targetPlatform);
-    }
-    std::vector<std::string> originalTextureKeys;
-    originalTextureKeys.reserve(scene.textures.size());
-    for (const auto& image : scene.textures)
-        originalTextureKeys.push_back(image.sourceKey);
-    std::unordered_map<std::string, std::string> parserMeshKeys;
-    NLS::Render::RecordModelGeometryFingerprints(scene, meshes);
-    const auto priorDiagnosticCount = scene.diagnostics.size();
-    if(!NLS::Render::StabilizeModelSubAssetIdentities(
-            scene,
-            previousManifest ? &*previousManifest : nullptr,
-            error, &parserMeshKeys, meta.importerVersion))
-        return false;
-    for (size_t i = priorDiagnosticCount; i < scene.diagnostics.size(); ++i)
-        output.diagnostics.push_back({CookSeverity::Warning, scene.diagnostics[i].code,
-            scene.diagnostics[i].message, source.string()});
-    output.objectIdentities = std::move(scene.objectIdentities);
-    // Authored LOD meshes (Rock_LOD0/Rock_LOD1/...) merge into the LOD0
-    // artifact when importMeshLODs is on, matching the editor importer's
-    // grouping. Runs after identity stabilization so keys are stable.
-    std::unordered_map<std::string, std::vector<const ParsedMeshData*>> meshesByKey;
-    std::unordered_map<std::string, const ParsedMeshData*> sections;
-    for (const auto& mesh : meshes)
-    {
-        const auto stable = parserMeshKeys.find(mesh.sourceKey);
-        if (stable == parserMeshKeys.end() || mesh.primitiveIndex >= 65536u)
-        {
-            error = "Unresolved source primitive in " + mesh.sourceKey;
-            return false;
-        }
-        auto& parts = meshesByKey[stable->second];
-        if (parts.size() <= mesh.primitiveIndex)
-            parts.resize(mesh.primitiveIndex + 1u);
-        if (parts[mesh.primitiveIndex])
-        {
-            error = "Duplicate primitive in " + mesh.sourceKey;
-            return false;
-        }
-        parts[mesh.primitiveIndex] = &mesh;
-    }
-    for (const auto& record : scene.meshes)
-    {
-        const auto found = meshesByKey.find(record.sourceKey);
-        if (found == meshesByKey.end() || found->second.size() != (std::max)(size_t{1}, record.primitives.size()) || std::find(found->second.begin(), found->second.end(), nullptr) != found->second.end())
-        {
-            error = "Incomplete geometry for source mesh " + record.sourceKey;
-            return false;
-        }
-        const auto& parts = found->second;
-        for (size_t ordinal = 0; ordinal < parts.size(); ++ordinal)
-            sections.emplace(NLS::Render::BuildPrimitiveMeshSourceKey(record.sourceKey, ordinal), parts[ordinal]);
-        if (parts.size() == 1)
-            sections.emplace(record.sourceKey, parts.front());
-    }
-
-    std::unordered_map<std::string, std::vector<NLS::Render::StaticMeshSourceModel>>
-        authoredLODSourceModels;
-    if (scene.importSettings.importMeshLODs)
-    {
-        const auto parseLODName = [](const std::string& name)
-            -> std::optional<std::pair<std::string, uint32_t>>
-        {
-            const auto lowered = ToLower(name);
-            const auto marker = lowered.rfind("_lod");
-            if (marker == std::string::npos || marker == 0u || marker + 4u == lowered.size())
-                return std::nullopt;
-            uint32_t lodIndex = 0u;
-            for (size_t index = marker + 4u; index < lowered.size(); ++index)
-            {
-                const char character = lowered[index];
-                if (character < '0' || character > '9')
-                    return std::nullopt;
-                const uint32_t digit = static_cast<uint32_t>(character - '0');
-                if (lodIndex > (std::numeric_limits<uint32_t>::max() - digit) / 10u)
-                    return std::nullopt;
-                lodIndex = lodIndex * 10u + digit;
-            }
-            return std::make_pair(lowered.substr(0u, marker), lodIndex);
-        };
-
-        std::map<std::string, std::map<uint32_t, const NLS::Render::ImportedSceneNamedRecord*>> lodGroups;
-        for (const auto& sceneMesh : scene.meshes)
-            if (const auto parsed = parseLODName(sceneMesh.name))
-                lodGroups[parsed->first].emplace(parsed->second, &sceneMesh);
-
-        std::unordered_set<std::string> consumedLODSourceKeys;
-        for (const auto& [baseName, levels] : lodGroups)
-        {
-            const auto lod0 = levels.find(0u);
-            if (lod0 == levels.end() || levels.find(1u) == levels.end())
-                continue;
-
-            std::vector<NLS::Render::StaticMeshSourceModel> sourceModels;
-            sourceModels.push_back({
-                NLS::Render::StaticMeshLODSourceKind::Imported,
-                1.0f,
-                {}});
-            for (uint32_t lodIndex = 1u;; ++lodIndex)
-            {
-                const auto level = levels.find(lodIndex);
-                if (level == levels.end())
-                    break;
-
-                NLS::Render::MeshArtifactData merged;
-                const auto parts = meshesByKey.find(level->second->sourceKey);
-                if (parts == meshesByKey.end() || !AssembleMesh(parts->second, merged))
-                {
-                    error = "invalid authored LOD geometry for '" + level->second->sourceKey + "'";
-                    return false;
-                }
-                sourceModels.push_back({
-                    NLS::Render::StaticMeshLODSourceKind::Authored,
-                    std::ldexp(1.0f, -static_cast<int>(lodIndex)),
-                    std::move(merged)});
-                consumedLODSourceKeys.insert(level->second->sourceKey);
-            }
-            if (sourceModels.size() > 1u)
-            {
-                authoredLODSourceModels.emplace(
-                    lod0->second->sourceKey,
-                    std::move(sourceModels));
-            }
-        }
-
-        if (!consumedLODSourceKeys.empty())
-        {
-            scene.meshes.erase(
-                std::remove_if(
-                    scene.meshes.begin(),
-                    scene.meshes.end(),
-                    [&consumedLODSourceKeys](const NLS::Render::ImportedSceneNamedRecord& sceneMesh)
-                    {
-                        return consumedLODSourceKeys.contains(sceneMesh.sourceKey);
-                    }),
-                scene.meshes.end());
-
-            std::unordered_set<std::string> removedNodeKeys;
-            bool removedNode = true;
-            while (removedNode)
-            {
-                removedNode = false;
-                for (const auto& node : scene.nodes)
-                {
-                    if (removedNodeKeys.contains(node.sourceKey))
-                        continue;
-                    if (consumedLODSourceKeys.contains(node.meshKey) ||
-                        (!node.parentKey.empty() && removedNodeKeys.contains(node.parentKey)))
-                    {
-                        removedNodeKeys.insert(node.sourceKey);
-                        removedNode = true;
-                    }
-                }
-            }
-            scene.nodes.erase(
-                std::remove_if(
-                    scene.nodes.begin(),
-                    scene.nodes.end(),
-                    [&removedNodeKeys](const NLS::Render::ImportedSceneNode& node)
-                    {
-                        return removedNodeKeys.contains(node.sourceKey);
-                    }),
-                scene.nodes.end());
-        }
-    }
-
-    // Cluster the hierarchy once; sub-asset generation, proxy mesh build, and the
-    // prefab graph all share the same plan.
-    std::vector<NLS::Render::HlodProxyClusterPlan> hlodProxyPlans;
-    if (scene.importSettings.generateHlodProxies)
-        hlodProxyPlans = NLS::Render::BuildImportedHlodProxyClusterPlans(scene);
-    const auto subAssets = NLS::Render::GenerateSceneSubAssets(scene, hlodProxyPlans);
-    for(const auto& subAsset:subAssets)
-    {
-        auto bytes=NLS::Render::SerializeAnimationSubAsset(scene,subAsset);
-        if(bytes.empty())continue;
-        ArtifactPayload payload;payload.subAssetKey=subAsset.key;
-        payload.artifactType=subAsset.type==ImportedSceneSubAssetType::Skeleton?ArtifactType::Skeleton:
-            subAsset.type==ImportedSceneSubAssetType::Skin?ArtifactType::Skin:
-            subAsset.type==ImportedSceneSubAssetType::AnimationClip?ArtifactType::AnimationClip:ArtifactType::SkeletalMesh;
-        payload.loaderId=NLS::Render::ToSubAssetPrefix(subAsset.type);
-        payload.displayName=subAsset.displayName;payload.relativePath=std::filesystem::path("animation")/subAsset.sourceKey;
-        payload.payload=std::move(bytes);payload.dependencies=output.dependencies;output.payloads.push_back(std::move(payload));
-    }
-
-    // Resolve external textures to their already-cooked artifacts. Embedded
-    // textures are decoded and published as independent texture artifacts
-    // before material conversion, so material payloads only reference paths
-    // that will actually ship.
-    MaterialConversionContext conversion;
-    {
-        // Matches the editor ModelImporter's MODEL_FBX_IGNORE_TEXTURED_
-        // NEUTRAL_DIFFUSE_TINT setting (default ignores the neutral tint).
-        const auto setting = meta.settings.find("MODEL_FBX_IGNORE_TEXTURED_NEUTRAL_DIFFUSE_TINT");
-        conversion.ignoreFbxTexturedNeutralDiffuseTint =
-            setting == meta.settings.end() || setting->second != "false";
-    }
     const auto textureSettingBool = [&meta](const char* key, bool fallback)
     {
         const auto found = meta.settings.find(key);
@@ -1175,10 +889,20 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
     }
 
     const auto textureTargetPlatform = Core::ResolveArtifactTargetPlatform(Core::AssetType::Texture, options.target.artifactPlatform);
-    for (size_t textureIndex = 0u; textureIndex < scene.textures.size(); ++textureIndex)
+    struct TexturePlan
     {
-        const auto& texture = scene.textures[textureIndex];
-        // An explicit inspector remap wins over source-path resolution.
+        const CookTextureRemapTarget* remap = nullptr;
+        const std::vector<TextureNameCandidate>* candidates = nullptr;
+        const TextureNameCandidate* named = nullptr;
+        std::optional<std::filesystem::path> source;
+        AssetId id;
+    };
+    std::vector<TexturePlan> texturePlans(scene.textures.size());
+    std::map<std::string, std::filesystem::path> required;
+    for (size_t i = 0; i < scene.textures.size(); ++i)
+    {
+        const auto& texture = scene.textures[i];
+        auto& plan = texturePlans[i];
         if (!textureRemaps.empty())
         {
             std::string normalizedUri;
@@ -1193,7 +917,7 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
                 if (!relative.empty() && !relative.has_root_path() && *relative.begin() != "..")
                     normalizedUri = relative.generic_string();
             }
-            const auto& originalSourceKey = originalTextureKeys.at(textureIndex);
+            const auto& originalSourceKey = texture.sourceKey;
             const auto stableKey = MakeCookTextureStableKey(
                 IsEmbeddedTexture(texture) ? "EmbeddedData" : "ExternalFile",
                 originalSourceKey,
@@ -1202,78 +926,404 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             if (remapIt != textureRemaps.end())
             {
                 const auto& remap = remapIt->second;
-                const auto* targetRecord = FindTextureRecord(database, remap.guid, textureTargetPlatform);
-                if (targetRecord == nullptr && !remap.editorPath.empty())
+                const auto* record = FindTextureRecord(database, remap.guid, textureTargetPlatform);
+                auto path = options.projectRoot / (record && !record->sourcePath.empty() ? record->sourcePath : remap.editorPath);
+                auto matches = [&](const std::filesystem::path& candidate)
                 {
-                    auto targetSource = options.projectRoot / remap.editorPath;
-                    if (!std::filesystem::is_regular_file(targetSource))
-                    {
-                        // The target may have moved since the remap was
-                        // stored; locate it by GUID sidecar under the assets root.
-                        std::error_code walkError;
-                        for (const auto& entry : std::filesystem::recursive_directory_iterator(
-                                 options.assetsRoot, std::filesystem::directory_options::skip_permission_denied, walkError))
-                        {
-                            if (walkError)
-                                break;
-                            if (!entry.is_regular_file() || entry.path().extension() != ".meta")
-                                continue;
-                            std::ifstream metaInput(entry.path());
-                            std::string line;
-                            bool matches = false;
-                            while (std::getline(metaInput, line))
-                            {
-                                if (line.starts_with("GUID=") &&
-                                    line.substr(5u) == remap.guid.ToString())
-                                {
-                                    matches = true;
-                                    break;
-                                }
-                            }
-                            if (matches)
-                            {
-                                targetSource = entry.path().parent_path() / entry.path().stem();
-                                break;
-                            }
-                        }
-                    }
-                    if (std::filesystem::is_regular_file(targetSource))
-                    {
-                        if (const auto targetMeta = AssetMeta::Load(
-                                NLS::Core::GetAssetMetaPath(targetSource)))
-                        {
-                            auto targetOptions = options;
-                            targetOptions.target.artifactPlatform = textureTargetPlatform;
-                            const auto targetSummary = AssetCompiler::CookAsset(
-                                targetOptions, targetSource, *targetMeta, database, true);
-                            if (targetSummary.Succeeded())
-                                targetRecord = FindTextureRecord(database, remap.guid, textureTargetPlatform);
-                        }
-                    }
+                    const auto target = AssetMeta::Load(Core::GetAssetMetaPath(candidate));
+                    return target && target->id == remap.guid && target->assetType == Core::AssetType::Texture;
+                };
+                if (!matches(path))
+                {
+                    for (const auto& [stem, candidates] : buildTextureCandidates())
+                        for (const auto& candidate : candidates)
+                            if (candidate.guid == remap.guid)
+                                path = candidate.sourcePath;
                 }
-                if (targetRecord != nullptr)
+                if (matches(path))
                 {
-                    conversion.importedTextureArtifactPaths[texture.sourceKey] = targetRecord->artifactPath;
-                    Core::AddAssetReferenceDependency(
-                        output.dependencies, remap.guid, remap.subAssetKey, targetRecord->contentHash);
-                    // Record the target's actual editor path (the stored
-                    // setting path may be stale after a move).
-                    const auto mappingPath = !targetRecord->sourcePath.empty()
-                        ? targetRecord->sourcePath
-                        : remap.editorPath;
-                    if (!mappingPath.empty())
-                    {
-                        output.dependencies.push_back({AssetDependencyKind::PathToGuidMapping,
-                            mappingPath, remap.guid.ToString()});
-                    }
+                    plan.remap = &remap;
+                    required.emplace(remap.guid.ToString(), path);
                     continue;
                 }
-                output.diagnostics.push_back({
-                    CookSeverity::Warning,
-                    "cook-model-texture-remap-invalid-target",
-                    "Texture remap target " + remap.editorPath + " is missing or invalid; falling back to the source texture.",
-                    texture.uri});
+                output.diagnostics.push_back({CookSeverity::Warning, "cook-model-texture-remap-invalid-target", "Texture remap target " + remap.editorPath + " is missing or invalid; falling back to the source texture.", texture.uri});
             }
+        }
+        if (IsEmbeddedTexture(texture))
+            continue;
+        if (textureUseExternal && textureSearchByName && !texture.name.empty())
+        {
+            const auto& candidates = buildTextureCandidates();
+            const auto found = candidates.find(ToLower(std::filesystem::path(texture.name).stem().string()));
+            if (found != candidates.end())
+            {
+                plan.candidates = &found->second;
+                for (const auto& candidate : found->second)
+                {
+                    if (!textureAutoImportMissing && !FindTextureRecord(database, candidate.guid, textureTargetPlatform))
+                        continue;
+                    plan.named = &candidate;
+                    required.emplace(candidate.guid.ToString(), candidate.sourcePath);
+                    break;
+                }
+                if (plan.named)
+                    continue;
+            }
+        }
+        plan.source = ResolveTextureSource(options, source, texture.uri);
+        if (plan.source)
+        {
+            const auto target = AssetMeta::Load(Core::GetAssetMetaPath(*plan.source));
+            if (target && target->assetType == Core::AssetType::Texture && target->id.IsValid())
+            {
+                plan.id = target->id;
+                required.emplace(plan.id.ToString(), *plan.source);
+            }
+        }
+    }
+    if (options.modelContinuation)
+    {
+        std::string snapshot = input.sourceHash + "/" + input.metaHash + "/" + textureTargetPlatform;
+        for (const auto& [path, hash] : model.readInputs)
+            snapshot += "\n" + path + "=" + hash;
+        for (const auto& [id, path] : required)
+            snapshot += "\n" + id + "=" + path.lexically_normal().generic_string();
+        const auto revision = Core::BuildArtifactStorageFileName(snapshot);
+        if (options.modelContinuation->empty() && !required.empty())
+        {
+            output.pending.revision = revision;
+            for (const auto& [id, path] : required)
+                output.pending.sources.emplace_back(*Guid::TryParse(id));
+            return true;
+        }
+        if (!options.modelContinuation->empty() && revision != *options.modelContinuation)
+        {
+            error = "Model inputs changed while resolving dependencies.";
+            return false;
+        }
+    }
+    else
+    {
+        auto childOptions = options;
+        childOptions.target.artifactPlatform = textureTargetPlatform;
+        childOptions.force = false;
+        for (const auto& [id, path] : required)
+        {
+            const auto child = AssetMeta::Load(Core::GetAssetMetaPath(path));
+            if (!child || child->id.ToString() != id || child->assetType != Core::AssetType::Texture)
+            {
+                error = "Model texture mapping changed during import: " + path.generic_string();
+                return false;
+            }
+            const auto compiled = AssetCompiler::CookAsset(childOptions, path, *child, database, true);
+            if (!compiled.Succeeded())
+            {
+                output.diagnostics.insert(output.diagnostics.end(), compiled.diagnostics.begin(), compiled.diagnostics.end());
+                error = "Texture dependency cook failed for " + path.generic_string();
+                return false;
+            }
+        }
+    }
+    if (!NLS::Render::AttachAnimationSceneData(source, scene, database, options.projectRoot, options.target.artifactPlatform, error))
+        return false;
+    for (const auto& diagnostic : scene.diagnostics)
+    {
+        const auto code = diagnostic.code == "fbx-reader-fallback" ? "external-model-importer-" + diagnostic.code : diagnostic.code;
+        output.diagnostics.push_back({CookSeverity::Warning, code, diagnostic.message, source.string()});
+    }
+
+    output.dependencies.insert(output.dependencies.end(), scene.dependencies.begin(), scene.dependencies.end());
+    {
+        std::ostringstream lodIdentity;
+        lodIdentity << "lodGroup=" << scene.importSettings.lodGroup
+                    << "|importMeshLODs=" << (scene.importSettings.importMeshLODs ? 1u : 0u)
+                    << "|minLOD=" << scene.importSettings.minLOD
+                    << "|maxLOD=" << scene.importSettings.maxLOD
+                    << "|autoScreen=" << (scene.importSettings.autoComputeLODScreenSize ? 1u : 0u);
+        output.dependencies.push_back({AssetDependencyKind::RuntimeComponentCapability,
+                                       "static-mesh-lod-settings",
+                                       lodIdentity.str()});
+        output.dependencies.push_back({AssetDependencyKind::PostprocessorVersion,
+                                       "static-mesh-lod-build-pipeline",
+                                       "2"});
+    }
+    if (!RecordModelInputs(options, source, model, output.dependencies, error))
+        return false;
+
+    for (auto& material : scene.materials)
+    {
+        const auto findChannel = [&material](const std::string_view name)
+            -> const NLS::Render::ImportedSceneMaterialChannel*
+        {
+            const auto lowered = ToLower(std::string(name));
+            for (const auto& channel : material.materialChannels)
+            {
+                if (!channel.textureKey.empty() && ToLower(channel.name) == lowered)
+                    return &channel;
+            }
+            return nullptr;
+        };
+
+        if (material.baseColorTextureKey.empty())
+        {
+            if (const auto* channel = findChannel("diffuse"))
+                material.baseColorTextureKey = channel->textureKey;
+            else if (const auto* channel = findChannel("basecolor"))
+                material.baseColorTextureKey = channel->textureKey;
+        }
+        if (material.normalTextureKey.empty())
+        {
+            if (const auto* channel = findChannel("normal"))
+                material.normalTextureKey = channel->textureKey;
+        }
+        if (material.occlusionTextureKey.empty())
+        {
+            if (const auto* channel = findChannel("occlusion"))
+                material.occlusionTextureKey = channel->textureKey;
+        }
+        if (material.emissiveTextureKey.empty())
+        {
+            if (const auto* channel = findChannel("emissive"))
+                material.emissiveTextureKey = channel->textureKey;
+        }
+        if (material.metallicRoughnessTextureKey.empty())
+        {
+            if (const auto* channel = findChannel("metallicroughness"))
+                material.metallicRoughnessTextureKey = channel->textureKey;
+            else
+            {
+                const auto* metallic = findChannel("metallic");
+                const auto* roughness = findChannel("roughness");
+                if (metallic != nullptr && roughness != nullptr && metallic->textureKey == roughness->textureKey)
+                {
+                    material.metallicRoughnessTextureKey = metallic->textureKey;
+                }
+            }
+        }
+    }
+
+    auto previousManifest = database.BuildManifestForSource(meta.id, options.target.artifactPlatform);
+    if (!previousManifest)
+    {
+        // A first cook for a new target can inherit the source identity history
+        // already published by Editor or another target in the same ArtifactDB.
+        for (const auto* record : database.FindBySource(meta.id))
+            if (!previousManifest || record->targetPlatform == "editor" || (previousManifest->targetPlatform != "editor" && record->targetPlatform < previousManifest->targetPlatform))
+                previousManifest = database.BuildManifestForSource(meta.id, record->targetPlatform);
+    }
+    std::unordered_map<std::string, std::string> parserMeshKeys;
+    NLS::Render::RecordModelGeometryFingerprints(scene, meshes);
+    const auto priorDiagnosticCount = scene.diagnostics.size();
+    if (!NLS::Render::StabilizeModelSubAssetIdentities(
+            scene,
+            previousManifest ? &*previousManifest : nullptr,
+            error,
+            &parserMeshKeys,
+            meta.importerVersion))
+        return false;
+    for (size_t i = priorDiagnosticCount; i < scene.diagnostics.size(); ++i)
+        output.diagnostics.push_back({CookSeverity::Warning, scene.diagnostics[i].code, scene.diagnostics[i].message, source.string()});
+    output.objectIdentities = std::move(scene.objectIdentities);
+    // Authored LOD meshes (Rock_LOD0/Rock_LOD1/...) merge into the LOD0
+    // artifact when importMeshLODs is on, matching the editor importer's
+    // grouping. Runs after identity stabilization so keys are stable.
+    std::unordered_map<std::string, std::vector<const ParsedMeshData*>> meshesByKey;
+    std::unordered_map<std::string, const ParsedMeshData*> sections;
+    for (const auto& mesh : meshes)
+    {
+        const auto stable = parserMeshKeys.find(mesh.sourceKey);
+        if (stable == parserMeshKeys.end() || mesh.primitiveIndex >= 65536u)
+        {
+            error = "Unresolved source primitive in " + mesh.sourceKey;
+            return false;
+        }
+        auto& parts = meshesByKey[stable->second];
+        if (parts.size() <= mesh.primitiveIndex)
+            parts.resize(mesh.primitiveIndex + 1u);
+        if (parts[mesh.primitiveIndex])
+        {
+            error = "Duplicate primitive in " + mesh.sourceKey;
+            return false;
+        }
+        parts[mesh.primitiveIndex] = &mesh;
+    }
+    for (const auto& record : scene.meshes)
+    {
+        const auto found = meshesByKey.find(record.sourceKey);
+        if (found == meshesByKey.end() || found->second.size() != (std::max)(size_t{1}, record.primitives.size()) || std::find(found->second.begin(), found->second.end(), nullptr) != found->second.end())
+        {
+            error = "Incomplete geometry for source mesh " + record.sourceKey;
+            return false;
+        }
+        const auto& parts = found->second;
+        for (size_t ordinal = 0; ordinal < parts.size(); ++ordinal)
+            sections.emplace(NLS::Render::BuildPrimitiveMeshSourceKey(record.sourceKey, ordinal), parts[ordinal]);
+        if (parts.size() == 1)
+            sections.emplace(record.sourceKey, parts.front());
+    }
+
+    std::unordered_map<std::string, std::vector<NLS::Render::StaticMeshSourceModel>>
+        authoredLODSourceModels;
+    if (scene.importSettings.importMeshLODs)
+    {
+        const auto parseLODName = [](const std::string& name)
+            -> std::optional<std::pair<std::string, uint32_t>>
+        {
+            const auto lowered = ToLower(name);
+            const auto marker = lowered.rfind("_lod");
+            if (marker == std::string::npos || marker == 0u || marker + 4u == lowered.size())
+                return std::nullopt;
+            uint32_t lodIndex = 0u;
+            for (size_t index = marker + 4u; index < lowered.size(); ++index)
+            {
+                const char character = lowered[index];
+                if (character < '0' || character > '9')
+                    return std::nullopt;
+                const uint32_t digit = static_cast<uint32_t>(character - '0');
+                if (lodIndex > (std::numeric_limits<uint32_t>::max() - digit) / 10u)
+                    return std::nullopt;
+                lodIndex = lodIndex * 10u + digit;
+            }
+            return std::make_pair(lowered.substr(0u, marker), lodIndex);
+        };
+
+        std::map<std::string, std::map<uint32_t, const NLS::Render::ImportedSceneNamedRecord*>> lodGroups;
+        for (const auto& sceneMesh : scene.meshes)
+            if (const auto parsed = parseLODName(sceneMesh.name))
+                lodGroups[parsed->first].emplace(parsed->second, &sceneMesh);
+
+        std::unordered_set<std::string> consumedLODSourceKeys;
+        for (const auto& [baseName, levels] : lodGroups)
+        {
+            const auto lod0 = levels.find(0u);
+            if (lod0 == levels.end() || levels.find(1u) == levels.end())
+                continue;
+
+            std::vector<NLS::Render::StaticMeshSourceModel> sourceModels;
+            sourceModels.push_back({NLS::Render::StaticMeshLODSourceKind::Imported,
+                                    1.0f,
+                                    {}});
+            for (uint32_t lodIndex = 1u;; ++lodIndex)
+            {
+                const auto level = levels.find(lodIndex);
+                if (level == levels.end())
+                    break;
+
+                NLS::Render::MeshArtifactData merged;
+                const auto parts = meshesByKey.find(level->second->sourceKey);
+                if (parts == meshesByKey.end() || !AssembleMesh(parts->second, merged))
+                {
+                    error = "invalid authored LOD geometry for '" + level->second->sourceKey + "'";
+                    return false;
+                }
+                sourceModels.push_back({NLS::Render::StaticMeshLODSourceKind::Authored,
+                                        std::ldexp(1.0f, -static_cast<int>(lodIndex)),
+                                        std::move(merged)});
+                consumedLODSourceKeys.insert(level->second->sourceKey);
+            }
+            if (sourceModels.size() > 1u)
+            {
+                authoredLODSourceModels.emplace(
+                    lod0->second->sourceKey,
+                    std::move(sourceModels));
+            }
+        }
+
+        if (!consumedLODSourceKeys.empty())
+        {
+            scene.meshes.erase(
+                std::remove_if(
+                    scene.meshes.begin(),
+                    scene.meshes.end(),
+                    [&consumedLODSourceKeys](const NLS::Render::ImportedSceneNamedRecord& sceneMesh)
+                    {
+                        return consumedLODSourceKeys.contains(sceneMesh.sourceKey);
+                    }),
+                scene.meshes.end());
+
+            std::unordered_set<std::string> removedNodeKeys;
+            bool removedNode = true;
+            while (removedNode)
+            {
+                removedNode = false;
+                for (const auto& node : scene.nodes)
+                {
+                    if (removedNodeKeys.contains(node.sourceKey))
+                        continue;
+                    if (consumedLODSourceKeys.contains(node.meshKey) || (!node.parentKey.empty() && removedNodeKeys.contains(node.parentKey)))
+                    {
+                        removedNodeKeys.insert(node.sourceKey);
+                        removedNode = true;
+                    }
+                }
+            }
+            scene.nodes.erase(
+                std::remove_if(
+                    scene.nodes.begin(),
+                    scene.nodes.end(),
+                    [&removedNodeKeys](const NLS::Render::ImportedSceneNode& node)
+                    {
+                        return removedNodeKeys.contains(node.sourceKey);
+                    }),
+                scene.nodes.end());
+        }
+    }
+
+    // Cluster the hierarchy once; sub-asset generation, proxy mesh build, and the
+    // prefab graph all share the same plan.
+    std::vector<NLS::Render::HlodProxyClusterPlan> hlodProxyPlans;
+    if (scene.importSettings.generateHlodProxies)
+        hlodProxyPlans = NLS::Render::BuildImportedHlodProxyClusterPlans(scene);
+    const auto subAssets = NLS::Render::GenerateSceneSubAssets(scene, hlodProxyPlans);
+    for (const auto& subAsset : subAssets)
+    {
+        auto bytes = NLS::Render::SerializeAnimationSubAsset(scene, subAsset);
+        if (bytes.empty())
+            continue;
+        ArtifactPayload payload;
+        payload.subAssetKey = subAsset.key;
+        payload.artifactType = subAsset.type == ImportedSceneSubAssetType::Skeleton      ? ArtifactType::Skeleton :
+                               subAsset.type == ImportedSceneSubAssetType::Skin          ? ArtifactType::Skin :
+                               subAsset.type == ImportedSceneSubAssetType::AnimationClip ? ArtifactType::AnimationClip :
+                                                                                           ArtifactType::SkeletalMesh;
+        payload.loaderId = NLS::Render::ToSubAssetPrefix(subAsset.type);
+        payload.displayName = subAsset.displayName;
+        payload.relativePath = std::filesystem::path("animation") / subAsset.sourceKey;
+        payload.payload = std::move(bytes);
+        payload.dependencies = output.dependencies;
+        output.payloads.push_back(std::move(payload));
+    }
+
+    // Resolve external textures to their already-cooked artifacts. Embedded
+    // textures are decoded and published as independent texture artifacts
+    // before material conversion, so material payloads only reference paths
+    // that will actually ship.
+    MaterialConversionContext conversion;
+    {
+        // Matches the editor ModelImporter's MODEL_FBX_IGNORE_TEXTURED_
+        // NEUTRAL_DIFFUSE_TINT setting (default ignores the neutral tint).
+        const auto setting = meta.settings.find("MODEL_FBX_IGNORE_TEXTURED_NEUTRAL_DIFFUSE_TINT");
+        conversion.ignoreFbxTexturedNeutralDiffuseTint = setting == meta.settings.end() || setting->second != "false";
+    }
+    for (size_t textureIndex = 0u; textureIndex < scene.textures.size(); ++textureIndex)
+    {
+        const auto& texture = scene.textures[textureIndex];
+        const auto& plan = texturePlans[textureIndex];
+        if (plan.remap)
+        {
+            const auto& remap = *plan.remap;
+            const auto* targetRecord = FindTextureRecord(database, remap.guid, textureTargetPlatform);
+            if (!targetRecord)
+            {
+                error = "Unresolved model texture remap " + remap.guid.ToString();
+                return false;
+            }
+            conversion.importedTextureArtifactPaths[texture.sourceKey] = targetRecord->artifactPath;
+            Core::AddAssetReferenceDependency(output.dependencies, remap.guid, remap.subAssetKey, targetRecord->contentHash);
+            const auto& mappingPath = targetRecord->sourcePath.empty() ? remap.editorPath : targetRecord->sourcePath;
+            if (!mappingPath.empty())
+                output.dependencies.push_back({AssetDependencyKind::PathToGuidMapping, mappingPath, remap.guid.ToString()});
+            continue;
         }
 
         if (IsEmbeddedTexture(texture))
@@ -1304,88 +1354,42 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             continue;
         }
 
-        // Name-based resolution: an imported project texture matching the
-        // glTF image name wins over the (possibly stale) source URI.
-        if (textureUseExternal && textureSearchByName && !texture.name.empty())
+        if (plan.named)
         {
-            const auto& candidatesByStem = buildTextureCandidates();
-            const auto queryStem = ToLower(std::filesystem::path(texture.name).stem().string());
-            const auto foundCandidates = candidatesByStem.find(queryStem);
-            if (foundCandidates != candidatesByStem.end() && !foundCandidates->second.empty())
+            const auto* chosen = FindTextureRecord(database, plan.named->guid, textureTargetPlatform);
+            if (!chosen)
             {
-                struct NamedCandidateRecord
-                {
-                    const TextureNameCandidate* candidate;
-                    const NLS::Core::ArtifactDatabaseRecord* record;
-                    bool imported;
-                };
-                std::vector<NamedCandidateRecord> namedRecords;
-                for (const auto& candidate : foundCandidates->second)
-                {
-                    const auto* record = FindTextureRecord(database, candidate.guid, textureTargetPlatform);
-                    bool imported = record != nullptr;
-                    if (record == nullptr && textureAutoImportMissing)
-                    {
-                        if (const auto candidateMeta = AssetMeta::Load(
-                                NLS::Core::GetAssetMetaPath(candidate.sourcePath)))
-                        {
-                            auto targetOptions = options;
-                            targetOptions.target.artifactPlatform = textureTargetPlatform;
-                            const auto cookSummary = AssetCompiler::CookAsset(
-                                targetOptions, candidate.sourcePath, *candidateMeta, database, true);
-                            if (cookSummary.Succeeded())
-                            {
-                                record = FindTextureRecord(database, candidate.guid, textureTargetPlatform);
-                                imported = record != nullptr;
-                            }
-                        }
-                    }
-                    namedRecords.push_back({&candidate, record, imported});
-                }
-
-                const NamedCandidateRecord* chosen = nullptr;
-                for (const auto& named : namedRecords)
-                {
-                    if (named.record != nullptr)
-                    {
-                        chosen = &named;
-                        break;
-                    }
-                }
-                if (chosen != nullptr)
-                {
-                    std::string fingerprint;
-                    for (const auto& named : namedRecords)
-                    {
-                        if (!fingerprint.empty())
-                            fingerprint.push_back(';');
-                        const auto& candidate = *named.candidate;
-                        fingerprint += "0|";
-                        fingerprint += EncodeModelTextureFieldForCook(candidate.editorPath);
-                        fingerprint.push_back('|');
-                        fingerprint += EncodeModelTextureFieldForCook(candidate.guid.ToString());
-                        fingerprint += "|texture|";
-                        fingerprint += named.imported ? "imported" : "unimported";
-                        fingerprint += "|case-sensitive|";
-                        fingerprint += EncodeModelTextureFieldForCook(
-                            ToLower(std::filesystem::path(candidate.editorPath).filename().generic_string()));
-                        fingerprint += "|texture:main|";
-                        fingerprint += EncodeModelTextureFieldForCook(
-                            named.record != nullptr ? named.record->contentHash : std::string{});
-                    }
-                    output.dependencies.push_back({AssetDependencyKind::PathToGuidMapping,
-                        "project|" + texture.name + "|name-search", fingerprint});
-                    conversion.importedTextureArtifactPaths[texture.sourceKey] =
-                        chosen->record->artifactPath;
-                    Core::AddAssetReferenceDependency(
-                        output.dependencies, chosen->candidate->guid, "texture:main",
-                        chosen->record->contentHash);
-                    continue;
-                }
+                error = "Unresolved named model texture " + plan.named->editorPath;
+                return false;
             }
+            std::string fingerprint;
+            for (const auto& candidate : *plan.candidates)
+            {
+                if (!fingerprint.empty())
+                    fingerprint.push_back(';');
+                const auto* record = FindTextureRecord(database, candidate.guid, textureTargetPlatform);
+                fingerprint += "0|";
+                fingerprint += EncodeModelTextureFieldForCook(candidate.editorPath);
+                fingerprint.push_back('|');
+                fingerprint += EncodeModelTextureFieldForCook(candidate.guid.ToString());
+                fingerprint += "|texture|";
+                fingerprint += record ? "imported" : "unimported";
+                fingerprint += "|case-sensitive|";
+                fingerprint += EncodeModelTextureFieldForCook(
+                    ToLower(std::filesystem::path(candidate.editorPath).filename().generic_string()));
+                fingerprint += "|texture:main|";
+                fingerprint += EncodeModelTextureFieldForCook(
+                    record ? record->contentHash : std::string{});
+            }
+            output.dependencies.push_back({AssetDependencyKind::PathToGuidMapping,
+                                           "project|" + texture.name + "|name-search",
+                                           fingerprint});
+            conversion.importedTextureArtifactPaths[texture.sourceKey] = chosen->artifactPath;
+            Core::AddAssetReferenceDependency(output.dependencies, plan.named->guid, "texture:main", chosen->contentHash);
+            continue;
         }
 
-        const auto textureSource = ResolveTextureSource(options, source, texture.uri);
+        const auto& textureSource = plan.source;
         if (!textureSource.has_value())
         {
             conversion.deferredTextureSourceKeys.insert(texture.sourceKey);
@@ -1397,63 +1401,17 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
             continue;
         }
 
-        const auto textureMeta = AssetMeta::Load(
-            NLS::Core::GetAssetMetaPath(*textureSource));
-        if (!textureMeta.has_value() || !textureMeta->id.IsValid())
+        if (!plan.id.IsValid())
         {
             conversion.deferredTextureSourceKeys.insert(texture.sourceKey);
-            output.diagnostics.push_back({
-                CookSeverity::Warning,
-                "cook-model-texture-meta",
-                "A model texture has no valid .meta sidecar; the material will omit that slot.",
-                textureSource->string()});
+            output.diagnostics.push_back({CookSeverity::Warning, "cook-model-texture-meta", "A model texture has no valid .meta sidecar; the material will omit that slot.", textureSource->string()});
             continue;
         }
-
-        const auto* record = FindTextureRecord(
-            database,
-            textureMeta->id,
-            textureTargetPlatform);
-        if (record == nullptr)
+        const auto* record = FindTextureRecord(database, plan.id, textureTargetPlatform);
+        if (!record)
         {
-            // A direct Editor import may start from the model while its external
-            // texture has never been cooked. Reuse the same compiler entry point
-            // so the dependency closure becomes publishable in one transaction.
-            std::string textureError;
-            auto textureOptions = options;
-            textureOptions.target.artifactPlatform = textureTargetPlatform;
-            const auto textureSummary = AssetCompiler::CookAsset(
-                textureOptions,
-                *textureSource,
-                *textureMeta,
-                database,
-                true);
-            if (textureSummary.Succeeded())
-            {
-                record = FindTextureRecord(
-                    database,
-                    textureMeta->id,
-                    textureTargetPlatform);
-            }
-            else
-            {
-                for (const auto& diagnostic : textureSummary.diagnostics)
-                    output.diagnostics.push_back(diagnostic);
-                textureError = "Texture dependency cook failed for " + textureSource->generic_string();
-            }
-            if (record == nullptr && !textureError.empty())
-                output.diagnostics.push_back({CookSeverity::Warning, "cook-model-texture-dependency", textureError,
-                    textureSource->string()});
-        }
-        if (record == nullptr)
-        {
-            conversion.deferredTextureSourceKeys.insert(texture.sourceKey);
-            output.diagnostics.push_back({
-                CookSeverity::Warning,
-                "cook-model-texture-not-cooked",
-                "A model texture has no up-to-date cooked artifact; the material will omit that slot.",
-                textureSource->string()});
-            continue;
+            error = "Missing cooked model texture " + textureSource->generic_string();
+            return false;
         }
 
         // A project texture cooked with the wrong color space for its slot
@@ -1519,7 +1477,8 @@ bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& out
         if (!logicalPath.empty() && !logicalPath.has_root_path() && *logicalPath.begin() != "..")
         {
             output.dependencies.push_back({AssetDependencyKind::PathToGuidMapping,
-                logicalPath.generic_string(), textureMeta->id.ToString()});
+                                           logicalPath.generic_string(),
+                                           plan.id.ToString()});
         }
     }
     if (!scene.materials.empty())

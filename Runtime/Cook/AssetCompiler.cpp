@@ -1989,6 +1989,7 @@ bool CompileModel(const AssetCompileRequest& request, CanonicalAssetResult& resu
         return false;
     }
 
+    result.pending = std::move(output.pending);
     result.artifacts = std::move(output.payloads);
     result.objectIdentities = std::move(output.objectIdentities);
     result.dependencies.insert(result.dependencies.end(), output.dependencies.begin(), output.dependencies.end());
@@ -2327,6 +2328,12 @@ void CookSource(
             std::string(kStructuredDefinitionDependency), structuredDefinitionHash});
 
     const bool generated = isStructured ? structuredCompiled : binding->compile(compileRequest, compileResult);
+    if (generated && !compileResult.pending.sources.empty())
+    {
+        summary.pending = std::move(compileResult.pending);
+        summary.assets.push_back(std::move(outcome));
+        return;
+    }
     const bool compiled = generated && AppendAssetDependencies(options, database, meta.id, compileResult.references, compileResult.dependencies, compileResult.error) && binding->MergeDependencyHints(options, database, source, meta, compileResult.dependencies, compileResult.error);
     for (const auto& diagnostic : compileResult.diagnostics)
     {

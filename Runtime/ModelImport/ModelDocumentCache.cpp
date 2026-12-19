@@ -37,7 +37,7 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 constexpr uint64_t kMaxIndexBytes = 64ull << 20;
 constexpr size_t kChunkBytes = 4u << 20;
-constexpr uint32_t kCacheVersion = 4;
+constexpr uint32_t kCacheVersion = 5;
 static_assert(sizeof(Vertex) == 14 * sizeof(float) && std::is_trivially_copyable_v<Vertex>);
 
 bool Cancelled(const ModelReadRequest& request)

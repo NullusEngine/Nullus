@@ -34,7 +34,7 @@ namespace NLS::Editor
 namespace
 {
 #if defined(_WIN32)
-constexpr int kImportProtocol = 3;
+constexpr int kImportProtocol = 4;
 
 void ResolveWorkerInputs(const std::filesystem::path& directory, const std::filesystem::path& source,
                          const Core::AssetMeta& meta, const Core::RegisteredImporter& importer,
@@ -398,6 +398,7 @@ AssetImportWorkerResult SubmitOnSlot(
         {"targetMaxTextureSize", request.targetMaxTextureSize},
         {"maxTextureSize", request.maxTextureSize},
         {"force", request.force},
+        {"continuation", request.modelContinuation},
     };
     for (const auto& manifest : request.pendingManifests)
     {
@@ -460,6 +461,27 @@ AssetImportWorkerResult SubmitOnSlot(
             if (progress)
                 progress(message.value("stage", std::string{}), message.value("message", std::string{}));
             continue;
+        }
+        if (type == "dependencies")
+        {
+            result.revision = message.value("revision", std::string{});
+            if (message.value("protocol", 0) != kImportProtocol || result.revision.size() != 64 || !request.modelContinuation.empty() || !message.contains("sources") || !message["sources"].is_array() || message["sources"].empty())
+            {
+                result.error = "Invalid import dependency plan.";
+                return result;
+            }
+            for (const auto& id : message["sources"])
+            {
+                const auto guid = id.is_string() ? Guid::TryParse(id.get<std::string>()) : std::nullopt;
+                if (!guid || !guid->IsValid())
+                {
+                    result.error = "Invalid import dependency identity.";
+                    return result;
+                }
+                result.requiredSources.emplace_back(*guid);
+            }
+            result.status = AssetImportWorkerResult::Status::Dependencies;
+            return result;
         }
         if (type == "done")
         {
@@ -794,12 +816,25 @@ int RunAssetImportWorkerLoop(const std::string& protocolHandleValue)
                 throw std::runtime_error("This importer must run in the editor process.");
 
             ResolveWorkerInputs(job.at("sourceDatabasePath").get<std::string>(), source, *meta, *importer, database, options);
+            if (meta->assetType == Core::AssetType::ModelScene)
+            {
+                options.modelContinuation = job.at("continuation").get<std::string>();
+                options.force = options.force || !options.modelContinuation->empty();
+            }
             const auto summary = NLS::Cook::AssetCompiler::CookAsset(
                 options,
                 source,
                 *meta,
                 database,
                 true);
+            if (!summary.pending.sources.empty())
+            {
+                auto sources = nlohmann::json::array();
+                for (const auto& id : summary.pending.sources)
+                    sources.push_back(id.ToString());
+                writeLine(nlohmann::json{{"type", "dependencies"}, {"protocol", kImportProtocol}, {"id", jobId}, {"revision", summary.pending.revision}, {"sources", std::move(sources)}}.dump());
+                continue;
+            }
             nlohmann::json manifests = nlohmann::json::array();
             std::unordered_set<std::string> seenChanged;
             if (summary.Succeeded())

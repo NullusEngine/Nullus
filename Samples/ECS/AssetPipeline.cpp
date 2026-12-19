@@ -90,7 +90,9 @@ int main()
         } mount{dataRoot, source.get()};
         std::filesystem::remove_all(project / "Library"); // This uniquely-created demo project owns the cache.
         RuntimeWorld runtime; RegisterTransformSystem(runtime.GetWorld());
-        runtime.ConfigureAssets(std::make_shared<EA::RuntimeAssetDatabase>(std::move(*manifest)), dataRoot);
+        auto playerDatabase = std::make_shared<EA::RuntimeAssetDatabase>(std::move(*manifest));
+        auto service = std::make_shared<EA::AssetLoadService>(std::move(playerDatabase), dataRoot, nullptr);
+        runtime.ConfigureAssets(std::make_shared<EA::ECSAssetLoader>(std::move(service)));
         const auto request = runtime.RequestSceneAsset(1, {sceneMeta.id, "ecs-scene:main"}, {.sceneOwner = 17});
         const auto loaded = runtime.Streaming().Wait(request);
         if (loaded.status != SceneLoadStatus::Loaded) throw std::runtime_error(loaded.error);

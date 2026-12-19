@@ -1250,7 +1250,7 @@ bool AssetLoadService::Register(
     if (FindBuiltinLoader(registration.cppType, registration.artifactType, registration.loaderId, this, nullptr))
     {
         if (error)
-            *error = MakeError(AssetLoadErrorCode::CodecUnavailable, "A built-in decoder already owns this asset route.");
+            *error = MakeError(AssetLoadErrorCode::CodecUnavailable, "Typed runtime asset loader route is already registered.");
         return false;
     }
     auto& routes = m_resourceLoaders[registration.cppType];

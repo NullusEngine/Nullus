@@ -6,6 +6,7 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "Assets/Asset.h"
@@ -431,16 +432,30 @@ TEST(AssetTypeRegistryTests, TypedVfxSourcesRoundTripAuthoredFieldsAndGraphData)
     namespace VFX = NLS::VFX;
     const auto root = std::filesystem::path(NLS_ROOT_DIR) / "Templates/VFX/Examples/TypedStages";
     std::string error;
-    const auto expectGenericArchiveRejected = [](const auto& asset)
+    const auto checkArchive = [](const auto& asset, const std::string& source)
     {
         nlohmann::json payload;
-        EXPECT_THROW(NLS::Core::AssetDefinitionSerializer::SerializeValue(
-            NLS::meta::Variant(asset, NLS::meta::variant_policy::NoCopy {}), payload), std::invalid_argument);
+        NLS::Core::AssetDefinitionSerializer::SerializeValue(
+            NLS::meta::Variant(asset, NLS::meta::variant_policy::NoCopy{}), payload);
+        const auto document = nlohmann::json::parse(source);
+        EXPECT_EQ(payload, document);
+        std::vector<uint8_t> binary;
+        std::string diagnostic;
+        ASSERT_TRUE(NLS::Core::AssetDefinitionSerializer::SerializeTransfer(
+            asset, NLS::SerializationFormat::Binary, binary, diagnostic))
+            << diagnostic;
+        std::remove_cvref_t<decltype(asset)> restored;
+        ASSERT_TRUE(NLS::Core::AssetDefinitionSerializer::DeserializeTransfer(
+            restored, NLS::SerializationFormat::Binary, binary.data(), binary.size(), diagnostic))
+            << diagnostic;
+        nlohmann::json roundTrip;
+        NLS::Core::AssetDefinitionSerializer::SerializeTransfer(restored, roundTrip);
+        EXPECT_EQ(roundTrip, document);
     };
     VFX::System system, copy;
     ASSERT_TRUE(VFX::Load(root / "TypedSystem.vfx", system, error)) << error;
     const auto systemSource = VFX::Serialize(system);
-    expectGenericArchiveRejected(system);
+    checkArchive(system, systemSource);
     ASSERT_TRUE(VFX::Deserialize(systemSource, copy, error)) << error;
     EXPECT_EQ(VFX::Serialize(copy), systemSource);
     VFX::ScriptAsset script, scriptCopy;
@@ -450,7 +465,7 @@ TEST(AssetTypeRegistryTests, TypedVfxSourcesRoundTripAuthoredFieldsAndGraphData)
     script.versions.front().description = "Typed state settings";
     script.versions.front().inputs.front().metadata.tooltip = "Exact integer default";
     const auto scriptSource = VFX::SerializeScript(script);
-    expectGenericArchiveRejected(script);
+    checkArchive(script, scriptSource);
     ASSERT_TRUE(VFX::DeserializeScript(scriptSource, scriptCopy, error)) << error;
     EXPECT_EQ(VFX::SerializeScript(scriptCopy), scriptSource);
     EXPECT_EQ(scriptCopy.versions.front().description, "Typed state settings");
@@ -465,7 +480,7 @@ TEST(AssetTypeRegistryTests, TypedVfxSourcesRoundTripAuthoredFieldsAndGraphData)
     VFX::EmitterSource emitter, emitterCopy;
     ASSERT_TRUE(VFX::LoadEmitterSource(root / "TypedEmitter.vfxemitter", emitter, error)) << error;
     const auto emitterSource = VFX::SerializeEmitterSource(emitter);
-    expectGenericArchiveRejected(emitter);
+    checkArchive(emitter, emitterSource);
     ASSERT_TRUE(VFX::DeserializeEmitterSource(emitterSource, emitterCopy, error)) << error;
     EXPECT_EQ(VFX::SerializeEmitterSource(emitterCopy), emitterSource);
 

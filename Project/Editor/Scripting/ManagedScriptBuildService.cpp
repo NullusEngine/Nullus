@@ -513,8 +513,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         "set \"TMP=" + scratchRoot.string() + "\" && "
         "set \"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1\" && "
         "set \"DOTNET_NOLOGO=1\" && "
-        "set \"DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\" && "
-        "set \"NLS_MANAGED_BUILD_SERIALIZATION=-m:1\" && ";
+        "set \"DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\" && ";
 #else
     const auto environmentPrefix =
         "NLS_DOTNET_STATE_ROOT=" + Quote(dotnetStateRoot) + " "
@@ -527,10 +526,14 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         "DOTNET_NOLOGO=1 "
         "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 ";
 #endif
+    // The generator, engine, managed and project builds share one staging directory, so they must not
+    // run concurrently. Pass the serialization to MSBuild directly; an environment variable named for
+    // it was never read by any project file, which left the builds parallel on every host.
+    const std::string serialization = " -m:1";
     const auto generatorBuild = environmentPrefix + dotnetCommand + " build " + Quote(generatorProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
-        " -p:ErrorLog=" + Quote(outputRoot / "generator.sarif");
+        " -p:ErrorLog=" + Quote(outputRoot / "generator.sarif") + serialization;
     const auto engineBuild = dotnetCommand + " build " + Quote(engineProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
@@ -538,7 +541,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusForceScriptGenerator=true" + schemaArgument +
         " -p:NullusScriptGeneratorPath=" + Quote(staging / "Nullus.ScriptGenerator.dll") +
         " -p:NullusUseScriptAnalysis=false" +
-        " -p:ErrorLog=" + Quote(outputRoot / "engine.sarif");
+        " -p:ErrorLog=" + Quote(outputRoot / "engine.sarif") + serialization;
     const auto managedBuild = dotnetCommand + " build " + Quote(managedProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
@@ -546,7 +549,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusForceScriptGenerator=true" + schemaArgument +
         " -p:NullusScriptGeneratorPath=" + Quote(staging / "Nullus.ScriptGenerator.dll") +
         " -p:NullusUseScriptAnalysis=false" +
-        " -p:ErrorLog=" + Quote(outputRoot / "managed.sarif");
+        " -p:ErrorLog=" + Quote(outputRoot / "managed.sarif") + serialization;
     const auto gameBuild = dotnetCommand + " build " + Quote(project) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo" +
@@ -558,7 +561,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusUseScriptAnalysis=false" +
         " -p:DebugType=portable -p:DebugSymbols=true -p:Optimize=false" +
         " -p:Deterministic=true -p:OutputPath=" + Quote(staging) +
-        " -p:ErrorLog=" + Quote(diagnostics);
+        " -p:ErrorLog=" + Quote(diagnostics) + serialization;
     const auto editorScriptsBuild = dotnetCommand + " build " + Quote(editorScriptsProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo" +
@@ -570,7 +573,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusUseScriptAnalysis=false" +
         " -p:DebugType=portable -p:DebugSymbols=true -p:Optimize=false" +
         " -p:Deterministic=true -p:OutputPath=" + Quote(staging) +
-        " -p:ErrorLog=" + Quote(outputRoot / "editor-scripts.sarif");
+        " -p:ErrorLog=" + Quote(outputRoot / "editor-scripts.sarif") + serialization;
     return generatorBuild + " && " + environmentPrefix + managedBuild +
         " && " + environmentPrefix + engineBuild +
         " && " + environmentPrefix + gameBuild +

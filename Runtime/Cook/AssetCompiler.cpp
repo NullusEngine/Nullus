@@ -364,35 +364,17 @@ AssetTypeInfo MakeTypeInfo(
 {
     AssetTypeInfo info;
     info.importerId = !binding.importerId.empty() ? binding.importerId : descriptor.importerId;
-    const auto primaryType = binding.primaryArtifactType;
-    const auto& routes = descriptor.artifactRoutes;
-    auto route = routes.end();
-    if (primaryType == ArtifactType::Unknown)
-    {
-        if (descriptor.definition && descriptor.definition->genericSerializer)
-        {
-            route = std::find_if(routes.begin(), routes.end(), [](const auto& candidate)
-            {
-                return candidate.artifactType == ArtifactType::Structured;
-            });
-        }
-        if (route == routes.end() && routes.size() == 1u)
-            route = routes.begin();
-    }
-    else
-    {
-        route = std::find_if(routes.begin(), routes.end(), [primaryType](const auto& candidate)
-        {
-            return candidate.artifactType == primaryType;
-        });
-    }
-    if (route == routes.end() || route->artifactType == ArtifactType::Unknown)
+    const auto primaryType = descriptor.definition && descriptor.definition->genericSerializer && binding.primaryArtifactType == ArtifactType::Unknown ?
+                                 ArtifactType::Structured :
+                                 binding.primaryArtifactType;
+    const auto* route = descriptor.FindRoute(primaryType, binding.loaderId, binding.codecId);
+    if (!route)
         return info;
 
     info.artifactType = route->artifactType;
     info.codecId = route->codecId;
     const std::string artifactName = Core::ArtifactSchemaName(route->artifactType);
-    info.loaderId = route->loaderId.empty() ? artifactName : route->loaderId;
+    info.loaderId = route->loaderId;
     const auto suffix = binding.primarySuffix;
     info.subAssetKey = artifactName + ":" + (suffix.empty() ? StemOf(source) : std::string(suffix));
     return info;

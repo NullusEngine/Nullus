@@ -100,6 +100,14 @@ STRUCT(NLS_CORE_API AssetTypeDescriptor)
     std::optional<AssetDefinitionBinding> definition;
     NLS::Vector<AssetArtifactRoute, NLS::Base::AllocationCategory::Engine> artifactRoutes;
 
+    /// @brief Selects a unique declared output matching the supplied identities.
+    /// @param kind Requested artifact type, or Unknown for an unqualified search.
+    /// @param loader Optional development loader identifier.
+    /// @param codec Optional serialized codec identifier.
+    /// @return Matching route, or null for an absent or ambiguous selection.
+    [[nodiscard]] const AssetArtifactRoute* FindRoute(
+        ArtifactType kind, std::string_view loader = {}, std::string_view codec = {}) const;
+
     [[nodiscard]] AssetTypeId Id() const
     {
         return MakeAssetTypeId(stableId);
@@ -135,6 +143,14 @@ public:
     [[nodiscard]] const AssetTypeDescriptor* FindDefinition(meta::TypeKey typeKey) const;
     [[nodiscard]] const AssetTypeDescriptor* FindByExtension(
         const std::filesystem::path& path) const;
+
+    /// @brief Resolves a runtime route across all producers of an artifact.
+    /// @param kind Serialized artifact type.
+    /// @param loader Optional loader from a development manifest.
+    /// @param codec Optional codec from a serialized type table.
+    /// @return The shared route, or null if no unambiguous mapping exists.
+    [[nodiscard]] const AssetArtifactRoute* FindRoute(
+        ArtifactType kind, std::string_view loader = {}, std::string_view codec = {}) const;
 
     [[nodiscard]] std::vector<const AssetTypeDescriptor*> All() const;
 

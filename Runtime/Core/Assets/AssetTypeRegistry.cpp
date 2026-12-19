@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -105,10 +106,9 @@ AssetTypeDescriptor Make(
         capabilities};
     for (const auto artifactType : descriptor.artifactTypes)
     {
-        descriptor.artifactRoutes.push_back({
-            artifactType,
-            ArtifactSchemaName(artifactType),
-            descriptor.runtimeLoaderId});
+        descriptor.artifactRoutes.push_back({artifactType,
+                                             ArtifactSchemaName(artifactType),
+                                             descriptor.runtimeLoaderId.empty() || artifactType != descriptor.artifactTypes.front() ? ArtifactSchemaName(artifactType) : descriptor.runtimeLoaderId});
     }
     return descriptor;
 }
@@ -128,10 +128,10 @@ const std::vector<AssetTypeDescriptor>& BuiltinAssetDescriptors()
                 std::vector<std::string> extensions;
                 for(const auto& entry:NLS::Render::ModelFormats)extensions.emplace_back(entry.extension);
                 return extensions; }(),
-             {ArtifactType::Model, ArtifactType::Mesh, ArtifactType::Material, ArtifactType::Texture, ArtifactType::Prefab, ArtifactType::SkeletalMesh, ArtifactType::Skeleton, ArtifactType::Skin, ArtifactType::AnimationClip, ArtifactType::MorphTarget, ArtifactType::MeshDistanceField},
+             {ArtifactType::Model, ArtifactType::Mesh, ArtifactType::Material, ArtifactType::Texture, ArtifactType::Prefab, ArtifactType::SkeletalMesh, ArtifactType::Skeleton, ArtifactType::Skin, ArtifactType::AnimationClip, ArtifactType::MorphTarget, ArtifactType::MeshDistanceField, ArtifactType::MeshDistanceFieldSource},
              {},
              source | compile | runtime | platform | AssetTypeCapability::GeneratedSubAssets),
-        Make(AssetType::Texture, "texture", "texture", 1u, {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".dds", ".hdr", ".exr"}, {ArtifactType::Texture}, "texture", source | compile | runtime | platform),
+        Make(AssetType::Texture, "texture", "texture", 1u, {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".dds", ".hdr", ".exr"}, {ArtifactType::Texture, ArtifactType::Sprite}, "texture", source | compile | runtime | platform | AssetTypeCapability::GeneratedSubAssets),
         Make(AssetType::Shader, "shader", "shader", 6u, {".shader", ".hlsl", ".glsl"}, {ArtifactType::Shader}, "shader", source | compile | runtime | platform | AssetTypeCapability::GeneratedSubAssets),
         Make(AssetType::Material, "material", "material", 3u, {".mat"}, {ArtifactType::Material}, "material", source | compile | runtime),
         Make(AssetType::Audio, "audio", "audio", 1u, {".wav", ".mp3", ".ogg"}, {ArtifactType::Audio}, "audio", source | compile | runtime | platform),
@@ -261,8 +261,7 @@ void AssetTypeRegistry::RegisterReflectedTypes()
                     descriptor.sourceExtensions = {".asset." + name};
             }
 
-            const bool generic = descriptor.type == AssetType::Unknown && descriptor.artifactRoutes.empty() &&
-                !descriptor.Has(AssetTypeCapability::BuildOnly);
+            const bool generic = descriptor.type == AssetType::Unknown && !descriptor.Has(AssetTypeCapability::BuildOnly) && (descriptor.artifactRoutes.empty() || (descriptor.artifactRoutes.size() == 1u && descriptor.artifactRoutes.front().artifactType == ArtifactType::Structured && descriptor.artifactRoutes.front().structuredPayload));
             if (generic)
             {
                 descriptor.category = AssetCategory::NativeDocument;
@@ -270,8 +269,9 @@ void AssetTypeRegistry::RegisterReflectedTypes()
                 descriptor.capabilities = AssetTypeCapability::Document | AssetTypeCapability::SourceImport |
                     AssetTypeCapability::Compile | AssetTypeCapability::RuntimeLoad | AssetTypeCapability::SharedCompiler;
                 descriptor.artifactTypes = {ArtifactType::Structured};
-                descriptor.runtimeLoaderId = descriptor.importerId;
-                descriptor.artifactRoutes = {{ArtifactType::Structured, descriptor.importerId, descriptor.runtimeLoaderId, true}};
+                if (descriptor.artifactRoutes.empty())
+                    descriptor.artifactRoutes = {{ArtifactType::Structured, descriptor.importerId, descriptor.importerId, true}};
+                descriptor.runtimeLoaderId = descriptor.artifactRoutes.front().loaderId;
             }
             if (descriptor.moduleId.empty())
                 descriptor.moduleId = descriptor.stableId.substr(0, descriptor.stableId.find(':'));
@@ -279,6 +279,8 @@ void AssetTypeRegistry::RegisterReflectedTypes()
             auto binding = descriptor.definition.value_or(
                 AssetDefinitionBinding {type.GetKey(), descriptor.stableId, descriptor.schemaVersion, generic});
             binding.definitionTypeKey = type.GetKey();
+            if (generic)
+                binding.genericSerializer = true;
             if (binding.schemaId.empty() || binding.schemaVersion == 0u)
                 throw std::runtime_error("Invalid asset schema for '" + type.GetName() + "'.");
             descriptor.definition = std::move(binding);
@@ -299,6 +301,8 @@ std::string AssetTypeRegistry::RegisterTypes(std::vector<AssetTypeDescriptor> de
     if (m_frozen)
         return "The asset type registry is frozen.";
 
+    std::map<std::pair<ArtifactType, std::string>, std::string> codecs;
+    std::map<std::pair<ArtifactType, std::string>, std::string> loaders;
     std::unordered_set<std::string> ids;
     std::unordered_set<std::string> extensions;
     for (const auto& descriptor : m_descriptors)
@@ -320,6 +324,17 @@ std::string AssetTypeRegistry::RegisterTypes(std::vector<AssetTypeDescriptor> de
                 descriptor.moduleId + "'.";
         }
 
+        for (const auto& route : descriptor.artifactRoutes)
+        {
+            if (!descriptor.FindRoute(route.artifactType, route.loaderId, route.codecId))
+                return "Ambiguous artifact route for " + descriptor.stableId;
+            if (route.artifactType <= ArtifactType::Unknown || route.artifactType >= ArtifactType::Count || route.codecId.empty() || route.loaderId.empty())
+                return "Incomplete artifact route for " + descriptor.stableId;
+            const auto codec = codecs.try_emplace(std::make_pair(route.artifactType, route.loaderId), route.codecId).first;
+            const auto loader = loaders.try_emplace(std::make_pair(route.artifactType, route.codecId), route.loaderId).first;
+            if (codec->second != route.codecId || loader->second != route.loaderId)
+                return "Conflicting artifact route for " + descriptor.stableId;
+        }
         for (const auto& extension : descriptor.sourceExtensions)
         {
             if (extension.size() <= 1 || extension.front() != '.' ||
@@ -346,6 +361,41 @@ void AssetTypeRegistry::Freeze()
 bool AssetTypeRegistry::IsFrozen()
 {
     return Mutable().m_frozen;
+}
+
+const AssetArtifactRoute* AssetTypeDescriptor::FindRoute(
+    ArtifactType kind, std::string_view loader, std::string_view codec) const
+{
+    const AssetArtifactRoute* result = nullptr;
+    for (const auto& route : artifactRoutes)
+    {
+        if ((kind != ArtifactType::Unknown && route.artifactType != kind) || (!loader.empty() && loader != route.loaderId) || (!codec.empty() && codec != route.codecId))
+            continue;
+        if (result)
+            return nullptr;
+        result = &route;
+    }
+    return result;
+}
+
+const AssetArtifactRoute* AssetTypeRegistry::FindRoute(
+    ArtifactType kind, std::string_view loader, std::string_view codec) const
+{
+    if (kind == ArtifactType::Unknown)
+        return nullptr;
+    const AssetArtifactRoute* result = nullptr;
+    for (const auto& descriptor : m_descriptors)
+    {
+        for (const auto& route : descriptor.artifactRoutes)
+        {
+            if (kind != route.artifactType || (!loader.empty() && route.loaderId != loader) || (!codec.empty() && route.codecId != codec))
+                continue;
+            if (result && (route.codecId != result->codecId || route.loaderId != result->loaderId))
+                return nullptr;
+            result = &route;
+        }
+    }
+    return result;
 }
 
 const AssetTypeDescriptor* AssetTypeRegistry::Find(const AssetType type) const

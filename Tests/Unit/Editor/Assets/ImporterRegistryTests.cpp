@@ -185,6 +185,38 @@ TEST(ImporterRegistryTests, ScriptCollisionsAreRejectedAndManagedImportersStayIn
     EXPECT_FALSE(registry.RegisterImporter(MakeEntry("missing-type", 2, 3)));
 }
 
+TEST(ImporterRegistryTests, TextureDefaultsToTheImageAndExposesSpriteAsAnExplicitOutput)
+{
+    using namespace NLS::Core;
+    ImporterRegistry registry;
+    ASSERT_TRUE(registry.RegisterImporter(MakeEntry("texture", 1, 1)));
+    const auto* texture = AssetTypeRegistry::Get().Find(AssetType::Texture);
+    ASSERT_NE(texture, nullptr);
+    const auto* importer = registry.SelectImporter(*texture, "icon.png");
+    ASSERT_NE(importer, nullptr);
+    EXPECT_EQ(importer->primaryArtifactType, ArtifactType::Texture);
+    const auto* sprite = texture->FindRoute(ArtifactType::Sprite);
+    ASSERT_NE(sprite, nullptr);
+    EXPECT_EQ(sprite->loaderId, "sprite");
+    EXPECT_EQ(sprite->codecId, "sprite");
+    EXPECT_EQ(texture->FindRoute(ArtifactType::Sprite, "texture"), nullptr);
+    EXPECT_EQ(texture->FindRoute(ArtifactType::Unknown), nullptr);
+}
+
+TEST(ImporterRegistryTests, GeneratedAndStandaloneMaterialsShareOneRuntimeRoute)
+{
+    using namespace NLS::Core;
+    const auto& types = AssetTypeRegistry::Get();
+    const auto* generated = types.Find(AssetType::ModelScene);
+    ASSERT_NE(generated, nullptr);
+    const auto* route = generated->FindRoute(ArtifactType::Material);
+    ASSERT_NE(route, nullptr);
+    const auto* runtime = types.FindRoute(ArtifactType::Material, "material", route->codecId);
+    ASSERT_NE(runtime, nullptr);
+    EXPECT_EQ(route->loaderId, runtime->loaderId);
+    EXPECT_EQ(types.FindRoute(ArtifactType::Material, "material", "texture"), nullptr);
+}
+
 TEST(ImporterRegistryTests, BuiltinsUseDescriptorRoutesAndPlatformDeclarations)
 {
     auto& registry = NLS::Core::ImporterRegistry::Instance();

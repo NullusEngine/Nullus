@@ -205,10 +205,9 @@ bool ImporterRegistry::RegisterImporter(RegisteredImporter entry, std::string* e
             entry.importerVersion = descriptor->importerVersion;
         if (!descriptor->Has(AssetTypeCapability::BuildOnly) || !entry.loaderId.empty() || !entry.codecId.empty())
         {
-            const auto& routes = descriptor->artifactRoutes;
-            const auto found = std::find_if(routes.begin(), routes.end(), [&](const AssetArtifactRoute& route)
-                                            { return (entry.primaryArtifactType == ArtifactType::Unknown || entry.primaryArtifactType == route.artifactType) && (entry.loaderId.empty() || entry.loaderId == route.loaderId) && (entry.codecId.empty() || entry.codecId == route.codecId); });
-            if (found == routes.end() || (routes.size() > 1u && entry.primaryArtifactType == ArtifactType::Unknown && entry.loaderId.empty() && entry.codecId.empty()))
+            const bool useDefault = entry.primaryArtifactType == ArtifactType::Unknown && entry.loaderId.empty() && entry.codecId.empty();
+            const auto* found = descriptor->FindRoute(entry.primaryArtifactType, useDefault ? descriptor->runtimeLoaderId : entry.loaderId, entry.codecId);
+            if (!found)
                 return reject("Missing or mismatched primary artifact route for");
             entry.primaryArtifactType = found->artifactType;
             entry.loaderId = found->loaderId;

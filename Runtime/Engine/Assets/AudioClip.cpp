@@ -1,9 +1,14 @@
 #include "AudioClip.h"
-#include "Assets/AssetLoadService.h"
+#include "Assets/AssetDecoder.h"
 #include "Assets/AudioWaveform.h"
 #include "Serialize/ObjectReferenceResolver.h"
 namespace NLS::Engine
 {
+namespace
+{
+const auto kAudioDecoder = AssetDecoder::Declare<AudioClip, ReloadAsset<AudioClip>>(Core::ArtifactType::Audio);
+} // namespace
+
 bool AudioClip::Reload(const LoadedArtifact& artifact,std::string hash,std::string& error)
 {
     if (artifact.entry.artifactType != Core::ArtifactType::Audio)

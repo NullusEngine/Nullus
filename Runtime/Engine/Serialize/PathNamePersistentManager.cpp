@@ -48,17 +48,6 @@ std::shared_ptr<const RuntimeAssetDatabase> PathNamePersistentManager::CurrentMa
     return snapshot;
 }
 
-Core::ResourceLifetimeResourceType PathNamePersistentManager::LifetimeType(Core::ArtifactType type)
-{
-    using Lifetime = Core::ResourceLifetimeResourceType;
-    static const std::unordered_map<Core::ArtifactType, Lifetime> kinds{
-        {Core::ArtifactType::Mesh, Lifetime::Mesh},
-        {Core::ArtifactType::Texture, Lifetime::Texture},
-        {Core::ArtifactType::Material, Lifetime::Material}};
-    const auto found = kinds.find(type);
-    return found == kinds.end() ? Lifetime::GenericAsset : found->second;
-}
-
 std::shared_ptr<void> PathNamePersistentManager::GetOrCreate(
     const std::string& key, AssetLoadError& error, const std::function<std::shared_ptr<void>()>& create) const
 {

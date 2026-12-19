@@ -1,10 +1,15 @@
 #include "ParticleSystemAsset.h"
-#include "Assets/AssetLoadService.h"
+#include "Assets/AssetDecoder.h"
 
 #include "Serialize/ObjectReferenceResolver.h"
 
 namespace NLS::Engine
 {
+namespace
+{
+const auto kVfxSystemDecoder = AssetDecoder::Declare<ParticleSystemAsset, ReloadAsset<ParticleSystemAsset>>(Core::ArtifactType::VfxSystem);
+} // namespace
+
 bool ParticleSystemAsset::Reload(const LoadedArtifact& artifact, std::string hash, std::string& error)
 {
     if (artifact.entry.artifactType != Core::ArtifactType::VfxSystem)

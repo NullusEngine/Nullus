@@ -32,12 +32,6 @@ NLS_ENGINE_API void BindPublishedGpuAssets(const std::shared_ptr<AssetLoadServic
     Core::MeshManager& meshes, Core::MaterialManager& materials, Core::TextureManager& textures, Core::ShaderManager& shaders,
     PublishedArtifactMissPolicy missPolicy);
 
-// Registers the GPU-backed Artifact routes that already have native payload
-// decoders. The service remains the owner of identity, cache and lifetime
-// acquisition while the existing rendering loaders own GPU construction.
-NLS_ENGINE_API bool RegisterBuiltinGpuAssetLoaders(
-    AssetLoadService& service,
-    AssetLoadError* error = nullptr);
 NLS_ENGINE_API std::shared_ptr<Render::Texture2D> CreateTextureFromDecodedArtifact(
     const Render::TextureArtifactData& artifact, const std::filesystem::path& path, AssetLoadError& error);
 }

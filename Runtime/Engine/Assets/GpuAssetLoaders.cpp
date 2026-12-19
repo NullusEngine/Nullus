@@ -1,6 +1,7 @@
 #include "GpuAssetLoaders.h"
 
 #include "AssetLoadService.h"
+#include "AssetDecoder.h"
 #include "Serialize/PathNamePersistentManager.h"
 #include "Core/ResourceManagement/MeshManager.h"
 #include "Core/ResourceManagement/MaterialManager.h"
@@ -120,6 +121,8 @@ std::shared_ptr<Render::Shader> DecodeShaderResource(const LoadedArtifact& artif
             [](Render::Shader* value)
             { Render::ShaderLoader::Destroy(value); }};
 }
+const auto kShaderDecoder = AssetDecoder::Declare<Render::Shader, DecodeShaderResource>(
+    Core::ArtifactType::Shader, AssetDecoder::Lifetime::GenericAsset);
 
 std::shared_ptr<Render::Texture2D> DecodeTexture2DResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -144,6 +147,8 @@ std::shared_ptr<Render::Texture2D> DecodeTexture2DResource(const LoadedArtifact&
     }
     return CreateTextureFromDecodedArtifact(*decoded, artifact.resolvedPath, decodeError);
 }
+const auto kTexture2DDecoder = AssetDecoder::Declare<Render::Texture2D, DecodeTexture2DResource>(
+    Core::ArtifactType::Texture, AssetDecoder::Lifetime::Texture);
 
 std::shared_ptr<Render::TextureCube> DecodeTextureCubeResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -161,6 +166,8 @@ std::shared_ptr<Render::TextureCube> DecodeTextureCubeResource(const LoadedArtif
         decodeError = {};
     return texture;
 }
+const auto kTextureCubeDecoder = AssetDecoder::Declare<Render::TextureCube, DecodeTextureCubeResource>(
+    Core::ArtifactType::Texture, AssetDecoder::Lifetime::Texture);
 
 std::shared_ptr<Render::Mesh> DecodeMeshResource(const LoadedArtifact& artifact, AssetLoadError& decodeError)
 {
@@ -173,6 +180,8 @@ std::shared_ptr<Render::Mesh> DecodeMeshResource(const LoadedArtifact& artifact,
     decodeError = {};
     return std::shared_ptr<Render::Mesh>(Render::Mesh::CreateFromArtifact(*bundle));
 }
+const auto kMeshDecoder = AssetDecoder::Declare<Render::Mesh, DecodeMeshResource>(
+    Core::ArtifactType::Mesh, AssetDecoder::Lifetime::Mesh);
 
 template<typename Load>
 std::shared_ptr<Render::Material> DecodeMaterialResource(const LoadedArtifact& artifact, AssetLoadError& decodeError, const Load& load)
@@ -365,77 +374,16 @@ std::shared_ptr<Render::Material> DecodeMaterialResource(const LoadedArtifact& a
         });
 }
 
-} // namespace
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Shader>) const
+std::shared_ptr<Render::Material> DecodeMaterial(const LoadedArtifact& artifact, AssetLoadError& error,
+                                                 AssetLoadService* service, const PathNamePersistentManager* player)
 {
-    if (artifact.entry.artifactType != Core::ArtifactType::Shader)
-    {
-        error = {AssetLoadErrorCode::TypeMismatch, "Expected a Shader serialized file."};
-        return {};
-    }
-    return DecodeShaderResource(artifact, error);
-}
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Texture2D>) const
-{
-    if (artifact.entry.artifactType != Core::ArtifactType::Texture)
-    {
-        error = {AssetLoadErrorCode::TypeMismatch, "Expected a Texture2D serialized file."};
-        return {};
-    }
-    return DecodeTexture2DResource(artifact, error);
-}
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::TextureCube>) const
-{
-    if (artifact.entry.artifactType != Core::ArtifactType::Texture)
-    {
-        error = {AssetLoadErrorCode::TypeMismatch, "Expected a TextureCube serialized file."};
-        return {};
-    }
-    return DecodeTextureCubeResource(artifact, error);
-}
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Mesh>) const
-{
-    if (artifact.entry.artifactType != Core::ArtifactType::Mesh)
-    {
-        error = {AssetLoadErrorCode::TypeMismatch, "Expected a Mesh serialized file."};
-        return {};
-    }
-    return DecodeMeshResource(artifact, error);
-}
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Material>) const
-{
-    if (artifact.entry.artifactType != Core::ArtifactType::Material)
-    {
-        error = {AssetLoadErrorCode::TypeMismatch, "Expected a Material serialized file."};
-        return {};
-    }
     return DecodeMaterialResource(artifact, error, [&]<typename T>(const RuntimeAssetManifestEntry* entry)
-                                  { return Load<T>(entry->Reference(), {}, error); });
+                                  {
+        if (player)
+            return player->Load<T>(entry->Reference(), {}, error);
+        return AssetDecoder::LoadDependency<T>(*service, artifact, entry, error); });
 }
-
-bool RegisterBuiltinGpuAssetLoaders(AssetLoadService& service, AssetLoadError* error)
-{
-    if (!service.Register<Render::Shader>(Core::ArtifactType::Shader, "shader", Core::ResourceLifetimeResourceType::GenericAsset, DecodeShaderResource, {}, error))
-        return false;
-    if (!service.Register<Render::Texture2D>(Core::ArtifactType::Texture, "texture", Core::ResourceLifetimeResourceType::Texture, DecodeTexture2DResource, {}, error))
-        return false;
-    if (!service.Register<Render::TextureCube>(Core::ArtifactType::Texture, "texture", Core::ResourceLifetimeResourceType::Texture, DecodeTextureCubeResource, {}, error))
-        return false;
-    if (!service.Register<Render::Mesh>(Core::ArtifactType::Mesh, "mesh", Core::ResourceLifetimeResourceType::Mesh, DecodeMeshResource, {}, error))
-        return false;
-    if (!service.Register<Render::Material>(Core::ArtifactType::Material, "material", Core::ResourceLifetimeResourceType::Material, [&service](const LoadedArtifact& artifact, AssetLoadError& decodeError)
-                                            { return DecodeMaterialResource(artifact, decodeError, [&]<typename T>(const RuntimeAssetManifestEntry* entry)
-                                                                            { return service.LoadResolved<T>(artifact.snapshot, entry, {}, decodeError, Core::ResourceLifetimeOwnerKind::SceneInstance); }); },
-                                            {},
-                                            error))
-        return false;
-    if (error)
-        *error = {};
-    return true;
-}
-}
+const auto kMaterialDecoder = AssetDecoder::Declare<Render::Material, DecodeMaterial>(
+    Core::ArtifactType::Material, AssetDecoder::Lifetime::Material);
+} // namespace
+} // namespace NLS::Engine

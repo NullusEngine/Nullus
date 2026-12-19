@@ -1,9 +1,14 @@
 #include "Serialize/ObjectReferenceResolver.h"
 #include "Assets/SpriteAsset.h"
-#include "Assets/AssetLoadService.h"
+#include "Assets/AssetDecoder.h"
 
 namespace NLS::Engine
 {
+namespace
+{
+const auto kSpriteDecoder = AssetDecoder::Declare<SpriteAsset, ReloadAsset<SpriteAsset>>(Core::ArtifactType::Sprite);
+} // namespace
+
 bool SpriteAsset::Reload(const LoadedArtifact& artifact, std::string hash, std::string& error)
 {
     if (artifact.entry.artifactType != Core::ArtifactType::Sprite)

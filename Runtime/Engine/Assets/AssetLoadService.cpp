@@ -1,14 +1,9 @@
 #include "AssetLoadService.h"
 #include "GpuAssetLoaders.h"
+#include "AssetDecoder.h"
 #include "Serialize/PersistentManager.h"
 #include "Serialize/PathNamePersistentManager.h"
 #include "Serialize/ObjectGraphDocument.h"
-#include "Assets/AudioClip.h"
-#include "Assets/AnimationAsset.h"
-#include "Assets/SpriteAsset.h"
-#include "Assets/ParticleSystemAsset.h"
-#include <VFX/Authoring/VfxLibrary.h>
-#include <AnimationCompiler/AnimationCompiler.h>
 #include <UI/Documents/UIDocument.h>
 #include <UI/Styling/UIStyleSheet.h>
 #include <UI/Text/UILocalizationTable.h>
@@ -168,27 +163,6 @@ void CancelAsyncAssetJob(void* userData)
     job->state->preparedCondition.notify_all();
 }
 
-template<typename T>
-std::shared_ptr<T> DecodeObjectAsset(const LoadedArtifact& artifact, AssetLoadError& error)
-{
-    auto value = std::make_shared<T>();
-    std::string message;
-    if (value->Reload(artifact, artifact.entry.contentHash, message))
-        return value;
-    error = {AssetLoadErrorCode::DecodeFailed, std::move(message)};
-    return {};
-}
-
-std::shared_ptr<AnimationAsset> DecodeAnimation(const LoadedArtifact& artifact, AssetLoadError& error)
-{
-    auto animation = std::make_shared<AnimationAsset>();
-    std::string message;
-    if (animation->Reload(artifact, artifact.entry.artifactType, artifact.entry.contentHash, message))
-        return animation;
-    error = {AssetLoadErrorCode::DecodeFailed, std::move(message)};
-    return {};
-}
-
 std::string_view ArtifactPayloadText(const LoadedArtifact& artifact)
 {
     const auto& bytes = artifact.container.payload;
@@ -209,6 +183,8 @@ std::shared_ptr<UI::UIDocument> DecodeUIDocument(const LoadedArtifact& artifact,
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
+const auto kUIDocumentDecoder = AssetDecoder::Declare<UI::UIDocument, DecodeUIDocument>(
+    Core::ArtifactType::VisualTreeAsset, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::VisualTreeAsset);
 
 std::shared_ptr<UI::UIStyleSheet> DecodeUIStyleSheet(const LoadedArtifact& artifact, AssetLoadError& error)
 {
@@ -224,6 +200,8 @@ std::shared_ptr<UI::UIStyleSheet> DecodeUIStyleSheet(const LoadedArtifact& artif
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
+const auto kUIStyleSheetDecoder = AssetDecoder::Declare<UI::UIStyleSheet, DecodeUIStyleSheet>(
+    Core::ArtifactType::UIStyleSheet, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::UIStyleSheet);
 
 std::shared_ptr<UI::UILocalizationTable> DecodeUILocalizationTable(const LoadedArtifact& artifact, AssetLoadError& error)
 {
@@ -239,38 +217,67 @@ std::shared_ptr<UI::UILocalizationTable> DecodeUILocalizationTable(const LoadedA
     error = {AssetLoadErrorCode::DecodeFailed, diagnostics.empty() ? "Invalid UI artifact." : diagnostics.front().path + ": " + diagnostics.front().message};
     return {};
 }
+const auto kUILocalizationTableDecoder = AssetDecoder::Declare<UI::UILocalizationTable, DecodeUILocalizationTable>(
+    Core::ArtifactType::LocalizationTable, AssetDecoder::Lifetime::GenericAsset, Core::AssetType::LocalizationTable);
 
-template<typename T, typename Decode>
-void RegisterUiLoader(AssetLoadService& service, Core::AssetType assetType,
-                      Core::ArtifactType artifactType, Decode decode)
+constinit const AssetDecoder* decoders = nullptr;
+} // namespace
+
+AssetDecoder::AssetDecoder(std::type_index resource, Core::ArtifactType artifactType, Lifetime category,
+                           std::string token, Decode function, Core::AssetType descriptor)
+    : cppType(resource)
+    , type(artifactType)
+    , lifetime(category)
+    , typeToken(std::move(token))
+    , decode(function)
+    , descriptorType(descriptor)
+    , next(decoders)
 {
-    const auto* descriptor = Core::FindAssetTypeDescriptor(assetType);
-    if (!descriptor)
-        throw std::logic_error("UI asset type is missing from AssetTypeRegistry.");
-    const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(),
-        [artifactType](const auto& candidate) { return candidate.artifactType == artifactType; });
-    if (route == descriptor->artifactRoutes.end())
-        throw std::logic_error("UI asset type has no matching Artifact Route.");
-
-    AssetLoadError registrationError;
-    if (!service.Register<T>(*route, Core::ResourceLifetimeResourceType::GenericAsset, std::move(decode), {}, &registrationError))
-        throw std::logic_error(registrationError.message);
-}
-}
-
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UIDocument>) const
-{
-    return DecodeUIDocument(artifact, error);
+    decoders = this;
 }
 
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UIStyleSheet>) const
+Core::ResourceLifetimeResourceType AssetLoadService::BuiltinLifetime(std::type_index cppType, Core::ArtifactType type)
 {
-    return DecodeUIStyleSheet(artifact, error);
+    for (const auto* item = decoders; item; item = item->next)
+        if (item->cppType == cppType && item->type == type)
+            return item->lifetime;
+    return Core::ResourceLifetimeResourceType::GenericAsset;
 }
 
-std::shared_ptr<void> PathNamePersistentManager::Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UILocalizationTable>) const
+std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::FindBuiltinLoader(
+    std::type_index cppType, Core::ArtifactType type, std::string_view identity, AssetLoadService* service,
+    const PathNamePersistentManager* player)
 {
-    return DecodeUILocalizationTable(artifact, error);
+    for (const auto* item = decoders; item; item = item->next)
+    {
+        if (item->cppType != cppType || item->type != type)
+            continue;
+        ResourceLoaderRegistration result;
+        result.cppType = cppType;
+        result.artifactType = type;
+        result.lifetimeType = item->lifetime;
+        result.runtimeTypeToken = item->typeToken;
+        result.codecId = Core::ArtifactSchemaName(type);
+        result.loaderId = result.codecId;
+        if (item->descriptorType != Core::AssetType::Unknown)
+        {
+            const auto* descriptor = Core::FindAssetTypeDescriptor(item->descriptorType);
+            if (!descriptor)
+                return std::nullopt;
+            const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(), [type](const auto& candidate)
+                                            { return candidate.artifactType == type; });
+            if (route == descriptor->artifactRoutes.end())
+                return std::nullopt;
+            result.loaderId = route->loaderId;
+            result.codecId = route->codecId;
+        }
+        if (identity != (player ? result.codecId : result.loaderId))
+            return std::nullopt;
+        result.decode = [item, service, player](const LoadedArtifact& artifact, AssetLoadError& error)
+        { return item->decode(artifact, error, service, player); };
+        return result;
+    }
+    return std::nullopt;
 }
 
 AssetLoadService::AssetLoadService(
@@ -289,24 +296,6 @@ AssetLoadService::AssetLoadService(std::shared_ptr<const RuntimeAssetDatabase> d
     , m_lifetimeRegistry(lifetimeRegistry)
 {
     if (!m_database) throw std::invalid_argument("AssetLoadService requires a runtime asset database.");
-    if (m_lifetimeRegistry == nullptr)
-        return;
-    AssetLoadError error;
-    if (!RegisterBuiltinGpuAssetLoaders(*this, &error))
-        throw std::logic_error(error.message);
-    RegisterUiLoader<UI::UIDocument>(*this, Core::AssetType::VisualTreeAsset, Core::ArtifactType::VisualTreeAsset, DecodeUIDocument);
-    RegisterUiLoader<UI::UIStyleSheet>(*this, Core::AssetType::UIStyleSheet, Core::ArtifactType::UIStyleSheet, DecodeUIStyleSheet);
-    RegisterUiLoader<UI::UILocalizationTable>(*this, Core::AssetType::LocalizationTable, Core::ArtifactType::LocalizationTable, DecodeUILocalizationTable);
-    constexpr auto generic = Core::ResourceLifetimeResourceType::GenericAsset;
-    if (!Register<AudioClip>(Core::ArtifactType::Audio, "audio", generic, DecodeObjectAsset<AudioClip>, {}, &error) ||
-        !Register<SpriteAsset>(Core::ArtifactType::Sprite, "sprite", generic, DecodeObjectAsset<SpriteAsset>, {}, &error) ||
-        !Register<ParticleSystemAsset>(Core::ArtifactType::VfxSystem, "vfx-system", generic,
-            DecodeObjectAsset<ParticleSystemAsset>, {}, &error))
-        throw std::logic_error(error.message);
-    for (auto type : {Core::ArtifactType::AnimationGraph, Core::ArtifactType::AnimationClip,
-             Core::ArtifactType::Skeleton, Core::ArtifactType::Skin, Core::ArtifactType::SkeletalMesh})
-        if (!Register<AnimationAsset>(type, Core::ArtifactSchemaName(type), generic, DecodeAnimation, {}, &error))
-            throw std::logic_error(error.message);
 }
 
 AssetLoadService::~AssetLoadService()
@@ -1259,6 +1248,12 @@ bool AssetLoadService::Register(
     if (m_closed)
     {
         if (error) *error = {AssetLoadErrorCode::SessionClosed, "The asset loading session has closed."};
+        return false;
+    }
+    if (FindBuiltinLoader(registration.cppType, registration.artifactType, registration.loaderId, this, nullptr))
+    {
+        if (error)
+            *error = MakeError(AssetLoadErrorCode::CodecUnavailable, "A built-in decoder already owns this asset route.");
         return false;
     }
     auto& routes = m_resourceLoaders[registration.cppType];

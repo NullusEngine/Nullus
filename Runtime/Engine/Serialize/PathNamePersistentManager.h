@@ -6,21 +6,6 @@
 #include "Assets/SerializedFile.h"
 #include "Serialize/PersistentManager.h"
 
-namespace NLS::Render
-{
-class Shader;
-class TextureCube;
-class Mesh;
-class Material;
-} // namespace NLS::Render
-
-namespace NLS::UI
-{
-class UIDocument;
-class UIStyleSheet;
-class UILocalizationTable;
-} // namespace NLS::UI
-
 namespace NLS::Engine
 {
 /// @brief Resolves objects in packaged serialized files by portable file name and file-local number.
@@ -96,6 +81,7 @@ public:
             error = {AssetLoadErrorCode::MissingReference, "Packaged resource or lifetime registry is unavailable."};
             return {};
         }
+        const auto lifetime = AssetLoadService::BuiltinLifetime(typeid(T), entry->artifactType);
         const auto key = entry->filePath + "#" + std::to_string(entry->localIdentifierInFile) + ":" + typeid(T).name();
         auto resource = GetOrCreate(key, error, [&]() -> std::shared_ptr<void>
                                     {
@@ -117,7 +103,14 @@ public:
                 return {};
             }
             LoadedArtifact artifact{std::move(published), std::move(*file), entry->artifactPath, snapshot};
-            auto decoded = Decode(artifact, error, std::type_identity<T>{});
+            auto route = AssetLoadService::ResolveLoader<T>(type.artifactType, type.codecId, nullptr, this);
+            if (!route)
+            {
+                error = {AssetLoadErrorCode::TypeMismatch, "The serialized type has no matching runtime decoder."};
+                return {};
+            }
+            artifact.entry.loaderId = route->loaderId;
+            auto decoded = route->decode(artifact, error);
             if constexpr (std::is_base_of_v<NLS::Object, std::remove_cv_t<T>>)
                 return Detail::FinalizeObjectResource<T>(std::move(decoded));
             return decoded; });
@@ -126,7 +119,7 @@ public:
         if (ownerToken.empty())
             ownerToken = "player:" + key;
         auto& registry = Core::ServiceLocator::Get<Core::ResourceLifetimeRegistry>();
-        const auto id = registry.Acquire({ownerToken, LifetimeType(entry->artifactType), entry->artifactPath, 0u, ownerKind});
+        const auto id = registry.Acquire({ownerToken, lifetime, entry->artifactPath, 0u, ownerKind});
         error = {};
         return Core::ResourceHandle<T>(registry, id, std::move(ownerToken), [resource](const Core::ResourceId&)
                                        { return static_cast<T*>(resource.get()); },
@@ -165,48 +158,6 @@ public:
     }
 
 private:
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Shader>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Texture2D>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::TextureCube>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Mesh>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<Render::Material>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UIDocument>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UIStyleSheet>) const;
-    std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<UI::UILocalizationTable>) const;
-    template<typename T>
-    [[nodiscard]] std::shared_ptr<void> Decode(const LoadedArtifact& artifact, AssetLoadError& error, std::type_identity<T>) const
-    {
-        if constexpr (requires(T& object, std::string& message) { object.Reload(artifact, artifact.entry.contentHash, message); })
-        {
-            auto object = std::make_shared<T>();
-            if (object->Reload(artifact, artifact.entry.contentHash, error.message))
-                return object;
-            error.code = AssetLoadErrorCode::DecodeFailed;
-            return {};
-        }
-        else if constexpr (requires(T& object, std::string& message) { object.Reload(artifact, artifact.entry.artifactType, artifact.entry.contentHash, message); })
-        {
-            auto object = std::make_shared<T>();
-            if (object->Reload(artifact, artifact.entry.artifactType, artifact.entry.contentHash, error.message))
-                return object;
-            error.code = AssetLoadErrorCode::DecodeFailed;
-            return {};
-        }
-        else
-        {
-            const auto type = artifact.entry.artifactType;
-            const auto& loader = artifact.entry.loaderId;
-            auto route = AssetLoadService::FindDeclaredLoader<T>(type, loader);
-            if (!route)
-                route = AssetLoadService::FindStructuredLoader(meta::GetStaticTypeKey<T>(), type, loader, [](meta::Variant& value) -> void*
-                                                               { return std::addressof(value.GetValue<std::remove_cv_t<T>>()); });
-            if (route)
-                return route->decode(artifact, error);
-            error = {AssetLoadErrorCode::TypeMismatch, "The serialized type has no matching runtime decoder."};
-            return {};
-        }
-    }
-    static Core::ResourceLifetimeResourceType LifetimeType(Core::ArtifactType type);
     std::shared_ptr<void> GetOrCreate(const std::string& key, AssetLoadError& error, const std::function<std::shared_ptr<void>()>& create) const;
 
     mutable std::recursive_mutex m_resourceMutex;

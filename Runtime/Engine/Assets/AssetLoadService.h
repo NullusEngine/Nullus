@@ -13,6 +13,7 @@
 #include "Containers/Map.h"
 #include "Containers/Vector.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <condition_variable>
 #include <concepts>
@@ -401,7 +402,7 @@ private:
     [[nodiscard]] std::shared_ptr<T> GetOrCreateReferencedObject(
         const ObjectIdentifier& reference, AssetLoadError& error);
     friend class PathNamePersistentManager;
-    friend NLS_ENGINE_API bool RegisterBuiltinGpuAssetLoaders(AssetLoadService&, AssetLoadError*);
+    friend struct AssetDecoder;
     template<typename T>
     Core::ResourceHandle<T> LoadResolved(const std::shared_ptr<const RuntimeAssetDatabase>& database, const RuntimeAssetManifestEntry* manifestEntry,
         std::string ownerToken, AssetLoadError& error, Core::ResourceLifetimeOwnerKind ownerKind,
@@ -540,7 +541,7 @@ private:
     bool Register(ResourceLoaderRegistration registration, AssetLoadError* error);
     template<typename T>
     [[nodiscard]] std::optional<ResourceLoaderRegistration> FindLoader(
-        Core::ArtifactType artifactType, std::string_view loaderId) const;
+        Core::ArtifactType artifactType, std::string_view loaderId);
     [[nodiscard]] std::shared_ptr<AsyncAssetState> BeginAsyncLoad(
         const std::shared_ptr<const RuntimeAssetDatabase>& database,
         const RuntimeAssetManifestEntry& entry,
@@ -565,6 +566,14 @@ private:
         NLS::Core::ResourceHandle<T>& result,
         AssetLoadError& error,
         NLS::Core::ResourceLifetimeOwnerKind ownerKind);
+    static Core::ResourceLifetimeResourceType BuiltinLifetime(std::type_index cppType, Core::ArtifactType type);
+    [[nodiscard]] static std::optional<ResourceLoaderRegistration> FindBuiltinLoader(
+        std::type_index cppType, Core::ArtifactType type, std::string_view identity,
+        AssetLoadService* service, const PathNamePersistentManager* player);
+    template<typename T>
+    [[nodiscard]] static std::optional<ResourceLoaderRegistration> ResolveLoader(
+        Core::ArtifactType type, std::string_view identity, AssetLoadService* service,
+        const PathNamePersistentManager* player);
     template<typename T>
     [[nodiscard]] static std::optional<ResourceLoaderRegistration> FindDeclaredLoader(
         Core::ArtifactType artifactType, std::string_view loaderId)
@@ -639,11 +648,36 @@ private:
 template<typename T>
 std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::FindLoader(
     const Core::ArtifactType artifactType,
-    const std::string_view loaderId) const
+    const std::string_view loaderId)
 {
-    auto registration = FindResourceLoader(std::type_index(typeid(T)), artifactType, loaderId);
+    return ResolveLoader<T>(artifactType, loaderId, this, nullptr);
+}
+
+template<typename T>
+std::optional<AssetLoadService::ResourceLoaderRegistration> AssetLoadService::ResolveLoader(
+    Core::ArtifactType artifactType, std::string_view loaderId, AssetLoadService* service,
+    const PathNamePersistentManager* player)
+{
+    const auto cppType = std::type_index(typeid(T));
+    auto registration = service ? service->FindResourceLoader(cppType, artifactType, loaderId) : std::nullopt;
     if (!registration)
-        registration = FindDeclaredLoader<T>(artifactType, loaderId);
+        registration = FindBuiltinLoader(cppType, artifactType, loaderId, service, player);
+    if (registration)
+        return registration;
+    if (player)
+    {
+        const auto* descriptor = Core::AssetTypeRegistry::Get().FindDefinition(meta::GetStaticTypeKey<T>());
+        if constexpr (requires { typename T::AssetDefinition; })
+            descriptor = Core::AssetTypeRegistry::Get().FindDefinition(meta::GetStaticTypeKey<typename T::AssetDefinition>());
+        if (!descriptor)
+            return std::nullopt;
+        const auto route = std::find_if(descriptor->artifactRoutes.begin(), descriptor->artifactRoutes.end(), [&](const auto& candidate)
+                                        { return candidate.artifactType == artifactType && candidate.codecId == loaderId; });
+        if (route == descriptor->artifactRoutes.end())
+            return std::nullopt;
+        loaderId = route->loaderId;
+    }
+    registration = FindDeclaredLoader<T>(artifactType, loaderId);
     if (!registration)
     {
         registration = FindStructuredLoader(

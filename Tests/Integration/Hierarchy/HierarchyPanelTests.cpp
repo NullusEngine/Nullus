@@ -3,17 +3,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <string_view>
 #include <thread>
 
 #include "GameObject.h"
+#include "Guid.h"
 #include <Input/InputSystem.h>
 #include "Components/CameraComponent.h"
 #include "Inspector/EditorSelectionService.h"
 #include "Core/EditorStyle.h"
 #include "Core/SceneVisibilityState.h"
 #include "Panels/Hierarchy.h"
+#include "Settings/EditorPrefs.h"
 #include "Panels/MenuBar.h"
 #include "Assets/EditorAssetDragPayload.h"
 #include "SceneSystem/Scene.h"
@@ -49,6 +52,27 @@ uint64_t Identity(const Object& object)
     const auto handle = object.GetHandle();
     return (static_cast<uint64_t>(handle.generation) << 32u) | static_cast<uint32_t>(handle.instanceID);
 }
+
+// Hierarchy restores preferences in its constructor and saves them in its destructor.
+class ScopedHierarchyPreferences
+{
+public:
+    ScopedHierarchyPreferences()
+    {
+        Editor::EditorPrefs::Instance().SetPath(path);
+    }
+
+    ~ScopedHierarchyPreferences()
+    {
+        Editor::EditorPrefs::Instance().SetPath(previous);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+
+private:
+    std::filesystem::path previous = Editor::EditorPrefs::Instance().GetPath();
+    std::filesystem::path path = std::filesystem::temp_directory_path() / ("hierarchy-" + Guid::New().ToString() + ".json");
+};
 
 class HierarchyPanelTests : public testing::Test
 {
@@ -137,6 +161,7 @@ protected:
 
     Engine::Scene scene;
     Editor::EditorUndoService undo;
+    ScopedHierarchyPreferences preferences;
     Editor::Hierarchy hierarchy{"Hierarchy", true, [this] { return &scene; }};
     UI::PanelView view{hierarchy};
     uint64_t frame = 0u;
@@ -393,6 +418,7 @@ TEST(HierarchyMultiScenePanelTests, LoadedScenesRenderAsIndependentFoldableGroup
     auto& firstObject = firstScene.CreateGameObject("Camera 10");
     auto& secondObject = firstScene.CreateGameObject("Camera 2");
     auto& thirdObject = secondScene.CreateGameObject("Camera 1");
+    ScopedHierarchyPreferences preferences;
     Editor::Hierarchy hierarchy{"Hierarchy", true, {}, nullptr, [&] {
         return std::vector<Engine::Scene*>{&firstScene, &secondScene};
     }};
@@ -540,6 +566,7 @@ TEST(HierarchyMultiScenePanelTests, DraggingAnObjectToAnotherSceneMovesAndUndoes
     auto& existing = destination.CreateGameObject("Existing Root");
     Editor::EditorUndoService undo;
     Core::ServiceLocator::Provide(undo);
+    ScopedHierarchyPreferences preferences;
     Editor::Hierarchy hierarchy{"Hierarchy", true, {}, nullptr, [&] {
         return std::vector<Engine::Scene*>{&source, &destination};
     }};

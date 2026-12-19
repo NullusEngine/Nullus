@@ -6,12 +6,40 @@
 #include "Rendering/RHI/Utils/UploadContext/TextureUploadRegion.h"
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 #include <string>
 #include <utility>
 
 namespace NLS::Render
 {
+/**
+ * @brief Owns mapped 2D mip bytes before handing a decoded texture to the editor thread.
+ * @param artifact Decoded texture whose source storage is valid during the call.
+ * @param cancelled Optional cancellation flag checked between levels.
+ * @return False if the worker should discard the texture before publication.
+ */
+inline bool PrepareTextureUploadPixels(TextureArtifactData& artifact, const std::atomic_bool* cancelled)
+{
+    if (artifact.dimension != TextureDimension::Texture2D || artifact.depth != 1u || artifact.arrayLayers != 1u)
+        return true;
+
+    for (auto& mip : artifact.mips)
+    {
+        if (cancelled && cancelled->load(std::memory_order_acquire))
+            return false;
+        if (mip.pixelView.empty())
+            continue;
+
+        std::vector<uint8_t> owned(mip.pixelView.begin(), mip.pixelView.end());
+        mip.pixels = std::move(owned);
+        mip.pixelView = {};
+    }
+    artifact.backingBytes.reset();
+    artifact.backingStorage.reset();
+    return true;
+}
+
 /**
  * @brief Prepare all mip levels for the runtime upload queue in their source layout.
  * @param path Diagnostic name for the texture.

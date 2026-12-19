@@ -1207,6 +1207,47 @@ TEST(TextureResourceLifecycleTests, RuntimeUploadPreservesBlockRowsAndSmallMipsA
     EXPECT_EQ(request->mips[2].pixels, std::vector<uint8_t>(16u, 9u));
 }
 
+TEST(TextureResourceLifecycleTests, RuntimeUploadTakesPreparedMipBuffersAfterMappingIsReleased)
+{
+    using namespace NLS::Render;
+    TextureArtifactData artifact;
+    artifact.width = artifact.height = 2u;
+    artifact.format = TextureFormat::RGBA8;
+    auto mapping = std::make_shared<std::vector<uint8_t>>(16u, 37u);
+    std::weak_ptr<std::vector<uint8_t>> source = mapping;
+    artifact.backingStorage = mapping;
+    artifact.mips.push_back({0u, 2u, 2u, 8u, 16u, {}, *mapping});
+    artifact.mips.push_back({1u, 1u, 1u, 4u, 4u, {1u, 2u, 3u, 4u}});
+    mapping.reset();
+    const auto* tail = artifact.mips.back().pixels.data();
+    ASSERT_TRUE(PrepareTextureUploadPixels(artifact, nullptr));
+    EXPECT_TRUE(source.expired());
+    EXPECT_TRUE(artifact.mips.front().pixelView.empty());
+    const auto* prepared = artifact.mips.front().pixels.data();
+    auto upload = BuildRuntimeTextureUploadRequest("prepared", artifact, RHIDeviceCapabilities{});
+    ASSERT_TRUE(upload.has_value());
+    artifact = {};
+    ASSERT_EQ(upload->mips.size(), 2u);
+    EXPECT_EQ(upload->mips.front().pixels.data(), prepared);
+    EXPECT_EQ(upload->mips.back().pixels.data(), tail);
+    EXPECT_EQ(upload->mips.front().pixels, std::vector<uint8_t>(16u, 37u));
+    EXPECT_EQ(upload->mips.back().pixels, (std::vector<uint8_t>{1u, 2u, 3u, 4u}));
+}
+
+TEST(TextureResourceLifecycleTests, CancelledTexturePreparationLeavesUnreadMappingAlive)
+{
+    using namespace NLS::Render;
+    TextureArtifactData artifact;
+    artifact.width = artifact.height = 1u;
+    artifact.backingBytes = std::make_shared<std::vector<uint8_t>>(4u, 27u);
+    artifact.mips.push_back({0u, 1u, 1u, 4u, 4u, {}, *artifact.backingBytes});
+    const std::atomic_bool cancelled{true};
+    EXPECT_FALSE(PrepareTextureUploadPixels(artifact, &cancelled));
+    ASSERT_TRUE(artifact.backingBytes);
+    EXPECT_EQ(artifact.mips.front().PixelData(), artifact.backingBytes->data());
+    EXPECT_TRUE(artifact.mips.front().pixels.empty());
+}
+
 TEST(TextureResourceLifecycleTests, RuntimeUploadRejectsUnsupportedOrTruncatedChainsBeforeMovingPixels)
 {
     using namespace NLS::Render;

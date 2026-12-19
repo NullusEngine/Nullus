@@ -418,24 +418,25 @@ struct TextureArtifactLoadSubmission
 
 void RunTextureArtifactJob(void* userData)
 {
-	std::unique_ptr<TextureArtifactJobPayload> payload(static_cast<TextureArtifactJobPayload*>(userData));
-	TextureArtifactWorkerScope workerScope;
-	try
-	{
-		payload->promise.set_value(NLS::Render::LoadTextureArtifact(
-			payload->realPath,
-			payload->cancellationFlag.get()));
-	}
-	catch (...)
-	{
-		try
-		{
-			payload->promise.set_exception(std::current_exception());
-		}
-		catch (...)
-		{
-		}
-	}
+    std::unique_ptr<TextureArtifactJobPayload> payload(static_cast<TextureArtifactJobPayload*>(userData));
+    TextureArtifactWorkerScope workerScope;
+    try
+    {
+        auto artifact = NLS::Render::LoadTextureArtifact(payload->realPath, payload->cancellationFlag.get());
+        if (artifact && !NLS::Render::PrepareTextureUploadPixels(*artifact, payload->cancellationFlag.get()))
+            artifact.reset();
+        payload->promise.set_value(std::move(artifact));
+    }
+    catch (...)
+    {
+        try
+        {
+            payload->promise.set_exception(std::current_exception());
+        }
+        catch (...)
+        {
+        }
+    }
 }
 
 void CancelTextureArtifactJob(void* userData)

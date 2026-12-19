@@ -1,3 +1,5 @@
+#include <Cook/ModelCooker.h>
+#include <Rendering/Assets/MeshArtifact.h>
 #include <Engine/Assets/ModelPrefabBuilder.h>
 #include <Cook/CookTypes.h>
 #include <Assets/ImportedAssetDB.h>
@@ -86,6 +88,23 @@ struct AnimationFixture:testing::Test
         return path;
     }
 };
+TEST_F(AnimationFixture, StagedBuiltinMeshRemainsReadableWithoutItsSource)
+{
+    const auto engine = root / "Engine";
+    const auto player = root / "Data" / "User";
+    std::filesystem::create_directories(engine / "Models");
+    const auto source = engine / "Models" / "Test.obj";
+    std::ofstream(source) << "o T\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    std::string error;
+    ASSERT_TRUE(NLS::Cook::PrepareBuiltinMeshes(engine, player, &error)) << error;
+    ASSERT_TRUE(std::filesystem::remove(source));
+    const auto file = player / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:Models/Test.obj");
+    const auto mesh = NLS::Render::LoadMeshArtifact(file);
+    ASSERT_TRUE(mesh);
+    EXPECT_EQ(mesh->vertices.size(), 3u);
+    EXPECT_EQ(mesh->indices.size(), 3u);
+}
+
 TEST_F(AnimationFixture, StableSkinnedMeshKeysPreservePrimitiveOwners)
 {
     using namespace NLS;

@@ -1005,7 +1005,9 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
             "Startup asset watcher failed; editor UI will not open because post-open asset changes could be missed.");
     }
 
-    NLS::Cook::PrepareBuiltinMeshes(engineAssetsPath, projectPath);
+    std::string builtinError;
+    if (!NLS::Cook::PrepareBuiltinMeshes(engineAssetsPath, projectPath, &builtinError))
+        NLS_LOG_WARNING(builtinError);
     MeshManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);
     TextureManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);
     ShaderManager::ProvideAssetPaths(projectAssetsPath, engineAssetsPath);

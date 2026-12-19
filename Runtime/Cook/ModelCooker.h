@@ -22,10 +22,15 @@ namespace NLS::Cook
  */
 NLS_COOK_API bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem::path& destination, bool editorHelper);
 
-/// @brief Prepare missing engine model artifacts before starting the editor.
-/// @param engineRoot Installed engine asset root.
-/// @param projectRoot Project containing the writable Library.
-NLS_COOK_API void PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot);
+/**
+ * @brief Materialize engine meshes under a project or staged Player library.
+ * @param engineRoot Engine assets containing the source or bundled artifact.
+ * @param projectRoot Root whose Library is searched by MeshManager.
+ * @param error Optional first failure, including the source path.
+ * @return Whether every available built-in mesh was prepared.
+ */
+NLS_COOK_API bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot,
+                                       const std::filesystem::path& projectRoot, std::string* error = nullptr);
 
 struct ModelCookOutput
 {

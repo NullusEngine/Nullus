@@ -1,4 +1,5 @@
 #include "BuildPipelineStaging.h"
+#include <Cook/ModelCooker.h>
 
 #include "Filesystem/FileSystemQuery.h"
 
@@ -351,6 +352,8 @@ bool StageContent(
             *error = "Player staging requires a serialized path-based manifest.";
         return false;
     }
+    if (!context.engineAssetsPath.empty() && !Cook::PrepareBuiltinMeshes(context.engineAssetsPath, context.stagingRoot / "Data" / "User", error))
+        return false;
     if (!WriteRawAssets(context, error))
         return false;
     if (!WriteRuntimeManifest(context, collection, error))

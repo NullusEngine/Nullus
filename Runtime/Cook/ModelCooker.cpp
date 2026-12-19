@@ -1,4 +1,5 @@
 #include <Filesystem/IniFile.h>
+#include <Platform/Process/InterprocessFileLock.h>
 #include "Assets/AssetReference.h"
 #include "Assets/AssetPipelineVersions.h"
 #include "Core/Filesystem/FileSystemQuery.h"
@@ -18,7 +19,8 @@
 #include "Rendering/Assets/TextureArtifact.h"
 #include "Rendering/Assets/TextureMipGenerator.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
-#include "Rendering/Assets/StaticMeshBuilder.h"
+#include "Rendering/Assets/StaticMeshCookBuilder.h"
+#include <Assets/SerializedFile.h>
 #include "Rendering/Assets/ArtifactFileReader.h"
 #include "ModelImport/AssimpParser.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
@@ -658,35 +660,83 @@ bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem:
     if (ec)
         return false;
     const auto temp = destination.string() + "." + NLS::Guid::New().ToString() + ".tmp";
-    std::ofstream file(temp, std::ios::binary);
-    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    file.close();
-    if (file)
-        std::filesystem::rename(temp, destination, ec);
-    if (file && !ec)
+    try
+    {
+        Platform::WriteDurableFile(temp, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        Platform::ReplaceFileAtomically(temp, destination);
         return true;
-    std::filesystem::remove(temp, ec);
-    return false;
+    }
+    catch (const std::exception&)
+    {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
 }
 
-void PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot)
+bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot, std::string* error)
 {
+    const auto fail = [&](const std::filesystem::path& path)
+    {
+        if (error)
+            *error = "Cannot prepare built-in mesh: " + path.generic_string();
+        return false;
+    };
+    if (engineRoot.empty() || projectRoot.empty())
+        return fail(engineRoot);
     std::error_code ec;
     const auto models = engineRoot / "Models";
-    if (!std::filesystem::is_directory(models, ec))
-        return;
+    const auto library = std::filesystem::path("Library") / "BuiltinArtifacts" / "Models";
+    const auto bundled = engineRoot / library;
+    const auto target = projectRoot / library;
+    if (std::filesystem::is_directory(bundled, ec))
+    {
+        for (std::filesystem::recursive_directory_iterator it(bundled, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const auto source = it->path();
+            if (!it->is_regular_file(ec))
+                continue;
+            const auto dest = target / source.lexically_relative(bundled);
+            if (dest == source)
+                continue;
+            std::filesystem::create_directories(dest.parent_path(), ec);
+            if (ec)
+                return fail(dest);
+            std::filesystem::copy_file(source, dest, std::filesystem::copy_options::update_existing, ec);
+            if (ec)
+                return fail(dest);
+        }
+        if (ec)
+            return fail(bundled);
+    }
+    ec.clear();
+    if (!std::filesystem::exists(models, ec))
+        return !ec || fail(models);
+    bool complete = true;
     for (std::filesystem::recursive_directory_iterator it(models, ec), end; !ec && it != end; it.increment(ec))
     {
-        const auto& source = it->path();
-        if (!it->is_regular_file(ec) || !NLS::Render::ModelFormatForPath(source))
+        const auto source = it->path();
+        if (!it->is_regular_file(ec) || !Render::ModelFormatForPath(source))
             continue;
         const auto relative = source.lexically_relative(engineRoot);
-        const auto name = NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + relative.generic_string());
-        const auto key = std::filesystem::path("Library") / "BuiltinArtifacts" / relative.parent_path() / name;
-        if (std::filesystem::is_regular_file(engineRoot / key, ec) || std::filesystem::is_regular_file(projectRoot / key, ec))
-            continue;
-        CookBuiltinMesh(source, projectRoot / key, false);
+        const auto name = Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + relative.generic_string());
+        const auto dest = target / source.lexically_relative(models).parent_path() / name;
+        std::error_code status;
+        if (std::filesystem::is_regular_file(dest, status))
+        {
+            const auto built = std::filesystem::last_write_time(dest, status);
+            const auto modified = std::filesystem::last_write_time(source, status);
+            const auto meta = source.string() + ".meta";
+            if (!status && built >= modified && (!std::filesystem::exists(meta, status) || built >= std::filesystem::last_write_time(meta, status)) && !status)
+                continue;
+        }
+        if (!CookBuiltinMesh(source, dest, false))
+        {
+            if (complete)
+                fail(source);
+            complete = false;
+        }
     }
+    return ec ? fail(models) : complete;
 }
 
 bool CookModelAsset(const Core::AssetCompileRequest& input, ModelCookOutput& output, std::string& error)

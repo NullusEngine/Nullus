@@ -3348,11 +3348,11 @@ TEST(AssetCompilerTests, VfxEmitterPublishesLibraryAndRendererReferences)
     Engine::RuntimeManifestBuilder builder;
     for (const auto id : {childMeta.id, parentMeta.id, texture->id})
     {
-        const auto manifest = database.BuildManifestForSource(id, "win64");
+        const auto manifest = database.BuildManifestForSource(id, options.target.artifactPlatform);
         ASSERT_TRUE(manifest);
         builder.AddArtifactManifest(*manifest);
     }
-    const auto runtime = builder.Build({{childMeta.id, {}}}, "win64");
+    const auto runtime = builder.Build({{childMeta.id, {}}}, options.target.artifactPlatform);
     EXPECT_FALSE(runtime.diagnostics.HasErrors());
     EXPECT_EQ(runtime.manifest.entries.size(), 3u);
 }
@@ -3554,14 +3554,15 @@ TEST(AssetCompilerTests, CooksObjectGraphSceneIntoRuntimeArtifact)
     authored.objects.push_back({authored.root, "NLS::Engine::Scene", "Main", "Main", NLS::Engine::ObjectRecordState::Alive, {}, 101});
     authored.objects.push_back({NLS::Engine::ObjectId(NLS::Guid::New()), "NLS::Engine::GameObject", "Second", "Main/Second", NLS::Engine::ObjectRecordState::Alive, {}, 57});
     WriteFile(fixture.scenePath, NLS::Engine::ObjectGraphWriter::Write(authored));
-    const auto summary = AssetCompiler::CookAssets(MakeOptions(fixture), {fixture.scenePath});
+    const auto options = MakeOptions(fixture);
+    const auto summary = AssetCompiler::CookAssets(options, {fixture.scenePath});
     ASSERT_TRUE(summary.Succeeded()) << summary.FormatSummary();
 
     const auto meta = AssetMeta::Load(fixture.scenePath.string() + ".meta");
     ASSERT_TRUE(meta.has_value());
     ImportedAssetDB database;
     ASSERT_TRUE(database.Load(fixture.database));
-    const auto manifest = database.BuildManifestForSource(meta->id, "win64");
+    const auto manifest = database.BuildManifestForSource(meta->id, options.target.artifactPlatform);
     ASSERT_TRUE(manifest.has_value());
     const auto* scene = manifest->FindSubAsset("scene:Main");
     ASSERT_NE(scene, nullptr);
@@ -3639,7 +3640,8 @@ TEST(AssetCompilerTests, CooksObjModelIntoMeshMaterialAndPrefab)
         "GUID=" + NLS::Guid::NewDeterministic("cook-model-" + std::string("obj")).ToString() +
             "\nASSET_TYPE=model-scene\nIMPORTER_ID=model\nIMPORTER_VERSION=1\n");
 
-    const auto summary = AssetCompiler::CookProject(MakeOptions(fixture));
+    const auto options = MakeOptions(fixture);
+    const auto summary = AssetCompiler::CookProject(options);
     ASSERT_TRUE(summary.Succeeded()) << summary.FormatSummary();
     EXPECT_EQ(summary.cooked, 7u);
 
@@ -3647,7 +3649,7 @@ TEST(AssetCompilerTests, CooksObjModelIntoMeshMaterialAndPrefab)
     ASSERT_TRUE(database.Load(fixture.database));
     const auto meta = AssetMeta::Load(modelPath.string() + ".meta");
     ASSERT_TRUE(meta.has_value());
-    const auto manifest = database.BuildManifestForSource(meta->id, "win64");
+    const auto manifest = database.BuildManifestForSource(meta->id, options.target.artifactPlatform);
     ASSERT_TRUE(manifest.has_value());
     const auto hasSourceDependency = [&manifest](const std::string& value)
     {
@@ -3668,7 +3670,7 @@ TEST(AssetCompilerTests, CooksObjModelIntoMeshMaterialAndPrefab)
     std::string meshArtifactPath;
     for (const auto* record : database.FindBySource(meta->id))
     {
-        if (record == nullptr || record->targetPlatform != "win64" ||
+        if (record == nullptr || record->targetPlatform != options.target.artifactPlatform ||
             record->status != ArtifactRecordStatus::UpToDate)
         {
             continue;
@@ -3787,7 +3789,7 @@ TEST(AssetCompilerTests, CooksShaderLabIntoShaderArtifact)
     {
         if (candidate != nullptr &&
             candidate->artifactType == ArtifactType::Shader &&
-            candidate->targetPlatform == "win64" &&
+            candidate->targetPlatform == options.target.artifactPlatform &&
             candidate->primarySubAssetKey == candidate->subAssetKey)
         {
             shaderRecord = candidate;
@@ -3799,7 +3801,7 @@ TEST(AssetCompilerTests, CooksShaderLabIntoShaderArtifact)
     const auto artifact = NLS::Render::LoadShaderArtifact(
         fixture.root / shaderRecord->artifactPath);
     ASSERT_TRUE(artifact.has_value());
-    EXPECT_EQ(artifact->targetPlatform, "win64");
+    EXPECT_EQ(artifact->targetPlatform, options.target.artifactPlatform);
     EXPECT_FALSE(artifact->stages.empty());
     const auto container = ReadArtifactFile(fixture.root / shaderRecord->artifactPath, {ArtifactType::Shader, "shader"});
     ASSERT_TRUE(container);

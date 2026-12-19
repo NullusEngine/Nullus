@@ -5391,7 +5391,7 @@ namespace NLS::Render
 {
     // Declared in MetalExplicitDeviceFactory.h. The implementation lives in Backend because it
     // needs the file-local MetalDevice type.
-    std::shared_ptr<RHIDevice> CreateMetalRhiDevice(const bool debugMode)
+    NLS_RENDER_API std::shared_ptr<RHIDevice> CreateMetalRhiDevice(const bool debugMode)
     {
         return Backend::CreateMetalRhiDevice(debugMode);
     }

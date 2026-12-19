@@ -40,6 +40,48 @@ std::string WideToUtf8(const wchar_t* wide)
 
 #endif
 
+#if !defined(_WIN32)
+namespace
+{
+/// Returns the first non-empty environment variable, or an empty string.
+std::string EnvironmentValue(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0' ? std::string(value) : std::string {};
+}
+
+/**
+ * @brief Resolves a directory under the per-user base for the platform.
+ * @param xdgVariable Environment variable that overrides the base on Linux, or null.
+ * @param linuxFallback Path relative to $HOME when the variable is unset.
+ * @param appleRelative Path relative to $HOME on macOS.
+ * @return The absolute directory, or an empty string when $HOME is unavailable.
+ * @note Linux follows the XDG base directory specification; macOS uses the Apple file system
+ *       layout. Windows has its own shell-API branches and never reaches this helper.
+ */
+std::string UserBaseDirectory(const char* xdgVariable, const char* linuxFallback, const char* appleRelative)
+{
+#if defined(__APPLE__)
+    const std::string home = EnvironmentValue("HOME");
+    if (home.empty())
+        return {};
+    return home + "/" + appleRelative;
+#else
+    if (xdgVariable != nullptr)
+    {
+        const std::string configured = EnvironmentValue(xdgVariable);
+        if (!configured.empty())
+            return configured;
+    }
+    const std::string home = EnvironmentValue("HOME");
+    if (home.empty())
+        return {};
+    return home + "/" + linuxFallback;
+#endif
+}
+} // namespace
+#endif
+
 namespace NLS::Platform
 {
 #if defined(_WIN32)
@@ -221,6 +263,9 @@ std::string GetPersistentDataPath()
     if (const char* localAppData = std::getenv("LOCALAPPDATA");
         localAppData != nullptr && localAppData[0] != '\0')
         return localAppData;
+#else
+    // XDG_DATA_HOME, or ~/.local/share. macOS keeps application data under Application Support.
+    return UserBaseDirectory("XDG_DATA_HOME", ".local/share", "Library/Application Support");
 #endif
     return {};
 }
@@ -237,6 +282,12 @@ std::string GetCommonPersistentDataPath()
                 nullptr, nullptr) > 0)
             return utf8;
     }
+#elif defined(__APPLE__)
+    // Shared across users, so it does not depend on $HOME.
+    return "/Library/Application Support";
+#else
+    // The prefix the XDG specification suggests for machine-wide data.
+    return "/usr/local/share";
 #endif
     return {};
 }
@@ -263,6 +314,9 @@ std::string GetTemporaryCachePath()
             return result;
         }
     }
+#else
+    // XDG_CACHE_HOME, or ~/.cache. macOS keeps caches under Library/Caches.
+    return UserBaseDirectory("XDG_CACHE_HOME", ".cache", "Library/Caches");
 #endif
     return {};
 }

@@ -157,7 +157,7 @@ public:
     uint32_t bufferCreateCalls = 0u;
 
 private:
-    std::shared_ptr<TransientPathAdapter> m_adapter;
+    std::shared_ptr<RHIAdapter> m_adapter;
     RHIDeviceCapabilities m_capabilities{};
     NativeRenderDeviceInfo m_nativeDeviceInfo{};
 };

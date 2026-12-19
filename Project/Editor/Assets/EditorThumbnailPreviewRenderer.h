@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <Math/Vector3.h>
@@ -33,6 +35,7 @@ class ShaderManager;
 namespace NLS::Render
 {
 class Material;
+class Texture2D;
 }
 
 namespace NLS::Editor
@@ -320,9 +323,27 @@ uint64_t ResolvePrefabPreviewExpectedSceneDrawCountForTesting(
     bool residentPreviewPartial);
 bool ShouldPreservePrefabPreviewSceneAfterRenderAttemptForTesting(
     const std::string& diagnostic);
-bool BindReadyMaterialPreviewTexturesForTesting(NLS::Render::Material& material);
+/**
+ * @brief Checks texture readiness with the same preview ownership as the renderer.
+ * @param material Source material.
+ * @param previewPaths Paths with a queued, in-flight or complete preview.
+ * @param readyTextures Completed preview uploads.
+ * @return Whether all required textures are ready or have a terminal fallback.
+ */
+bool BindReadyMaterialPreviewTexturesForTesting(
+    NLS::Render::Material& material,
+    const std::unordered_set<std::string>& previewPaths = {},
+    const std::unordered_map<std::string, std::unique_ptr<NLS::Render::Texture2D>>* readyTextures = nullptr);
+
+/**
+ * @brief Creates a preview copy using the renderer's texture binding rules.
+ * @param source Shared material.
+ * @param readyTextures Optional preview textures that outlive the copy.
+ * @return The material used for preview drawing.
+ */
 std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterialForTesting(
-    NLS::Render::Material& source);
+    NLS::Render::Material& source,
+    const std::unordered_map<std::string, std::unique_ptr<NLS::Render::Texture2D>>* readyTextures = nullptr);
 struct ThumbnailPreviewRenderStatsForTesting
 {
     uint64_t expectedSceneDrawCount = 0u;

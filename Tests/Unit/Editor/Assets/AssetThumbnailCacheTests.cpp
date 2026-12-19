@@ -13770,6 +13770,47 @@ TEST(AssetThumbnailCacheTests, MaterialPreviewDoesNotPublishAnUnboundTextureWhil
     EXPECT_EQ(std::any_cast<NLS::Render::Texture2D*>(material.GetUniformsData().at("_BaseMap")), texture);
 }
 
+TEST(AssetThumbnailCacheTests, ReducedTextureWaitsWithoutRequestingTheFullArtifactAndCanFallBack)
+{
+    NLS::Core::TextureManager textureManager;
+    ScopedThumbnailServiceOverride<NLS::Core::TextureManager> textureService(textureManager);
+    const std::string path = "Library/Artifacts/ec/eccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    NLS::Render::Material material;
+    material.SetTextureResourcePath("_BaseMap", path);
+    textureManager.ClearArtifactLookupIndexForTesting();
+
+    const auto requests = textureManager.GetTotalAsyncArtifactRequestCountForTesting();
+    EXPECT_FALSE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material, {path}));
+    EXPECT_EQ(textureManager.GetTotalAsyncArtifactRequestCountForTesting(), requests);
+    EXPECT_FALSE(textureManager.IsAsyncArtifactLoadPending(path));
+
+    EXPECT_FALSE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material));
+    EXPECT_TRUE(textureManager.IsAsyncArtifactLoadPending(path));
+    textureManager.CancelAsyncArtifact(path, true);
+
+    auto* resident = NLS::Render::Texture2D::WrapExternal(std::make_shared<ThumbnailReadyTexture>(), 1u, 1u).release();
+    textureManager.RegisterResource(path, resident);
+    EXPECT_TRUE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material, {path}));
+    EXPECT_EQ(std::any_cast<NLS::Render::Texture2D*>(material.GetUniformsData().at("_BaseMap")), resident);
+}
+
+TEST(AssetThumbnailCacheTests, ReducedTextureOnlyBindsToThePreviewCopy)
+{
+    const std::string path = "Library/Artifacts/df/dfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    std::unordered_map<std::string, std::unique_ptr<NLS::Render::Texture2D>> textures;
+    textures[path] = NLS::Render::Texture2D::WrapExternal(std::make_shared<ThumbnailReadyTexture>(), 1u, 1u);
+    NLS::Render::Material material;
+    material.SetTextureResourcePath("_BaseMap", path);
+    material.SetRawParameter("_BaseMap", static_cast<NLS::Render::Texture2D*>(nullptr));
+    const auto revision = material.GetParameterRevision();
+
+    ASSERT_TRUE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material, {path}, &textures));
+    const auto preview = NLS::Editor::CreateStablePreviewMaterialForTesting(material, &textures);
+    EXPECT_EQ(std::any_cast<NLS::Render::Texture2D*>(preview->GetUniformsData().at("_BaseMap")), textures.at(path).get());
+    EXPECT_EQ(std::any_cast<NLS::Render::Texture2D*>(material.GetUniformsData().at("_BaseMap")), nullptr);
+    EXPECT_EQ(material.GetParameterRevision(), revision);
+}
+
 TEST(AssetThumbnailCacheTests, MaterialPreviewBindsReadyAsyncTextureDependencies)
 {
     NLS::Core::TextureManager::ClearAsyncArtifactRequestStateForTesting();

@@ -40,6 +40,7 @@
 #include "Assets/ImportedAssetDB.h"
 #include "Rendering/Data/FrameDescriptor.h"
 #include "Rendering/FrameGraph/ExternalResourceBridge.h"
+#include "Rendering/ResourceManagement/TextureArtifactUpload.h"
 #include "Rendering/Resources/Material.h"
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Resources/Loaders/TextureLoader.h"
@@ -53,7 +54,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <future>
@@ -230,6 +230,8 @@ std::optional<NLS::Render::TextureArtifactData> BuildThumbnailPreviewTextureArti
     reduced.encoderVersion = artifact.encoderVersion;
 
     NLS::Render::TextureArtifactMip mip;
+    mip.width = reducedWidth;
+    mip.height = reducedHeight;
     mip.pixels = std::move(reducedPixels);
     mip.rowPitch = NLS::Render::CalculateTextureRowPitch(reduced.format, reducedWidth);
     mip.slicePitch = NLS::Render::CalculateTextureSlicePitch(reduced.format, reducedWidth, reducedHeight, 1u);
@@ -248,46 +250,6 @@ std::optional<NLS::Render::TextureArtifactData> BuildThumbnailPreviewTextureArti
         reduced.mips.front().PixelSize()
     });
     return reduced;
-}
-
-bool TryBuildThumbnailPreviewRgba8Pixels(
-    const NLS::Render::TextureArtifactData& artifact,
-    std::vector<uint8_t>& rgbaPixels)
-{
-    if (artifact.format != NLS::Render::TextureFormat::RGBA8 ||
-        artifact.mips.empty())
-    {
-        return false;
-    }
-
-    const auto& mip = artifact.mips.front();
-    if (!mip.HasPixels() || mip.width == 0u || mip.height == 0u)
-        return false;
-
-    const size_t rowBytes = static_cast<size_t>(mip.width) * 4u;
-    const size_t sourceRowPitch = mip.rowPitch != 0u ? mip.rowPitch : rowBytes;
-    if (sourceRowPitch < rowBytes ||
-        static_cast<size_t>(mip.height) > SIZE_MAX / sourceRowPitch ||
-        mip.PixelSize() < sourceRowPitch * static_cast<size_t>(mip.height))
-    {
-        return false;
-    }
-
-    rgbaPixels.resize(rowBytes * static_cast<size_t>(mip.height));
-    const auto* source = mip.PixelData();
-    if (source == nullptr)
-    {
-        rgbaPixels.clear();
-        return false;
-    }
-    for (uint32_t row = 0u; row < mip.height; ++row)
-    {
-        std::memcpy(
-            rgbaPixels.data() + static_cast<size_t>(row) * rowBytes,
-            source + static_cast<size_t>(row) * sourceRowPitch,
-            rowBytes);
-    }
-    return true;
 }
 
 bool ShouldRetainThumbnailPreviewTexturePath(
@@ -411,7 +373,7 @@ ScheduleThumbnailPreviewTextureArtifactLoad(const std::string& path)
         try
         {
             auto artifact = NLS::Render::LoadTextureArtifactForSize(
-                ownedState->path, kThumbnailPreviewMaterialTextureMaxDimension, NLS::Render::TextureMipSelection::Fit, ownedState->cancellationFlag.get());
+                ownedState->path, kThumbnailPreviewMaterialTextureMaxDimension, NLS::Render::TextureMipSelection::FitMipChain, ownedState->cancellationFlag.get());
             if (artifact.has_value())
                 SetThumbnailPreviewTexturePromiseValue(
                     *ownedState,
@@ -1188,14 +1150,35 @@ bool ShouldYieldPrefabMeshDependencyInspection(
     return !meshLoadPending && meshRequestStartCount >= meshRequestStartBudget;
 }
 
+using ThumbnailTextureResources = std::unordered_map<std::string, std::unique_ptr<NLS::Render::Texture2D>>;
+
+bool HasBoundPreviewTexture(const NLS::Render::Material& material, const std::string& name)
+{
+    const auto& uniforms = material.GetUniformsData();
+    const auto uniform = uniforms.find(name);
+    if (uniform == uniforms.end())
+        return false;
+    const auto* value = std::any_cast<NLS::Render::Texture2D*>(&uniform->second);
+    return value != nullptr && *value != nullptr && (*value)->GetTextureHandle() != nullptr;
+}
+
+void BindReducedPreviewTextures(NLS::Render::Material& preview, const ThumbnailTextureResources& resources)
+{
+    for (const auto& [name, path] : preview.GetTextureResourcePaths())
+    {
+        if (path.empty() || HasBoundPreviewTexture(preview, name))
+            continue;
+        if (const auto found = resources.find(ToGenericPath(path)); found != resources.end())
+            preview.SetRawParameter(name, found->second.get());
+    }
+}
+
 bool BindReadyMaterialPreviewTextures(
     NLS::Render::Material& material,
     const std::unordered_set<std::string>& activeTextureInterests = {},
     std::unordered_set<std::string>* requestedTexturePaths = nullptr,
     const std::unordered_set<std::string>* thumbnailTexturePaths = nullptr,
-    const std::unordered_map<
-        std::string,
-        std::unique_ptr<NLS::Render::Texture2D>>* thumbnailTextureResources = nullptr,
+    const ThumbnailTextureResources* thumbnailTextureResources = nullptr,
     std::unordered_set<std::string>* pendingThumbnailTexturePaths = nullptr,
     std::unordered_set<std::string>* unavailableTexturePaths = nullptr,
     std::unordered_map<std::string, NLS::Render::Texture2D*>* readyTextureCache = nullptr,
@@ -1211,22 +1194,9 @@ bool BindReadyMaterialPreviewTextures(
         NLS::Core::TextureManager>()
         ? &NLS_SERVICE(NLS::Core::TextureManager)
         : nullptr;
-    const auto& uniforms = material.GetUniformsData();
     for (const auto& [name, path] : texturePaths)
     {
-        if (path.empty())
-            continue;
-
-        NLS::Render::Texture2D* texture = nullptr;
-        if (const auto uniform = uniforms.find(name); uniform != uniforms.end())
-        {
-            if (const auto* value = std::any_cast<NLS::Render::Texture2D*>(&uniform->second);
-                value != nullptr)
-            {
-                texture = *value;
-            }
-        }
-        if (texture != nullptr && texture->GetTextureHandle() != nullptr)
+        if (path.empty() || HasBoundPreviewTexture(material, name))
             continue;
 
         const auto genericPath = ToGenericPath(path);
@@ -1268,26 +1238,13 @@ bool BindReadyMaterialPreviewTextures(
                 continue;
             }
         }
-        if (thumbnailTextureResources != nullptr)
+        // Renderer-owned textures may only be bound to the preview copy.
+        if (thumbnailTextureResources != nullptr && thumbnailTextureResources->contains(genericPath))
         {
-            if (const auto previewTexture = thumbnailTextureResources->find(genericPath);
-                previewTexture != thumbnailTextureResources->end() &&
-                previewTexture->second != nullptr &&
-                previewTexture->second.get() != nullptr &&
-                previewTexture->second.get()->GetTextureHandle() != nullptr)
-            {
-                material.SetRawParameter(name, previewTexture->second.get());
-                if (readyTextureCache != nullptr)
-                    (*readyTextureCache)[genericPath] = previewTexture->second.get();
-                continue;
-            }
+            clearPendingResourceTexture();
+            continue;
         }
 
-        // A scene-owned material may have started this preview while its
-        // reduced thumbnail texture was still being prepared. Once the
-        // authoritative TextureManager resource becomes ready, prefer it
-        // immediately instead of treating the old reduced-path marker as a
-        // permanent Pending state. This is the resident-resource fast path.
         std::optional<NLS::Render::Texture2D*> cachedArtifactTexture;
         if (textureManager != nullptr)
         {
@@ -1304,19 +1261,14 @@ bool BindReadyMaterialPreviewTextures(
             }
         }
 
-        if (thumbnailTexturePaths != nullptr &&
-            thumbnailTexturePaths->find(genericPath) != thumbnailTexturePaths->end())
+        // PollThumbnailPreviewTextureLoads removes failed and orphaned paths before binding.
+        if (thumbnailTexturePaths != nullptr && thumbnailTexturePaths->contains(genericPath))
         {
-            // The reduced texture is an opportunistic optimization, not a
-            // readiness gate. It may still be queued behind the bounded
-            // preview texture concurrency, while the authoritative manager
-            // resource is already resident, can be loaded independently, or
-            // is unavailable and should use the material's default sampler.
-            // Keep the path for diagnostics, but continue through the
-            // authoritative path below instead of leaving the whole prefab
-            // in materialsAwaitingTextures indefinitely.
-            if (pendingThumbnailTexturePaths != nullptr && !genericPath.empty())
+            if (pendingThumbnailTexturePaths != nullptr)
                 pendingThumbnailTexturePaths->insert(genericPath);
+            clearPendingResourceTexture();
+            ready = false;
+            continue;
         }
         if (textureManager == nullptr)
         {
@@ -1334,8 +1286,7 @@ bool BindReadyMaterialPreviewTextures(
         // not-yet-visible resource. Probe and join an existing request, but do
         // not create a second thumbnail-owned request when the scene has not
         // published one yet. The caller will retry after the scene gate clears.
-        if (!allowAsyncRequest &&
-            (texture == nullptr || texture->GetTextureHandle() == nullptr))
+        if (!allowAsyncRequest)
         {
             const auto probe = probeTextureAsyncState();
             if (probe == TextureAsyncProbeResult::Pending)
@@ -1353,7 +1304,7 @@ bool BindReadyMaterialPreviewTextures(
         };
         // An unavailable lookup index says nothing about the texture on disk.
         // Let the non-blocking preview request resolve or queue the dependency.
-        texture = cachedArtifactTexture.value_or(nullptr);
+        auto* texture = cachedArtifactTexture.value_or(nullptr);
         const bool textureHasGpuHandle =
             texture != nullptr && texture->GetTextureHandle() != nullptr;
         if (!textureHasGpuHandle &&
@@ -2840,9 +2791,12 @@ void ApplyPreviewMaterialStabilization(NLS::Render::Material& material)
 }
 
 std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterial(
-    NLS::Render::Material& source)
+    NLS::Render::Material& source,
+    const ThumbnailTextureResources* readyTextures)
 {
     auto material = source.CreateDynamicCopy();
+    if (readyTextures)
+        BindReducedPreviewTextures(*material, *readyTextures);
     // Setting an explicit source can clear the pass map while retaining the primary shader.
     if (source.HasExplicitShaderLabSourcePath())
         material->RegisterShaderLabPassShader(source.GetShader());
@@ -2854,10 +2808,10 @@ std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterial(
 }
 
 std::shared_ptr<NLS::Render::Material> CreateSharedStablePreviewMaterial(
-    NLS::Render::Material& source)
+    NLS::Render::Material& source,
+    const ThumbnailTextureResources& readyTextures)
 {
-    return std::shared_ptr<NLS::Render::Material>(
-        CreateStablePreviewMaterial(source));
+    return CreateStablePreviewMaterial(source, &readyTextures);
 }
 
 bool PrefabArtifactExceedsGpuPreviewComplexityBudget(
@@ -3398,7 +3352,7 @@ public:
         m_orphanedReadbackRequestKeys.clear();
         ReleaseTextureInterests();
         for (const auto& [_, upload] : m_thumbnailTextureUploadRequests)
-            NLS::Render::DriverUIAccess::CancelUiRgba8TextureUpload(
+            NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(
                 m_driver,
                 upload.requestId);
         m_thumbnailTextureUploadRequests.clear();
@@ -3509,16 +3463,6 @@ public:
         m_activeRequestKey = requestKey;
         if (!m_textureInterestRequestKey.empty() && m_textureInterestRequestKey != requestKey)
             ReleaseTextureInterests();
-        if (m_thumbnailTextureRequestKey != requestKey)
-        {
-            // These are renderer-wide reduced texture resources, not state
-            // owned by one prefab request. Clearing them when the visible
-            // request changes discarded deferred paths for the previous
-            // prefab and forced the next visit to restart its texture queue.
-            // Completed failures remove their path in
-            // PollThumbnailPreviewTextureLoads().
-            m_thumbnailTextureRequestKey = requestKey;
-        }
         PollThumbnailPreviewTextureLoads();
 
         if (!Supports(request))
@@ -4441,8 +4385,8 @@ private:
     struct ThumbnailPreviewTextureUpload
     {
         uint64_t requestId = 0u;
-        uint32_t width = 0u;
-        uint32_t height = 0u;
+        NLS::Render::TextureArtifactData metadata;
+        uint32_t mipCount = 0u;
     };
 
     struct PrefabPreviewSceneAssemblyState
@@ -4479,45 +4423,71 @@ private:
 
     void PollThumbnailPreviewTextureUploads()
     {
-        for (auto iterator = m_thumbnailTextureUploadRequests.begin();
-            iterator != m_thumbnailTextureUploadRequests.end();)
+        for (auto iterator = m_thumbnailTextureUploadRequests.begin(); iterator != m_thumbnailTextureUploadRequests.end();)
         {
-            const auto path = iterator->first;
-            const auto upload = iterator->second;
-            const auto result = NLS::Render::DriverUIAccess::ConsumeUiRgba8TextureUploadResult(
-                m_driver,
-                upload.requestId);
+            const auto& upload = iterator->second;
+            auto result = NLS::Render::DriverResourceAccess::ConsumeTextureRuntimeUploadResult(m_driver, upload.requestId);
             if (!result.ready)
             {
                 ++iterator;
                 continue;
             }
+
+            const auto& path = iterator->first;
+            std::unique_ptr<NLS::Render::Texture2D> texture;
+            if (result.success)
+            {
+                texture.reset(NLS::Render::TextureLoader::CreateFromRHIArtifact(
+                    std::move(result.texture),
+                    upload.metadata,
+                    upload.mipCount,
+                    NLS::Render::ETextureFilteringMode::LINEAR_MIPMAP_LINEAR,
+                    NLS::Render::ETextureFilteringMode::LINEAR,
+                    false));
+            }
+            if (texture && texture->GetTextureHandle())
+            {
+                texture->path = path;
+                m_thumbnailTextureResources.emplace(path, std::move(texture));
+            }
+            else
+            {
+                m_thumbnailTexturePaths.erase(path);
+                m_thumbnailTextureFallbackPaths.insert(path);
+            }
             iterator = m_thumbnailTextureUploadRequests.erase(iterator);
-
-            if (!result.success || result.texture == nullptr)
-            {
-                m_thumbnailTexturePaths.erase(path);
-                m_thumbnailTextureFallbackPaths.insert(path);
-                continue;
-            }
-
-            auto texture = NLS::Render::Texture2D::WrapExternal(
-                result.texture,
-                result.width != 0u ? result.width : upload.width,
-                result.height != 0u ? result.height : upload.height);
-            if (texture == nullptr || texture->GetTextureHandle() == nullptr)
-            {
-                m_thumbnailTexturePaths.erase(path);
-                m_thumbnailTextureFallbackPaths.insert(path);
-                continue;
-            }
-            texture->path = path;
-            texture->firstFilter = NLS::Render::ETextureFilteringMode::LINEAR;
-            texture->secondFilter = NLS::Render::ETextureFilteringMode::LINEAR;
-            texture->bitsPerPixel = 4u;
-            texture->isMimapped = false;
-            m_thumbnailTextureResources[path] = std::move(texture);
         }
+    }
+
+    bool QueueThumbnailPreviewTexture(const std::string& path, NLS::Render::TextureArtifactData& artifact)
+    {
+        if (!NLS::Render::DriverRendererAccess::HasExplicitRHI(m_driver) || !NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver) || std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") != nullptr)
+            return false;
+
+        const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
+        if (!device)
+            return false;
+        auto request = NLS::Render::BuildRuntimeTextureUploadRequest(path, artifact, device->GetCapabilities());
+        if (!request)
+            return false;
+
+        const auto bytes = request->ByteSize();
+        const auto requestId = NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(m_driver, std::move(*request));
+        if (!requestId)
+            return false;
+
+        auto& upload = m_thumbnailTextureUploadRequests[path];
+        upload.requestId = requestId;
+        upload.metadata.width = artifact.width;
+        upload.metadata.height = artifact.height;
+        upload.metadata.format = artifact.format;
+        upload.metadata.colorSpace = artifact.colorSpace;
+        upload.mipCount = static_cast<uint32_t>(artifact.mips.size());
+        NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadEnqueue,
+                                                {},
+                                                bytes,
+                                                path + "|reduced-mip-chain"});
+        return true;
     }
 
     void PollThumbnailPreviewTextureLoads()
@@ -4552,103 +4522,8 @@ private:
             m_thumbnailTextureDeferredPaths.erase(path);
             ++completedTextureCount;
 
-            if (artifact.has_value())
-            {
-                std::vector<uint8_t> uploadPixels;
-                uint32_t uploadRowPitch = 0u;
-                uint32_t uploadSlicePitch = 0u;
-                NLS::Render::TextureFormat uploadFormat = artifact->format;
-                const auto& reducedMip = artifact->mips.front();
-                if (TryBuildThumbnailPreviewRgba8Pixels(*artifact, uploadPixels))
-                {
-                    uploadFormat = NLS::Render::TextureFormat::RGBA8;
-                    uploadRowPitch = artifact->width * 4u;
-                    uploadSlicePitch = uploadRowPitch * artifact->height;
-                }
-                else if (reducedMip.HasPixels() &&
-                    artifact->width != 0u &&
-                    artifact->height != 0u &&
-                    artifact->mips.size() == 1u)
-                {
-                    const auto requiredSlicePitch = NLS::Render::CalculateTextureSlicePitch(
-                        artifact->format,
-                        artifact->width,
-                        artifact->height,
-                        1u);
-                    uploadRowPitch = reducedMip.rowPitch != 0u
-                        ? reducedMip.rowPitch
-                        : NLS::Render::CalculateTextureRowPitch(
-                            artifact->format,
-                            artifact->width);
-                    uploadSlicePitch = reducedMip.slicePitch != 0u
-                        ? reducedMip.slicePitch
-                        : requiredSlicePitch;
-                    if (uploadRowPitch == 0u ||
-                        uploadSlicePitch < requiredSlicePitch ||
-                        reducedMip.PixelSize() < uploadSlicePitch)
-                    {
-                        uploadPixels.clear();
-                    }
-                    else
-                    {
-                        uploadPixels.assign(
-                            reducedMip.PixelData(),
-                            reducedMip.PixelData() + uploadSlicePitch);
-                    }
-                }
-                if (!uploadPixels.empty())
-                {
-                    NLS::Render::DriverUIAccess::Rgba8TextureUploadRequest uploadRequest;
-                    uploadRequest.width = artifact->width;
-                    uploadRequest.height = artifact->height;
-                    uploadRequest.rgbaPixels = std::move(uploadPixels);
-                    uploadRequest.debugName = "ThumbnailPreviewTexture:" + path;
-                    uploadRequest.colorSpace = artifact->colorSpace ==
-                        NLS::Render::TextureArtifactColorSpace::Srgb
-                        ? NLS::Render::TextureColorSpace::SRGB
-                        : NLS::Render::TextureColorSpace::Linear;
-                    uploadRequest.format = uploadFormat;
-                    uploadRequest.rowPitch = uploadRowPitch;
-                    uploadRequest.slicePitch = uploadSlicePitch;
-                    const auto requestId = NLS::Render::DriverUIAccess::RequestUiRgba8TextureUpload(
-                        m_driver,
-                        std::move(uploadRequest));
-                    if (requestId != 0u)
-                    {
-                        m_thumbnailTextureUploadRequests[path] = {
-                            requestId,
-                            artifact->width,
-                            artifact->height
-                        };
-                        NLS::Core::RecordArtifactLoadTelemetry({
-                            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadEnqueue,
-                            {},
-                            static_cast<size_t>(artifact->width) *
-                                static_cast<size_t>(artifact->height) * 4u,
-                            path + "|reduced-rgba8-rhi-queue"
-                        });
-                        continue;
-                    }
-                }
-
-                // The reduced path is an optimization. If the device cannot
-                // create or upload the native format, retain the authoritative
-                // manager fallback below.
-                auto* texture = NLS::Render::TextureLoader::CreateFromArtifact(
-                    *artifact,
-                    NLS::Render::ETextureFilteringMode::LINEAR,
-                    NLS::Render::ETextureFilteringMode::LINEAR,
-                    false);
-                if (texture != nullptr && texture->GetTextureHandle() != nullptr)
-                {
-                    texture->path = path;
-                    m_thumbnailTextureResources[path] =
-                        std::unique_ptr<NLS::Render::Texture2D>(texture);
-                    continue;
-                }
-                if (texture != nullptr)
-                    delete texture;
-            }
+            if (artifact && QueueThumbnailPreviewTexture(path, *artifact))
+                continue;
 
             // The reduced path is an optimization, never a correctness
             // requirement. Let the existing manager load the authoritative
@@ -4807,10 +4682,9 @@ private:
             return;
 
         auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
-        for (const auto& [unusedName, path] : material.GetTextureResourcePaths())
+        for (const auto& [name, path] : material.GetTextureResourcePaths())
         {
-            (void)unusedName;
-            if (path.empty())
+            if (path.empty() || HasBoundPreviewTexture(material, name))
                 continue;
             const auto genericPath = ToGenericPath(path);
             if (genericPath.empty() ||
@@ -6201,10 +6075,13 @@ private:
                     : ResolvePreviewMaterial(materialManager, ToGenericPath(materialPaths.front()));
                 if (material != nullptr)
                 {
+                    EnsureThumbnailPreviewTexturePaths(*material);
                     texturesReady = BindReadyMaterialPreviewTextures(
                         *material,
                         m_textureInterestPaths,
-                        &requestedTexturePaths);
+                        &requestedTexturePaths,
+                        &m_thumbnailTexturePaths,
+                        &m_thumbnailTextureResources);
                     TrackRequestedTextureInterests(requestedTexturePaths);
                 }
                 NLS::Core::RecordArtifactLoadTelemetry({
@@ -6337,7 +6214,7 @@ private:
             return found->second.material;
         }
 
-        auto material = CreateSharedStablePreviewMaterial(source);
+        auto material = CreateSharedStablePreviewMaterial(source, m_thumbnailTextureResources);
         preview.ConfigureMaterialSurface(*material);
         if (m_stablePreviewMaterialCache.size() >= kMaxStablePreviewMaterialCacheEntries)
         {
@@ -7705,70 +7582,6 @@ private:
         retireQueue(m_deferredReadbackPersistence);
     }
 
-    bool CollectRenderableBounds(
-        const AssetThumbnailRequest& request,
-        NLS::Engine::GameObject& object,
-        Bounds& bounds,
-        EditorThumbnailPreviewResult& result)
-    {
-        if (!object.IsActive())
-            return true;
-
-        auto* meshFilter = object.GetComponent<NLS::Engine::MeshFilter>();
-        auto* meshRenderer = object.GetComponent<NLS::Engine::MeshRenderer>();
-        if (meshFilter != nullptr && meshRenderer != nullptr)
-        {
-            auto* mesh = meshFilter->ResolveMesh();
-            if (mesh == nullptr)
-            {
-                const auto meshPath = meshFilter->GetModelPath();
-                if (!meshPath.empty() &&
-                    NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
-                {
-                    mesh = NLS_SERVICE(NLS::Core::MeshManager).GetResource(meshPath, false);
-                    if (mesh == nullptr)
-                    {
-                        result.diagnostic = "thumbnail-gpu-preview-resources-pending";
-                        return false;
-                    }
-                    meshFilter->SetResolvedMeshFromReference(mesh);
-                }
-            }
-
-            meshRenderer->SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::DISABLED);
-            auto resolvedMaterials = meshRenderer->ResolveMaterials();
-            for (auto* material : resolvedMaterials)
-            {
-                if (material == nullptr)
-                    continue;
-
-                std::unordered_set<std::string> requestedTexturePaths;
-                EnsureThumbnailPreviewTexturePaths(*material);
-                if (!BindReadyMaterialPreviewTextures(
-                        *material,
-                        m_textureInterestPaths,
-                        &requestedTexturePaths,
-                        &m_thumbnailTexturePaths,
-                        &m_thumbnailTextureResources))
-                {
-                    TrackRequestedTextureInterests(requestedTexturePaths);
-                    result.diagnostic = "thumbnail-gpu-preview-resources-pending";
-                    return false;
-                }
-                TrackRequestedTextureInterests(requestedTexturePaths);
-            }
-            if (mesh != nullptr)
-                IncludeWorldBounds(bounds, mesh->GetBounds(), object.GetTransform()->GetWorldMatrix());
-        }
-
-        for (auto* child : object.GetChildren())
-        {
-            if (child != nullptr && !CollectRenderableBounds(request, *child, bounds, result))
-                return false;
-        }
-        return true;
-    }
-
     struct ShaderDeleter
     {
         void operator()(NLS::Render::Shader* shader) const
@@ -8004,7 +7817,6 @@ private:
     std::string m_activeRequestKey;
     std::unordered_set<std::string> m_textureInterestPaths;
     std::string m_textureInterestRequestKey;
-    std::string m_thumbnailTextureRequestKey;
     std::unordered_set<std::string> m_thumbnailTexturePaths;
     std::unordered_set<std::string> m_thumbnailTextureHeaderProbePaths;
     std::unordered_set<std::string> m_thumbnailTextureDeferredPaths;
@@ -8018,9 +7830,7 @@ private:
         std::future<std::optional<NLS::Render::TextureArtifactData>>> m_thumbnailTextureFutures;
     std::unordered_map<std::string, ThumbnailPreviewTextureUpload>
         m_thumbnailTextureUploadRequests;
-    std::unordered_map<
-        std::string,
-        std::unique_ptr<NLS::Render::Texture2D>> m_thumbnailTextureResources;
+    ThumbnailTextureResources m_thumbnailTextureResources;
     std::vector<PreviewSnapshotCacheEntry> m_previewSnapshotCache;
     std::vector<PendingPrefabPreviewPreparation> m_pendingPrefabPreviewPreparations;
     PrefabPreviewSceneAssemblyState m_prefabPreviewSceneAssembly;
@@ -8144,15 +7954,19 @@ EditorThumbnailPreviewReuseStats EditorThumbnailPreviewRenderer::GetReuseStats()
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-bool BindReadyMaterialPreviewTexturesForTesting(NLS::Render::Material& material)
+bool BindReadyMaterialPreviewTexturesForTesting(
+    NLS::Render::Material& material,
+    const std::unordered_set<std::string>& previewPaths,
+    const ThumbnailTextureResources* readyTextures)
 {
-    return BindReadyMaterialPreviewTextures(material);
+    return BindReadyMaterialPreviewTextures(material, {}, nullptr, &previewPaths, readyTextures);
 }
 
 std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterialForTesting(
-    NLS::Render::Material& source)
+    NLS::Render::Material& source,
+    const ThumbnailTextureResources* readyTextures)
 {
-    return CreateStablePreviewMaterial(source);
+    return CreateStablePreviewMaterial(source, readyTextures);
 }
 #endif
 

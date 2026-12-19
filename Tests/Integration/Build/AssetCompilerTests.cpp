@@ -514,10 +514,20 @@ TEST(AssetCompilerTests, FontImportBakesAStaticAtlasArtifact)
     EXPECT_TRUE(loaded.Find({ 1u, 'A', 90u }).has_value());
 }
 
+CookOptions MakeWin64TextureOptions(const CookFixture& fixture)
+{
+    auto options = MakeOptions(fixture);
+    options.target.platform = "windows";
+    options.target.artifactPlatform = "win64";
+    options.target.architecture = "x64";
+    options.target.graphicsBackend = "dx12";
+    return options;
+}
+
 TEST(AssetCompilerTests, TextureEncodingTracksBackendChangesWithinTheWin64ArtifactTarget)
 {
     const auto fixture = MakeCookFixture("win64-texture-backend");
-    auto options = MakeOptions(fixture);
+    auto options = MakeWin64TextureOptions(fixture);
     const auto meta = AssetMeta::Load(NLS::Core::GetAssetMetaPath(fixture.texturePath));
     ASSERT_TRUE(meta);
     ImportedAssetDB database;
@@ -3126,7 +3136,7 @@ TEST(AssetCompilerTests, CooksTexturesScenesPrefabsMaterialsAndUiArtifacts)
         "<VisualElement name=\"Hud\" layout-spacing=\"-1\"><Image text=\"Inventory\"><texture asset-id=\"" +
         uiTexture->id.ToString() + "\" sub-asset-key=\"texture:main\" /></Image></VisualElement>";
     WriteFile(fixture.uiPath, uiSource);
-    const auto summary = AssetCompiler::CookProject(MakeOptions(fixture));
+    const auto summary = AssetCompiler::CookProject(MakeWin64TextureOptions(fixture));
     ASSERT_TRUE(summary.Succeeded()) << summary.FormatSummary();
     EXPECT_EQ(summary.total, 5u);
     EXPECT_EQ(summary.cooked, 5u);

@@ -577,11 +577,11 @@ std::optional<std::filesystem::path> CookEmbeddedTexture(
         return std::nullopt;
     }
 
-    artifact->targetPlatform = options.target.artifactPlatform;
+    const auto texturePlatform = Core::ResolveArtifactTargetPlatform(Core::AssetType::Texture, options.target.artifactPlatform);
+    artifact->targetPlatform = texturePlatform;
     artifact->encoderId = "embedded-rgba8";
     artifact->encoderVersion = 1u;
-    artifact->buildIdentity =
-        "embedded|" + texture.sourceKey + "|" + options.target.artifactPlatform;
+    artifact->buildIdentity = "embedded|" + texture.sourceKey + "|" + texturePlatform;
 
     const auto textureId = AssetId(NLS::Guid::NewDeterministic(
         "embedded-texture:" + modelMeta.id.ToString() + ":" + texture.sourceKey));
@@ -589,7 +589,7 @@ std::optional<std::filesystem::path> CookEmbeddedTexture(
     request.sourceAssetId = textureId;
     request.importerId = "embedded-texture";
     request.importerVersion = 2u;
-    request.targetPlatform = options.target.artifactPlatform;
+    request.targetPlatform = texturePlatform;
     request.primarySubAssetKey = "texture:main";
     request.artifacts.emplace_back(
         "texture:main",

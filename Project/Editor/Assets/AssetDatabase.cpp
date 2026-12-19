@@ -4124,10 +4124,11 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
                     continue;
                 const auto reference = NLS::Core::AssetReference::Parse(input.value);
                 const auto id = ParseAssetId(reference.guid);
-                const auto* record = workingDatabase.Find(id, reference.subAssetKey, target);
+                const auto texturePlatform = NLS::Core::ResolveArtifactTargetPlatform(NLS::Core::AssetType::Texture, target);
+                const auto* record = workingDatabase.Find(id, reference.subAssetKey, texturePlatform);
                 if (!record || record->importerId != "embedded-texture")
                     continue;
-                auto generated = workingDatabase.BuildManifestForSource(id, target);
+                auto generated = workingDatabase.BuildManifestForSource(id, texturePlatform);
                 if (!generated || record->contentHash != input.hashOrVersion)
                     return false;
                 publication.generated.push_back(std::move(*generated));

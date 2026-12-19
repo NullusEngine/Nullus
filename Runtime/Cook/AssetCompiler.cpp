@@ -2004,7 +2004,7 @@ const bool kModelSceneImporter = ImporterRegistry::DeclareBuiltin({.stableId = "
                                                                    .compile = CompileModel,
                                                                    .importOrder = 3,
                                                                    .primaryArtifactType = ArtifactType::Prefab,
-                                                                   .revision = "15",
+                                                                   .revision = "16",
                                                                    .requiresWorkerIsolation = true});
 
 template <auto Compile>

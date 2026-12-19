@@ -5237,7 +5237,8 @@ static void CheckPublishedModelTexture(const std::filesystem::path& root, const 
     {
         if (dependency.kind != AssetDependencyKind::ImportedArtifact || dependency.hashOrVersion != "texture:main" || dependency.value == textureId.ToString())
             continue;
-        const auto child = db.BuildManifestForSource(AssetId(NLS::Guid::Parse(dependency.value)), manifest.targetPlatform);
+        const auto texturePlatform = ResolveArtifactTargetPlatform(AssetType::Texture, manifest.targetPlatform);
+        const auto child = db.BuildManifestForSource(AssetId(NLS::Guid::Parse(dependency.value)), texturePlatform);
         ASSERT_TRUE(child) << dependency.value;
         EXPECT_EQ(child->importerId, "embedded-texture");
         const auto* artifact = child->FindSubAsset("texture:main");

@@ -81,6 +81,7 @@ endforeach()
 
 file(WRITE "${EXPECTED_MANIFEST}" "runtime-a.bin\nlibfbxsdk.dll\n")
 file(WRITE "${STAGE_DIR}/runtime-a.bin" "runtime-a-v2")
+file(TOUCH "${DEST_DIR}/runtime-a.bin")
 if(NOT EXISTS "${STAGE_DIR}/nested/runtime-b.bin")
     message(FATAL_ERROR "The stale-runtime test requires the obsolete file to remain in staging")
 endif()

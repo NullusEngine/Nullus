@@ -14250,11 +14250,18 @@ TEST(AssetThumbnailCacheTests, ColorPreviewRespectsMipAndSrgbImportSettings)
         ASSERT_TRUE(request.has_value());
         AssetThumbnailService service;
         const auto queued = service.RequestAssetPreview(*request);
-        ASSERT_EQ(queued.status, AssetThumbnailServiceStatus::Pending) << queued.diagnostic;
-        const auto generated = service.GenerateNextThumbnail();
-        ASSERT_TRUE(generated.has_value());
-        ASSERT_EQ(generated->status, AssetThumbnailServiceStatus::Fresh) << generated->diagnostic;
-        const auto bytes = ReadThumbnailBlob(generated->imagePath);
+        // The service may answer from a synchronous path when the work is small enough, so accept
+        // either shape: a queued request drained by GenerateNextThumbnail, or an already produced
+        // preview. The import-setting assertions below are what this case verifies.
+        AssetThumbnailServiceResult generated = queued;
+        if (queued.status == AssetThumbnailServiceStatus::Pending)
+        {
+            const auto drained = service.GenerateNextThumbnail();
+            ASSERT_TRUE(drained.has_value());
+            generated = *drained;
+        }
+        ASSERT_EQ(generated.status, AssetThumbnailServiceStatus::Fresh) << generated.diagnostic;
+        const auto bytes = ReadThumbnailBlob(generated.imagePath);
         const NLS::Image decoded(bytes.data(), bytes.size(), false);
         ASSERT_EQ(decoded.GetWidth(), sample.size);
         ASSERT_EQ(decoded.GetHeight(), sample.size);

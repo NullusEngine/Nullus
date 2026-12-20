@@ -1129,6 +1129,13 @@ def _extended_path(path: Path) -> Path:
     return Path("\\\\?\\" + absolute)
 
 
+def _source_tar_filter(member: tarfile.TarInfo, destination: str) -> Optional[tarfile.TarInfo]:
+    filtered = tarfile.data_filter(member, destination)
+    if filtered is not None and os.name == "nt":
+        filtered = filtered.replace(name=filtered.name.replace("/", "\\"))
+    return filtered
+
+
 def _extract_source(package: SourcePackage, repo_root: Path, archive: Path, stdout: TextIO) -> None:
     cache = repo_root / package.cache_dir
     name = package.file_name.lower()
@@ -1154,13 +1161,13 @@ def _extract_source(package: SourcePackage, repo_root: Path, archive: Path, stdo
         shutil.unpack_archive(str(archive), str(extract_root), format="zip")
     elif name.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive, "r:gz") as handle:
-            handle.extractall(extract_root, filter="data")
+            handle.extractall(extract_root, filter=_source_tar_filter)
     elif name.endswith((".tar.xz", ".txz")):
         with tarfile.open(archive, "r:xz") as handle:
-            handle.extractall(extract_root, filter="data")
+            handle.extractall(extract_root, filter=_source_tar_filter)
     elif name.endswith(".tar"):
         with tarfile.open(archive, "r:") as handle:
-            handle.extractall(extract_root, filter="data")
+            handle.extractall(extract_root, filter=_source_tar_filter)
     else:
         raise SetupError(f"Unsupported archive type for '{package.dependency_id}': {package.file_name}")
 

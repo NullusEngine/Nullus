@@ -772,7 +772,7 @@ class SetupDependenciesTests(unittest.TestCase):
                 def __exit__(self, _exc_type, _exc, _tb):
                     return False
 
-            def fake_urlopen(_url, timeout):
+            def fake_urlopen(_url, timeout, context=None):
                 return Response()
 
             def fake_copyfileobj(response, output):
@@ -809,7 +809,7 @@ class SetupDependenciesTests(unittest.TestCase):
                 def __exit__(self, _exc_type, _exc, _tb):
                     return False
 
-            def fake_urlopen(_url, timeout):
+            def fake_urlopen(_url, timeout, context=None):
                 calls.append(timeout)
                 if len(calls) == 1:
                     raise TimeoutError("temporary timeout")
@@ -836,6 +836,36 @@ class SetupDependenciesTests(unittest.TestCase):
             with tarfile.open(tar_path, "r") as archive:
                 with self.assertRaisesRegex(setup.SetupError, "unsafe archive member"):
                     setup.safe_extract_tar(archive, Path(temp_dir) / "out")
+
+    def test_source_tar_extraction_handles_extended_windows_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            package = setup.SourcePackage(
+                dependency_id="fixture",
+                dependency_name="Fixture",
+                version="1.0",
+                url="https://example.invalid/fixture.tar",
+                file_name="fixture.tar",
+                sha256="0" * 64,
+                strip_prefix="fixture",
+                subdir=None,
+                cache_dir=Path("ThirdParty") / ".cache" / "fixture" / "1.0",
+            )
+            archive_path = root / package.file_name
+            nested_directory = "/".join(
+                f"part-{index:02d}-{'x' * 40}" for index in range(6)
+            )
+            member_name = f"fixture/{nested_directory}/manifest.txt"
+            payload = b"long path extraction"
+            with tarfile.open(archive_path, "w") as archive:
+                info = tarfile.TarInfo(member_name)
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+
+            setup._extract_source(package, root, archive_path, io.StringIO())
+
+            extracted = root / package.cache_dir / "src" / nested_directory.replace("/", os.sep) / "manifest.txt"
+            self.assertEqual(extracted.read_bytes(), payload)
 
     def test_tar_extraction_rejects_links(self):
         with tempfile.TemporaryDirectory() as temp_dir:

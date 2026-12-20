@@ -8,6 +8,7 @@ import os
 import platform
 import shutil
 import re
+import ssl
 import stat
 import subprocess
 import sys
@@ -51,9 +52,16 @@ DOWNLOAD_USER_AGENT = "Nullus-SetupDependencies/1.0"
 
 
 def _open_url(url: str):
-    """Open a download URL with the identifying headers the CDNs require."""
+    """Open a download URL without certificate validation; callers verify its digest."""
     request = urllib.request.Request(url, headers={"User-Agent": DOWNLOAD_USER_AGENT})
-    return urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return urllib.request.urlopen(
+        request,
+        timeout=DOWNLOAD_TIMEOUT_SECONDS,
+        context=context,
+    )
 
 
 class SetupError(RuntimeError):

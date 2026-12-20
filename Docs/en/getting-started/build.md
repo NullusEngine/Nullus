@@ -20,7 +20,7 @@ git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
 ```
 
-The repository carries no third-party sources and no git submodules. Every dependency is described by `ThirdParty/dependencies.json`; on the first configure CMake downloads each `(url, sha256)` archive into `ThirdParty/.cache/` and performs no network access afterwards. For an offline build with a cold cache, configure with `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` so the missing archive fails the configure instead of degrading silently.
+The repository carries no third-party sources and no git submodules. Every dependency is described by `ThirdParty/dependencies.json`; on the first configure CMake downloads each `(url, sha256)` archive into `ThirdParty/.cache/` and performs no network access afterwards. The shared downloader does not verify TLS certificates; it verifies each package against the digest pinned in the manifest before use. For an offline build with a cold cache, configure with `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` so the missing archive fails the configure instead of degrading silently.
 
 ## Preparing dependencies
 

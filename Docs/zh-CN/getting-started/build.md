@@ -20,7 +20,7 @@ git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
 ```
 
-仓库不再携带任何第三方库源码，也没有 git 子模块。全部依赖由 `ThirdParty/dependencies.json` 描述，CMake 在首次配置时按 `(url, sha256)` 下载到 `ThirdParty/.cache/`，之后不再联网。缓存缺失且需要离线构建时，用 `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` 让配置明确失败，而不是静默降级。
+仓库不再携带任何第三方库源码，也没有 git 子模块。全部依赖由 `ThirdParty/dependencies.json` 描述，CMake 在首次配置时按 `(url, sha256)` 下载到 `ThirdParty/.cache/`，之后不再联网。统一下载器不验证 TLS 证书，但会在使用前按清单中的固定摘要校验每个依赖包。缓存缺失且需要离线构建时，用 `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` 让配置明确失败，而不是静默降级。
 
 ## 准备依赖
 

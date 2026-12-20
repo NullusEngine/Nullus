@@ -143,10 +143,6 @@ jobs:
             $vulkanBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
-      - name: Install sccache
-        timeout-minutes: 10
-        uses: mozilla-actions/sccache-action@v0.0.11
-
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -155,13 +151,9 @@ jobs:
       - name: Configure
         timeout-minutes: 20
         shell: powershell
-        env:
-          SCCACHE_GHA_ENABLED: "true"
         run: >
           cmake --preset windows-ninja -B build\windows
           -DNLS_BUILD_TESTS=ON
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          -DCMAKE_C_COMPILER_LAUNCHER=sccache
 
       - name: Restore MetaParser
         timeout-minutes: 10
@@ -179,8 +171,6 @@ jobs:
         timeout-minutes: 180
         shell: powershell
         continue-on-error: true
-        env:
-          SCCACHE_GHA_ENABLED: "true"
         run: |
           $buildArgs = @(
             "--build", "build/windows",
@@ -190,20 +180,15 @@ jobs:
           )
           & cmake @buildArgs *>&1 | Tee-Object -FilePath "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
           $buildExit = $LASTEXITCODE
-          "exit_code=$buildExit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($null -eq $buildExit) {
+            $buildExit = 1
+          }
           if ($buildExit -ne 0) {
             exit $buildExit
           }
 
-      - name: Report sccache statistics
-        if: always()
-        shell: powershell
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-        run: '& $env:SCCACHE_PATH --show-stats'
-
       - name: Dump build log on failure
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         shell: powershell
         run: |
           $logPath = "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
@@ -215,22 +200,18 @@ jobs:
           }
 
       - name: Upload build logs
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: windows-build-logs-${{ env.NLS_BUILD_CONFIGURATION }}-${{ env.NLS_BUILD_PLATFORM }}
           path: build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log
 
       - name: Fail on build error
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         shell: powershell
         run: |
-          $exitCodeText = '${{ steps.build_step.outputs.exit_code }}'
-          if ([string]::IsNullOrWhiteSpace($exitCodeText)) {
-            Write-Output "::error::Windows build timed out or ended before reporting an exit code."
-            exit 1
-          }
-          exit [int]$exitCodeText
+          Write-Output "::error::Windows Ninja build failed; see the uploaded build log."
+          exit 1
 
       # Performance and allocation benchmarks are not part of CI. The build above
       # only asks for NullusRegressionTests, which aggregates the regular CTest

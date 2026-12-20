@@ -82,6 +82,7 @@ public:
     // converted from child client pixels to host logical points.
     void DispatchInput(NLS::Input::InputSystem& inputSystem,
         std::span<const NLS::Windowing::TextInputOperation> text,
+        const NLS::Windowing::TextCompositionState& composition,
         EditorViewHost& host);
 
     void DestroyAll();

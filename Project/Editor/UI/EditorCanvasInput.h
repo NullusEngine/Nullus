@@ -1,9 +1,12 @@
 #pragma once
 
 #include <Input/InputTypes.h>
-#include <Windowing/Inputs/PointerClickTracker.h>
+#include <UI/Events/UIEventRegistry.h>
+#include <UI/Events/UIInputTranslator.h>
 #include <Windowing/Inputs/TextInputService.h>
 #include <Math/Vector2.h>
+#include <functional>
+#include <memory>
 #include <span>
 
 namespace NLS::Input { class InputSystem; }
@@ -17,11 +20,20 @@ namespace NLS::Editor
 class EditorCanvasInput final
 {
 public:
+    EditorCanvasInput();
+    ~EditorCanvasInput();
+
+    EditorCanvasInput(const EditorCanvasInput&) = delete;
+    EditorCanvasInput& operator=(const EditorCanvasInput&) = delete;
+
     // `positionOffset` and `positionScale` map a child window's client pixels into the host's
     // logical surface coordinates. `area` routes pointer events
     // to a native DockArea surface instead of the parent dock tree.
+    // `composition` is the platform IME pre-edit; the shared provider forwards it to the focused
+    // field so typing 中文 shows the composition as it is built.
     void Dispatch(EditorViewHost& host, const Input::InputSystem& input,
-        std::span<const Windowing::TextInputOperation> text, Input::WindowId window,
+        std::span<const Windowing::TextInputOperation> text,
+        const Windowing::TextCompositionState& composition, Input::WindowId window,
         Maths::Vector2 positionOffset = {}, float positionScale = 1.0f,
         NLS::UI::DockArea* area = nullptr, bool cancelOnUnfocused = true);
 
@@ -34,17 +46,18 @@ public:
 private:
     template<typename Target>
     void DispatchImpl(Target& target, const Input::InputSystem& input,
-        std::span<const Windowing::TextInputOperation> text, Input::WindowId window,
+        std::span<const Windowing::TextInputOperation> text,
+        const Windowing::TextCompositionState& composition, Input::WindowId window,
         Maths::Vector2 positionOffset, float positionScale, NLS::UI::DockArea* area,
         bool cancelOnUnfocused);
-    uint64_t m_lastSequence = 0;
-    Maths::Vector2 m_pointer{};
-    bool m_hasPointer = false;
+    // The platform-to-UI translation is shared with every other host; only the target routing and
+    // the coordinate mapping are the editor's.
+    NLS::UI::UIEventRegistry m_registry;
+    std::unique_ptr<NLS::UI::UIInputManagerProvider> m_provider;
+    // Routing for the surface being pumped, rebuilt each Dispatch because the target and the dock
+    // area change with it.
+    std::function<bool(const NLS::UI::UIInputProviderEvent&)> m_route;
     bool m_consumedKeyboard = false;
     bool m_consumedPointer = false;
-    // Counts consecutive presses so a field can tell a double click from two single ones. Without
-    // this every press reached the UI as a click count of one, which made word selection on a
-    // double click unreachable no matter what the control did with it.
-    Windowing::PointerClickTracker m_pointerClicks;
 };
 }

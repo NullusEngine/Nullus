@@ -478,8 +478,7 @@ void NativeDockAreaHost::RenderFrames(NLS::Render::Driver& driver, const uint64_
 }
 
 void NativeDockAreaHost::DispatchInput(NLS::Input::InputSystem& inputSystem,
-    std::span<const NLS::Windowing::TextInputOperation> text,
-    const NLS::Windowing::TextCompositionState& composition, EditorViewHost& host)
+    std::span<const NLS::Windowing::TextInputOperation> text, EditorViewHost& host)
 {
 #ifdef _WIN32
     const float dpiScale = m_dpiScale > 0.0f ? m_dpiScale : 1.0f;
@@ -500,7 +499,7 @@ void NativeDockAreaHost::DispatchInput(NLS::Input::InputSystem& inputSystem,
         entry->focused = isFocused;
 
         entry->input.SetPointerPosition(hostPointer);
-        entry->input.Dispatch(host, inputSystem, text, composition, entry->windowId,
+        entry->input.Dispatch(host, inputSystem, text, entry->windowId,
             { entry->hostRect.x, entry->hostRect.y }, 1.0f / dpiScale, area, false);
         m_consumedPointer = m_consumedPointer || entry->input.ConsumedPointerInput();
         m_consumedKeyboard = m_consumedKeyboard || entry->input.ConsumedKeyboardInput();

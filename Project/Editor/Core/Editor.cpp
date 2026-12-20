@@ -3894,17 +3894,14 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         const auto& input = *m_context.inputManager;
         const auto& backend = input.GetPlatformBackend();
         const auto textOperations = backend.GetTextInput().GetOperations();
-        // The IME pre-edit is forwarded by the shared translator, so the focused field shows the
-        // composition as it is built instead of only seeing the final commit.
-        const auto& composition = backend.GetTextInput().GetComposition();
         const auto hostPointer = m_nativeDockAreas != nullptr ? m_nativeDockAreas->GetHostPointer() : scale.ToPoints(input.GetMousePosition());
         if (m_nativeDockAreas != nullptr)
             m_canvasInput.SetPointerPosition(hostPointer);
         m_globalPointerPosition = hostPointer;
         AdvanceValidationDockDragReplay();
-        m_canvasInput.Dispatch(m_editorViewHost, input.GetInputSystem(), textOperations, composition, backend.GetMainWindowId(), {}, 1.0f / scale.clientPerPoint);
+        m_canvasInput.Dispatch(m_editorViewHost, input.GetInputSystem(), textOperations, backend.GetMainWindowId(), {}, 1.0f / scale.clientPerPoint);
         if (m_nativeDockAreas != nullptr)
-            m_nativeDockAreas->DispatchInput(input.GetInputSystem(), textOperations, composition, m_editorViewHost.GetHost());
+            m_nativeDockAreas->DispatchInput(input.GetInputSystem(), textOperations, m_editorViewHost.GetHost());
         m_editorViewHost.UpdatePointerHover(m_nativeDockAreas ? m_nativeDockAreas->GetHostPointer() : hostPointer);
         {
             const auto mouse = hostPointer;

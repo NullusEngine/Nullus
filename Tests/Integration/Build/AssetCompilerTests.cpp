@@ -61,6 +61,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -829,7 +830,12 @@ TEST(AssetCompilerTests, ConditionalArtifactDatabaseCommitPreservesConcurrentWri
         manifest.targetPlatform = "editor";
         external.UpsertManifest(manifest, "Assets/Concurrent.asset", ArtifactRecordStatus::UpToDate);
         ASSERT_TRUE(external.SaveIfUnchanged(childPath)) << external.GetLastError();
-        return;
+        // This branch models a short-lived external writer: it exists to commit one transaction and
+        // stop. Exiting through the normal static tear-down makes the helper's exit status depend on
+        // the order in which unrelated statics are destroyed, which is what the parent reads.
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::quick_exit(0);
     }
     const auto root = MakeTemporaryDirectory("database-conditional-commit");
     struct Cleanup

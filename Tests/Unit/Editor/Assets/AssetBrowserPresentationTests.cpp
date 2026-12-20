@@ -1087,3 +1087,48 @@ TEST(AssetBrowserPresentationTests, ItemTypeForArtifactPrefersArtifactTypeOverEx
         AssetBrowserItemTypeForArtifact(NLS::Core::ArtifactType::Audio, "Assets/hero.png"),
         AssetBrowserItemType::Audio);
 }
+
+// A source Prefab has no sub-asset key of its own, yet its published artifact is exactly what a
+// Hierarchy drop instantiates. Marking it "not imported" sent the drag down the pending-import
+// branch, so dropping a .prefab source asset on the Hierarchy created nothing.
+TEST(AssetBrowserPresentationTests, SourcePrefabDragPayloadReportsAnImportedArtifact)
+{
+    AssetBrowserItem item;
+    item.displayName = "Crate.prefab";
+    item.projectRelativePath = "Assets/Prefabs/Crate.prefab";
+    item.sourceAssetPath = item.projectRelativePath;
+    item.dragResourcePath = item.projectRelativePath;
+    item.selectionResourcePath = item.projectRelativePath;
+    item.absolutePath = "Assets/Prefabs/Crate.prefab";
+    item.kind = AssetBrowserItemKind::SourceAsset;
+    item.type = AssetBrowserItemType::Prefab;
+    item.artifactType = NLS::Core::ArtifactType::Prefab;
+    item.artifactPath = "Library/Artifacts/Crate/prefab/crate.nprefab";
+    item.assetId = NLS::Core::AssetId::New();
+
+    const auto payload = MakeAssetBrowserItemDragPayload(item, nullptr);
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_EQ(payload->imported, 1u);
+    EXPECT_EQ(GetEditorAssetDragPayloadSubAssetKey(*payload), "prefab:Crate");
+    EXPECT_EQ(GetEditorAssetDragPayloadArtifactType(*payload), NLS::Core::ArtifactType::Prefab);
+}
+
+// A source asset without a published artifact still reports "not imported" so the drop can wait
+// for the import instead of failing outright.
+TEST(AssetBrowserPresentationTests, UnimportedSourceAssetDragPayloadStaysPending)
+{
+    AssetBrowserItem item;
+    item.displayName = "Crate.prefab";
+    item.projectRelativePath = "Assets/Prefabs/Crate.prefab";
+    item.sourceAssetPath = item.projectRelativePath;
+    item.dragResourcePath = item.projectRelativePath;
+    item.selectionResourcePath = item.projectRelativePath;
+    item.absolutePath = "Assets/Prefabs/Crate.prefab";
+    item.kind = AssetBrowserItemKind::SourceAsset;
+    item.type = AssetBrowserItemType::Prefab;
+    item.assetId = NLS::Core::AssetId::New();
+
+    const auto payload = MakeAssetBrowserItemDragPayload(item, nullptr);
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_EQ(payload->imported, 0u);
+}

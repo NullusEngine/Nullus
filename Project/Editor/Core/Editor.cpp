@@ -1701,16 +1701,29 @@ void Editor::Editor::SetupUI()
         auto* hit = targets ? host.FindPanelContentAt(position, local) : nullptr;
         auto* target = dynamic_cast<Inspector*>(hit);
         const DragVisualMode acceptedMode = target ? target->HandleExternalSceneObjectDrag(targets, local, delivered) : DragVisualMode::None;
-        const bool accepted = acceptedMode == DragVisualMode::Move || acceptedMode == DragVisualMode::Copy || acceptedMode == DragVisualMode::Link;
+        DragVisualMode assetFolderMode = DragVisualMode::None;
+        auto* assetBrowser = dynamic_cast<AssetBrowser*>(hit);
+        if (assetBrowser != nullptr)
+            assetFolderMode = assetBrowser->HandleExternalSceneObjectDrag(targets, local, delivered);
+        const auto acceptedBy = [](const DragVisualMode mode)
+        {
+            return mode == DragVisualMode::Move || mode == DragVisualMode::Copy || mode == DragVisualMode::Link;
+        };
+        const bool accepted = acceptedBy(acceptedMode) || acceptedBy(assetFolderMode);
         for (const auto& entry : m_panelsManager.GetRegistry().GetPanels())
         {
             auto* inspector = dynamic_cast<Inspector*>(entry.get());
             if (inspector && inspector != target && inspector->HasExternalAssetDropTarget())
                 inspector->HandleExternalSceneObjectDrag(nullptr, {}, false);
+            if (auto* browser = dynamic_cast<AssetBrowser*>(entry.get()); browser && browser != assetBrowser)
+                browser->HandleExternalSceneObjectDrag(nullptr, {}, false);
             if (auto* hierarchy = dynamic_cast<Hierarchy*>(entry.get()); hierarchy && hierarchy != hit)
                 hierarchy->HandleDragOutside(delivered && accepted);
         }
-        return acceptedMode;
+        // A drag released over no accepting target must read as refused, not as "no feedback".
+        if (accepted)
+            return acceptedBy(acceptedMode) ? acceptedMode : assetFolderMode;
+        return delivered ? DragVisualMode::Rejected : DragVisualMode::None;
     };
     m_editorDragAndDrop.SetSceneObjectHandlers(
         [routeSceneObjectDrag](const std::vector<InspectorTargetHandle>* targets, Maths::Vector2 position)

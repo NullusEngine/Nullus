@@ -3271,8 +3271,16 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     const bool generatedModelPrefab =
         item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
         artifactType == NLS::Core::ArtifactType::Prefab;
+    // "Imported" means a published artifact exists for this path, not that the source asset
+    // carries a sub-asset key: a .prefab source has none, yet its artifact is what the drop needs.
+    // Reading only the source key sent every source Prefab down the pending-import branch, so
+    // dropping it on the Hierarchy silently created nothing.
+    // The artifact type alone cannot answer this: the fallback below derives it from the file
+    // extension, so an unimported .prefab would still look ready. The database's artifact path is
+    // the actual evidence that an import has published something.
     const bool imported = item.kind == AssetBrowserItemKind::GeneratedSubAsset ||
-        !item.subAssetKey.empty();
+        !item.subAssetKey.empty() ||
+        !item.artifactPath.empty();
     return MakeEditorAssetDragPayload(
         item.dragResourcePath,
         item.assetId,

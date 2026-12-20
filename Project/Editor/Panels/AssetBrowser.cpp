@@ -124,6 +124,7 @@
 #include "Core/Context.h"
 #include "Inspector/EditorSelectionService.h"
 #include "Inspector/InspectorUndo.h"
+#include "Inspector/NativeReflectionAdapter.h"
 #include "Assets/AssetDragDropWorkflow.h"
 #include "Assets/ShaderLabMaterialDefaults.h"
 #include "Assets/PrefabUtilityFacade.h"
@@ -2162,6 +2163,16 @@ bool AssetBrowser::QueueProjectAssetReimport(const std::string& assetPath)
     return ReimportProjectAssetAsync(m_projectAssetFolder, item);
 }
 
+bool NLS::Editor::CanSaveHierarchyObjectAsNewPrefab(
+	const bool hasUndoContext,
+	const bool alreadyConnectedToPrefab,
+	const bool hasSceneUndoScope)
+{
+	// A connected instance already owns its source asset: saving a new Prefab over it would
+	// silently fork the instance, so the drop is refused instead of renamed.
+	return hasUndoContext && !alreadyConnectedToPrefab && hasSceneUndoScope;
+}
+
 namespace
 {
 std::vector<AssetBrowser*> g_assetBrowserInstances;
@@ -4008,6 +4019,55 @@ bool AssetBrowser::HasActiveSearch() const
     return !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All || !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
 }
 
+DragVisualMode AssetBrowser::HandleExternalSceneObjectDrag(const std::vector<InspectorTargetHandle>* targets,
+    const Maths::Vector2 localPosition, const bool delivered)
+{
+    if (targets == nullptr || targets->empty())
+    {
+        if (!m_externalSceneObjectDropFolder.empty())
+        {
+            m_externalSceneObjectDropFolder.clear();
+            MarkContentDirty();
+        }
+        return DragVisualMode::None;
+    }
+
+    const std::string folder = ResolveAssetBrowserDropFolderPath(localPosition.x, localPosition.y);
+    if (m_externalSceneObjectDropFolder != folder)
+    {
+        m_externalSceneObjectDropFolder = folder;
+        MarkContentDirty();
+    }
+    if (folder.empty())
+        return DragVisualMode::Rejected;
+    if (!delivered)
+        return DragVisualMode::Copy;
+
+    m_externalSceneObjectDropFolder.clear();
+    MarkContentDirty();
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() ||
+        !NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
+    {
+        return DragVisualMode::Rejected;
+    }
+
+    const auto* resolved = NativeReflectionAdapter::ResolveObject(targets->front());
+    const auto* gameObject = dynamic_cast<const Engine::GameObject*>(resolved);
+    if (gameObject == nullptr)
+        return DragVisualMode::Rejected;
+
+    const auto targetFolder = ProjectBrowserAbsolutePathForResourcePath(m_projectAssetFolder, folder);
+    const auto targetResourcePath = NormalizeProjectBrowserPath(folder);
+    if (targetResourcePath.empty() || targetFolder.empty())
+        return DragVisualMode::Rejected;
+    return SaveHierarchyObjectAsPrefabIntoFolder(
+               const_cast<Engine::GameObject*>(gameObject),
+               targetResourcePath,
+               targetFolder) ?
+        DragVisualMode::Copy :
+        DragVisualMode::Rejected;
+}
+
 void AssetBrowser::ClearBrowserFilters()
 {
     m_projectSearchQuery.clear();
@@ -5384,7 +5444,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             trackSidebarRow(*rowPanelPtr, sidebarRowIndex, folderY);
             const bool highlighted = m_sidebarFocused ? sidebarRowIndex == m_sidebarFocusIndex : path == m_selectedProjectFolder;
             const bool focused = IsFocused() && m_sidebarFocused;
-            styleRow(*rowPanelPtr, highlighted, focused, m_assetBrowserDragging && path == m_dropTargetFolderPath);
+            styleRow(*rowPanelPtr, highlighted, focused,
+                (m_assetBrowserDragging && path == m_dropTargetFolderPath) ||
+                    path == m_externalSceneObjectDropFolder);
             auto& rowPanel = folderList->AddChild(std::move(rowPanelPtr));
             if (EDITOR_CONTEXT(editorResources))
             {
@@ -6043,7 +6105,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 cardPanelPtr->SetLayout(cardLayout);
             }
             cardPanelPtr->SetInteractive(true);
-            const bool dropTarget = m_assetBrowserDragging && item.kind == AssetBrowserItemKind::Folder && item.projectRelativePath == m_dropTargetFolderPath;
+            const bool dropTarget = item.kind == AssetBrowserItemKind::Folder &&
+                ((m_assetBrowserDragging && item.projectRelativePath == m_dropTargetFolderPath) ||
+                    item.projectRelativePath == m_externalSceneObjectDropFolder);
             if (listMode)
                 styleRow(*cardPanelPtr, selected, IsFocused() && !m_sidebarFocused, dropTarget);
             else
@@ -10651,10 +10715,18 @@ bool AssetBrowser::SaveHierarchyObjectAsPrefabIntoFolder(
 {
 	if (gameObject == nullptr || targetProjectRelativeFolder.empty() || targetAbsoluteFolder.empty())
 		return false;
-	if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() ||
-		!NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
+	const bool hasUndoContext = NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() &&
+		NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>();
+	auto* editorContext = hasUndoContext ? &NLS::Core::ServiceLocator::Get<NLS::Editor::Context>() : nullptr;
+	const bool alreadyConnected = editorContext != nullptr &&
+		editorContext->prefabInstanceRegistry.FindRootInstance(*gameObject) != nullptr;
+	const auto sceneTarget = NLS::Editor::InspectorTargetHandle::FromObject(
+		*gameObject,
+		NLS::Editor::InspectorTargetKind::GameObject);
+	const auto sceneScope = NLS::Editor::MakeInspectorUndoScope(sceneTarget);
+	if (!CanSaveHierarchyObjectAsNewPrefab(hasUndoContext, alreadyConnected, sceneScope.IsValid()))
 	{
-		NLS_LOG_WARNING("Save As Prefab was rejected because the editor Undo context is unavailable.");
+		NLS_LOG_WARNING("Save As Prefab was rejected because the object cannot start a new Prefab.");
 		return false;
 	}
 
@@ -10663,25 +10735,6 @@ bool AssetBrowser::SaveHierarchyObjectAsPrefabIntoFolder(
 	if (!NLS::Core::FilesystemQuery::IsDirectory(targetFolder).value)
 	{
 		NLS_LOG_WARNING("Save As Prefab was rejected because the target folder is unavailable.");
-		return false;
-	}
-
-	auto& editorContext = NLS::Core::ServiceLocator::Get<NLS::Editor::Context>();
-	if (editorContext.prefabInstanceRegistry.FindRootInstance(*gameObject) != nullptr)
-	{
-		NLS_LOG_WARNING(
-			"Save As Prefab was rejected because the GameObject is already connected to a Prefab. "
-			"Create a variant or unpack it before saving a new Prefab.");
-		return false;
-	}
-
-	const auto sceneTarget = NLS::Editor::InspectorTargetHandle::FromObject(
-		*gameObject,
-		NLS::Editor::InspectorTargetKind::GameObject);
-	const auto sceneScope = NLS::Editor::MakeInspectorUndoScope(sceneTarget);
-	if (!sceneScope.IsValid())
-	{
-		NLS_LOG_WARNING("Save As Prefab was rejected because the GameObject has no stable scene Undo scope.");
 		return false;
 	}
 
@@ -10717,9 +10770,9 @@ bool AssetBrowser::SaveHierarchyObjectAsPrefabIntoFolder(
 	std::string owningSceneError;
 	const auto sceneAssetId = NLS::Editor::ResolveOwningSceneAssetId(
 		*gameObject,
-		editorContext.sceneManager.GetCurrentScene(),
-		editorContext.sceneManager.GetCurrentSceneSourcePath(),
-		editorContext.activePrefabStage.has_value() ? &*editorContext.activePrefabStage : nullptr,
+		editorContext->sceneManager.GetCurrentScene(),
+		editorContext->sceneManager.GetCurrentSceneSourcePath(),
+		editorContext->activePrefabStage.has_value() ? &*editorContext->activePrefabStage : nullptr,
 		owningSceneError);
 	if (!sceneAssetId.has_value())
 	{

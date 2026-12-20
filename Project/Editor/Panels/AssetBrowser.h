@@ -61,6 +61,18 @@ namespace NLS::Editor
 {
 class MenuBar;
 class AssetBrowserLayout;
+// Declared in UI/EditorDragAndDrop.h; the panel only reports the value.
+enum class DragVisualMode;
+
+/**
+ * @brief Whether a Hierarchy object may be saved as a new Prefab source asset.
+ * @param hasUndoContext Undo service and editor context are both available.
+ * @param alreadyConnectedToPrefab The object is the root of an existing Prefab instance.
+ * @param hasSceneUndoScope The object resolves to a stable scene Undo scope.
+ * @return True only when the drop can create a new source asset without forking an instance.
+ */
+[[nodiscard]] bool CanSaveHierarchyObjectAsNewPrefab(
+    bool hasUndoContext, bool alreadyConnectedToPrefab, bool hasSceneUndoScope);
 enum class AssetBrowserThumbnailDrawOutcome : uint8_t
 {
     Thumbnail,
@@ -210,6 +222,18 @@ public:
     // Reveals an asset in the browser (select and ping): switches to its folder, selects it and
     // flashes a highlight. `projectRelativePath` is "Assets/...".
     void RevealAsset(std::string projectRelativePath) { RequestAssetPing(std::move(projectRelativePath)); }
+
+    /**
+     * @brief Routes the editor's global scene-object drag onto a project folder.
+     * @param targets Dragged scene objects, or null when the drag left the browser.
+     * @param localPosition Pointer in panel-content space.
+     * @param delivered True on release; false while the drag only hovers.
+     * @return Drop feedback for the hovered folder.
+     * @note Dropping a Hierarchy object on a folder saves it as a Prefab source asset through the
+     * shared drag/drop workflow, so the folder highlight and the commit agree on the target.
+     */
+    DragVisualMode HandleExternalSceneObjectDrag(const std::vector<InspectorTargetHandle>* targets,
+        Maths::Vector2 localPosition, bool delivered);
 
     /**
      * Fill the asset browser panels with widgets corresponding to elements in the asset folder
@@ -718,6 +742,9 @@ private:
     std::string m_dropTargetFolderPath;
     std::string m_dropTargetHoverPath;
     double m_dropTargetHoverSince = 0.0;
+    // Folder highlighted while a Hierarchy object drag hovers this panel. The scene-object drag
+    // never touches m_dropTargetFolderPath, which belongs to the browser's own file drag.
+    std::string m_externalSceneObjectDropFolder;
     NLS::Editor::AssetBrowserPoint m_pressPosition;
     NLS::Editor::AssetBrowserPoint m_dragPosition;
     bool m_assetBrowserDragging = false;

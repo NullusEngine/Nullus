@@ -313,9 +313,14 @@ TEST(TextFieldTests, ThePaintedCaretAndPointerPlacementShareTheTextInset)
 
     UIInputRouter input;
     input.SetRoot(&field);
+    // The first press enters the field and selects the value; the second places the caret, which
+    // is the press whose mapping this test is about.
+    ASSERT_TRUE(input.DispatchPointer(UIEventType::PointerDown, { 15.0f, 14.0f }));
+    input.DispatchPointer(UIEventType::PointerUp, { 15.0f, 14.0f });
     ASSERT_TRUE(input.DispatchPointer(UIEventType::PointerDown, { 15.0f, 14.0f }));
     input.DispatchPointer(UIEventType::PointerUp, { 15.0f, 14.0f });
     EXPECT_EQ(field.GetCaretByte(), 1u);
+    EXPECT_FALSE(field.HasSelection());
 
     field.MoveCaretToStart(false);
     UIDrawSnapshot snapshot;

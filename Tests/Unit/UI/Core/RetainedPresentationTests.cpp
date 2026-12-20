@@ -41,8 +41,13 @@ TEST(RetainedPresentationTests, CaretMovesChangeTheSignatureBeforeAnyBlink)
     field.LayoutWith({ 240.0f, 28.0f }, 1.0f);
     UIInputRouter input;
     input.SetRoot(&field);
+    // The first press enters the field and selects the value; the second clears that selection
+    // by placing the caret, so the frames below compare a plain caret rather than a range.
     ASSERT_TRUE(input.DispatchPointer(UIEventType::PointerDown, { 200.0f, 12.0f }));
     input.DispatchPointer(UIEventType::PointerUp, { 200.0f, 12.0f });
+    ASSERT_TRUE(input.DispatchPointer(UIEventType::PointerDown, { 200.0f, 12.0f }));
+    input.DispatchPointer(UIEventType::PointerUp, { 200.0f, 12.0f });
+    ASSERT_FALSE(field.HasSelection());
 
     const auto frame = [&](uint64_t id)
     {
@@ -59,6 +64,7 @@ TEST(RetainedPresentationTests, CaretMovesChangeTheSignatureBeforeAnyBlink)
     const float originalX = TextField::GetFocusedCaretClientRect().x;
     const auto unchanged = frame(2u);
     EXPECT_EQ(before->contentSignature, unchanged->contentSignature);
+    // The caret sits at the end of the value; a left arrow moves it one character back.
     ASSERT_TRUE(input.DispatchKey(UIEventType::KeyDown, 37u));
     const auto after = frame(3u);
     EXPECT_LT(TextField::GetFocusedCaretClientRect().x, originalX);

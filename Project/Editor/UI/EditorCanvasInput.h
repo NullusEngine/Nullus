@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Input/InputTypes.h>
+#include <Windowing/Inputs/PointerClickTracker.h>
 #include <Windowing/Inputs/TextInputService.h>
 #include <Math/Vector2.h>
 #include <span>
@@ -41,5 +42,9 @@ private:
     bool m_hasPointer = false;
     bool m_consumedKeyboard = false;
     bool m_consumedPointer = false;
+    // Counts consecutive presses so a field can tell a double click from two single ones. Without
+    // this every press reached the UI as a click count of one, which made word selection on a
+    // double click unreachable no matter what the control did with it.
+    Windowing::PointerClickTracker m_pointerClicks;
 };
 }

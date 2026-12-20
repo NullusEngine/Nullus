@@ -406,6 +406,9 @@ private:
     bool m_editing = false;
     bool m_implicitEditing = false;
     bool m_pointerSelecting = false;
+    // Set by a press that enters the field and cleared by anything that means the press was a
+    // placement gesture instead: a drag, a double or triple click, or the release itself.
+    bool m_selectAllOnPointerUp = false;
     NLS::Maths::Color m_selectionColor { 0.28f, 0.55f, 0.85f, 0.58f };
     uint64_t m_revision = 0u;
     // Paint-local blink state. The revision detects an edit or caret move and restarts the visible half-second.

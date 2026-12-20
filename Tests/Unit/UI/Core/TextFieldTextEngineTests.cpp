@@ -162,8 +162,76 @@ TEST(TextFieldInteractionTests, DoubleClickSelectsAWordAndTripleClickSelectsTheL
     test.Click(test.At("hello, \u4e2d"), 3u);
     EXPECT_EQ(test.field.GetSelectedText(), test.field.GetEditBuffer());
     EXPECT_EQ(semanticClicks, 3u);
+    // The field is already editing, so a single click places the caret instead of selecting all.
     test.Click(test.At("h"), 1u);
     EXPECT_FALSE(test.field.HasSelection());
+}
+
+TEST(TextFieldInteractionTests, ClickThatEntersAFieldSelectsTheWholeValue)
+{
+    // Built without the fixture's eager BeginEdit: this test is about the press that enters the
+    // field, and a field that is already editing has no such press.
+    TextField field("search");
+    TextFieldOptions options;
+    options.commitMode = ETextFieldCommitMode::Continuous;
+    field.Synchronize("12.5", options);
+    UILayoutParams layout;
+    layout.size = { 480.0f, 28.0f };
+    field.SetLayout(layout);
+    field.LayoutWith({ 480.0f, 28.0f }, 1.0f);
+    UIInputRouter router;
+    router.SetRoot(&field);
+    router.Focus(&field);
+
+    const auto at = [&field](const std::string& prefix)
+    {
+        UITextHandle handle{ prefix };
+        handle.SetFont(field.GetFontAssetId(), field.GetFontPixelSize());
+        UITextGenerator::Generate(handle, GetSharedUIFontAtlas(), 0u);
+        return 8.0f + handle.GetLayout().width + 0.1f;
+    };
+    const auto click = [&router](const float x)
+    {
+        UIInputEvent event;
+        event.type = UIEventType::PointerDown;
+        event.position = { x, 12.0f };
+        event.clickCount = 1u;
+        EXPECT_TRUE(router.Dispatch(event));
+        event.type = UIEventType::PointerUp;
+        EXPECT_TRUE(router.Dispatch(event));
+    };
+
+    EXPECT_FALSE(field.HasSelection());
+    click(at("1"));
+    // Unity selects the value on the click that enters the field, so typing replaces the number.
+    // The selection runs to the end with the caret at its start, which is the state SelectAll
+    // produces and the one that makes the next keystroke replace the whole value.
+    EXPECT_TRUE(field.HasSelection());
+    EXPECT_EQ(field.GetSelectedText(), "12.5");
+    EXPECT_EQ(field.GetCaretByte(), 0u);
+    EXPECT_EQ(field.GetSelectionAnchorByte(), 4u);
+
+    click(at("2"));
+    // Already editing: the press places the caret and leaves no selection behind.
+    EXPECT_FALSE(field.HasSelection());
+}
+
+TEST(TextFieldInteractionTests, ADragFromTheClickThatEntersAFieldKeepsItsOwnRange)
+{
+    InteractiveField test("hello world");
+    UIInputEvent event;
+    event.type = UIEventType::PointerDown;
+    // A press just inside the field's left text inset lands before the first character.
+    event.position = { 9.0f, 12.0f };
+    event.clickCount = 1u;
+    ASSERT_TRUE(test.router.Dispatch(event));
+    event.type = UIEventType::PointerMove;
+    event.position = { test.At("hello w"), 12.0f };
+    ASSERT_TRUE(test.router.Dispatch(event));
+    event.type = UIEventType::PointerUp;
+    ASSERT_TRUE(test.router.Dispatch(event));
+    // The drag chose a range; selecting everything on release would throw that choice away.
+    EXPECT_EQ(test.field.GetSelectedText(), "hello w");
 }
 
 TEST(TextFieldInteractionTests, PointerJitterDoesNotDestroyDoubleClickSelection)

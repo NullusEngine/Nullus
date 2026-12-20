@@ -173,9 +173,16 @@ void TextField::OnDefaultAction(UIEvent& event)
     case UIEventType::PointerDown:
         // Clicking a field starts the edit immediately: the placeholder hides and the caret appears before the
         // first keystroke, which is what makes the control look focused rather than inert.
-        if (!m_editing)
-            result = BeginEdit(false);
         {
+            // Unity selects the whole value when a click enters the field, and only then: a press on a
+            // field that is already editing places the caret where it was clicked. The pending flag is
+            // what carries that decision to the release, because a press that turns into a drag must not
+            // end up selecting everything.
+            const bool wasEditing = m_editing;
+            if (!m_editing)
+                result = BeginEdit(false);
+            m_selectAllOnPointerUp = !wasEditing && m_options.selectable;
+
             const uint32_t clicks = std::clamp(event.clickCount, 1u, 3u);
             const uint32_t caret = CaretByteAtClientX(event.position.x, clicks == 1u);
             m_editor.SetCaret(caret, clicks == 1u && shiftHeld);
@@ -183,11 +190,17 @@ void TextField::OnDefaultAction(UIEvent& event)
             {
             case 2u:
                 if (m_options.selectable && DoubleClickSelectsWord())
+                {
                     m_editor.SelectCurrentWord();
+                    m_selectAllOnPointerUp = false;
+                }
                 break;
             case 3u:
                 if (m_options.selectable && TripleClickSelectsLine())
+                {
                     m_editor.SelectCurrentParagraph();
+                    m_selectAllOnPointerUp = false;
+                }
                 break;
             default:
                 break;
@@ -208,12 +221,25 @@ void TextField::OnDefaultAction(UIEvent& event)
             // SetSelection moves the caret too; calling SetCaret afterwards would
             // collapse the selection this drag is creating.
             m_editor.SetSelection(m_editor.GetSelectionAnchor(), caret);
+            // A press that has grown into a selection gesture has already said what the user wants;
+            // selecting everything on release would discard the range the drag just made.
+            if (m_editor.GetSelectionAnchor() != caret)
+                m_selectAllOnPointerUp = false;
             Touch();
         }
         break;
 
     case UIEventType::PointerUp:
         m_pointerSelecting = false;
+        if (m_selectAllOnPointerUp && m_editing && m_options.selectable && !m_editor.GetText().empty())
+        {
+            // Selection is presentation, not a value change: reporting one here would make a numeric
+            // field commit the number on the click that only meant to select it for typing.
+            m_editor.SetSelection(static_cast<uint32_t>(m_editor.GetText().size()), 0u);
+            result.active = true;
+            Touch();
+        }
+        m_selectAllOnPointerUp = false;
         break;
 
     case UIEventType::TextInput:

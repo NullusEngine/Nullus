@@ -5,6 +5,7 @@
 #include <Windowing/Inputs/WindowKeyToUiKey.h>
 
 #include <algorithm>
+#include <chrono>
 
 namespace NLS::Editor
 {
@@ -17,6 +18,11 @@ bool IsContinuousMotion(const Input::InputEvent& first, const Input::InputEvent&
            next.window == first.window && next.device == first.device && next.source == first.source &&
            next.modifiers == first.modifiers && next.flags == first.flags;
 }
+
+// Windows' default double-click window is 500 ms; the platform exposes it per machine, but the
+// editor reads one fixed value so a test and the editor agree without querying the OS.
+constexpr uint64_t kDoubleClickIntervalMs = 400u;
+const Maths::Vector2 kDoubleClickDistance{4.0f, 4.0f};
 
 bool CanMergeHover(const Input::InputSystem& input, const EditorViewHost& host)
 {
@@ -122,6 +128,9 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
             {
                 focused = false;
                 m_hasPointer = false;
+                // Leaving the window ends any click series: the next press is a first click even
+                // when it lands where the previous one did.
+                m_pointerClicks.Reset();
             }
             continue;
         }
@@ -157,6 +166,13 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
             {
                 event.type = UI::UIEventType::PointerDown;
                 event.mouseButton = 0u;
+                // A double click is what lets a text field select the word under the pointer.
+                // The tracker owns the interval and the distance limit so every host that feeds
+                // click counts agrees about when two presses are one gesture.
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                event.clickCount = m_pointerClicks.Press(static_cast<uint64_t>(nowMs), m_pointer,
+                    0u, kDoubleClickIntervalMs, kDoubleClickDistance);
             }
             else if (raw.control == 0 && raw.type == Input::InputEventType::ButtonUp)
             {

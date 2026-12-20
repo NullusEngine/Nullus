@@ -37,11 +37,7 @@ namespace
         const std::filesystem::path& assetRoot,
         const std::string& virtualSourcePath)
     {
-        return assetRoot /
-            "Library" /
-            "BuiltinArtifacts" /
-            "Models" /
-            NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath);
+        return assetRoot / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath, 32u);
     }
 
     NLS::Render::Driver& EnsureMeshTestDriver()

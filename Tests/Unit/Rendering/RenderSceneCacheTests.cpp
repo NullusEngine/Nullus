@@ -770,7 +770,10 @@ TEST(RenderSceneCacheTests, BaseSceneRendererStoresLargeSceneSettingsOverride)
         const std::filesystem::path& engineAssetsRoot,
         const std::string& virtualSourcePath)
     {
-        return engineAssetsRoot / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath);
+        const auto fileName = NLS::Core::BuildArtifactStorageFileName(
+            "BuiltinMeshArtifact:" + virtualSourcePath,
+            32u);
+        return engineAssetsRoot / "Library" / "BuiltinArtifacts" / "Models" / fileName;
     }
 
     void RegisterCubeTestMesh(NLS::Core::MeshManager& meshManager)

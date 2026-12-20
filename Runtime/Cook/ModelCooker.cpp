@@ -630,7 +630,9 @@ std::optional<std::filesystem::path> CookEmbeddedTexture(
 }
 } // namespace
 
-bool CookBuiltinMesh(
+namespace
+{
+bool CookBuiltinMeshImpl(
     const std::filesystem::path& source,
     const std::filesystem::path& destination,
     bool editorHelper,
@@ -689,6 +691,15 @@ bool CookBuiltinMesh(
         return fail(exception.what());
     }
 }
+} // namespace
+
+bool CookBuiltinMesh(
+    const std::filesystem::path& source,
+    const std::filesystem::path& destination,
+    bool editorHelper)
+{
+    return CookBuiltinMeshImpl(source, destination, editorHelper, nullptr);
+}
 
 bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot, std::string* error)
 {
@@ -739,7 +750,8 @@ bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::fi
         if (!it->is_regular_file(ec) || !Render::ModelFormatForPath(source))
             continue;
         const auto relative = source.lexically_relative(engineRoot);
-        const auto name = Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + relative.generic_string());
+        const auto name = Core::BuildArtifactStorageFileName(
+            "BuiltinMeshArtifact:" + relative.generic_string(), 32u);
         const auto dest = target / source.lexically_relative(models).parent_path() / name;
         std::error_code status;
         if (std::filesystem::is_regular_file(dest, status))
@@ -751,7 +763,7 @@ bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::fi
                 continue;
         }
         std::string cookError;
-        if (!CookBuiltinMesh(source, dest, false, &cookError))
+        if (!CookBuiltinMeshImpl(source, dest, false, &cookError))
         {
             if (complete)
                 fail(source, cookError);

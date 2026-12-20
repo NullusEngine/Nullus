@@ -1501,7 +1501,8 @@ TEST(SceneObjectGraphSerializationTests, MeshFilterDoesNotWarnForColdBuiltinPrim
         ("nullus_mesh_filter_builtin_lazy_load_" + NLS::Guid::New().ToString()));
     const auto projectAssetsRoot = (root.Path() / "Project" / "Assets").string() + "/";
     const auto engineAssetsRoot = (root.Path() / "EngineAssets").string() + "/";
-    const auto artifactPath = root.Path() / "EngineAssets" / "Library" / "BuiltinArtifacts" / "Models" / "361a62f4de9669d1780bd5e76e568f4790dc33f0a1ca7546aa5777871893f283";
+    const auto artifactPath = root.Path() / "EngineAssets" / "Library" / "BuiltinArtifacts" / "Models" /
+        "361a62f4de9669d1780bd5e76e568f47";
     std::filesystem::create_directories(artifactPath.parent_path());
 
     NLS::Render::MeshArtifactData artifact;

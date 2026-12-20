@@ -176,6 +176,15 @@ NLS_CORE_API std::string TryMakePortableContentArtifactPath(const std::string& a
 NLS_CORE_API bool IsArtifactStorageFileName(const std::string& fileName);
 NLS_CORE_API std::filesystem::path BuildArtifactStorageRelativePath(std::string_view storageFileName);
 NLS_CORE_API std::string BuildArtifactStorageFileName(std::string_view storageKey);
+/**
+ * @brief Builds an artifact filename from a leading portion of the storage key digest.
+ * @param storageKey Text to hash.
+ * @param hexCharacterCount Number of leading SHA-256 hexadecimal characters to return, from 1 to 64.
+ * @return The shortened digest, or an empty string when the requested length is invalid.
+ */
+NLS_CORE_API std::string BuildArtifactStorageFileName(
+    std::string_view storageKey,
+    size_t hexCharacterCount);
 NLS_CORE_API std::string BuildArtifactStorageFileName(const uint8_t* bytes, size_t byteCount);
 NLS_CORE_API std::string BuildArtifactStorageFileNameFromFile(const std::filesystem::path& path);
 NLS_CORE_API void ClearRuntimeArtifactAuthorization();

@@ -203,6 +203,10 @@ Events build a parent path before dispatch, and elements manage subscriptions th
 
 Caret movement and selection changes repaint in the next retained frame, including when the text and command count stay unchanged. Presentation signatures include the command stream's geometry, so caret movement does not wait for the next blink.
 
+On Windows, click the project search field in Launcher or the search field in the Editor's Icon Browser. With a Chinese Pinyin IME active, type `zhong`. The field previews the composition while the current search results stay in place. Select `中` to apply the search once, or cancel the composition to retain the previous query.
+
+`UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
+
 On Windows, hosts register the top-left of the current focused caret in screen pixels plus its line height through `SetTextInputRect`. The platform backend converts this rectangle to client coordinates for composition/candidate placement and returns screen coordinates for `IMR_QUERYCHARPOSITION`. Register the caret before pre-edit starts and refresh it after window moves or layout changes.
 
 ## Animation

@@ -83,7 +83,7 @@ struct PlatformInputBackend::Registration
     bool gestureActive = false;
     long gestureX = 0;
     long gestureY = 0;
-    char16_t highSurrogate = 0;
+    NLS::Platform::TextSurrogateState surrogate;
     std::array<int, 512> scanToKey{};
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 #endif
@@ -268,7 +268,11 @@ TextInputCapabilities PlatformInputBackend::GetTextInputCapabilities(Input::Wind
 {
     for (const auto& entry : m_registrations) if (entry->id == id)
     {
+#ifdef _WIN32
+        return {true, true, true};
+#else
         return {true, false, false};
+#endif
     }
     return {false, false, false};
 }
@@ -446,124 +450,89 @@ bool PlatformInputBackend::HandleNativeInputMessage(void* hwnd, Input::WindowId 
 {
     bool handled = false;
     const auto window = static_cast<HWND>(hwnd);
-    const auto appendUtf8 = [](std::string& output, const std::wstring& wide)
+    const auto readString = [](HIMC context, DWORD index)
     {
-        output.resize(wide.size() * 4u, '\0');
-        const int count = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-            output.data(), static_cast<int>(output.size()), nullptr, nullptr);
-        if (count > 0)
-            output.resize(static_cast<size_t>(count));
+        const LONG bytes = ImmGetCompositionStringW(context, index, nullptr, 0);
+        if (bytes <= 0)
+            return std::string{};
+        std::wstring wide(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+        const LONG copied = ImmGetCompositionStringW(context, index, wide.data(), bytes);
+        if (copied <= 0)
+            return std::string{};
+        std::string utf8(wide.size() * 4u, '\0');
+        const int count = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(copied / sizeof(wchar_t)), utf8.data(), static_cast<int>(utf8.size()), nullptr, nullptr);
+        utf8.resize(static_cast<size_t>(count));
+        return utf8;
     };
-    // A mouse button press while a composition is pending commits it first.
-    // Without this, clicking away from a half-typed CJK composition DISCARDS the text -- which a user
-    // experiences as "my input disappeared".
-    if (window != nullptr && m_text.HasComposition() &&
-        (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN))
+    const auto clearComposition = [&]
     {
-        HIMC context = ImmGetContext(window);
-        if (context != nullptr)
-        {
-            const LONG bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0);
-            if (bytes > 0)
-            {
-                std::wstring wide(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                ImmGetCompositionStringW(context, GCS_COMPSTR, wide.data(), bytes);
-                std::string utf8;
-                appendUtf8(utf8, wide);
-                // Commit through the same path GCS_RESULTSTR uses, so a click produces exactly the text
-                // an IME commit would have produced rather than a second, subtly different route.
-                m_text.CommitText(utf8, windowId, m_input.AllocateActivitySequence(),
-                    m_input.Now());
+        if (m_text.HasComposition(windowId))
+            m_text.ClearComposition(windowId, m_input.AllocateActivitySequence(), m_input.Now());
+    };
 
-                // The IME is closed and the composition string cleared. The open
-                // status reset is not optional: without it the IME keeps composing after the commit.
+    // Finish the current field before the press can move UI focus.
+    if (window && m_text.HasComposition(windowId) && (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN))
+    {
+        if (HIMC context = ImmGetContext(window))
+        {
+            const auto text = readString(context, GCS_COMPSTR);
+            if (!text.empty())
+            {
+                m_text.CommitText(text, windowId, m_input.AllocateActivitySequence(), m_input.Now());
                 ImmSetOpenStatus(context, FALSE);
-                char empty = '\0';
+                wchar_t empty = L'\0';
                 ImmSetCompositionStringW(context, SCS_SETSTR, &empty, 0, &empty, 0);
             }
-            m_text.ClearComposition();
             ImmReleaseContext(window, context);
         }
+        clearComposition();
     }
 
-    if (window != nullptr && message == WM_CHAR && windowId == m_mainWindow)
+    if (window && message == WM_IME_STARTCOMPOSITION)
     {
-        // Backspace/Delete are key operations, never text. WM_CHAR still carries those
-        // control units, and committing them painted replacement boxes.
-        const auto unit = static_cast<char16_t>(wparam);
-        if (unit >= 0x20u && unit != 0x7fu)
-            m_text.Commit(static_cast<char32_t>(unit), windowId,
-                m_input.AllocateActivitySequence(), m_input.Now());
-    }
-    else if (window != nullptr && message == WM_IME_STARTCOMPOSITION)
-    {
-        m_text.SetComposition(std::string(), 0u);
-        // Reapply after the IME starts its session, even when the caret has not
-        // moved since focus. Geometry is already registered before pre-edit.
+        m_text.SetComposition({}, 0u, windowId, m_input.AllocateActivitySequence(), m_input.Now());
+        // IMM resets its forms at the start of a session even if the field has not moved.
         for (const auto& entry : m_registrations)
             if (entry->id == windowId && entry->textRectValid)
                 SetNativeTextInputRect(entry->id, entry->textPosition, entry->textLineHeight);
-        // The engine owns this composition; letting DefWindowProc translate it would
-        // also generate WM_IME_CHAR/WM_CHAR and duplicate the committed text.
         handled = true;
     }
-    else if (window != nullptr && message == WM_IME_ENDCOMPOSITION)
+    else if (window && (message == WM_IME_ENDCOMPOSITION || message == WM_IME_CHAR))
     {
-        m_text.ClearComposition();
+        // GCS_RESULTSTR already supplies the commit. Do not synthesize another WM_CHAR.
+        clearComposition();
         handled = true;
     }
-    else if (window != nullptr && message == WM_IME_CHAR)
+    else if (window && message == WM_IME_COMPOSITION)
     {
-        // IME characters are committed through GCS_RESULTSTR; committing WM_IME_CHAR as well duplicates them.
-        m_text.ClearComposition();
-        handled = true;
-    }
-    else if (window != nullptr && message == WM_IME_COMPOSITION)
-    {
-        HIMC context = ImmGetContext(window);
-        if (context != nullptr)
+        if (HIMC context = ImmGetContext(window))
         {
-            if ((lparam & GCS_COMPSTR) != 0)
-            {
-                const LONG bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0);
-                if (bytes > 0)
-                {
-                    std::wstring wide(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                    ImmGetCompositionStringW(context, GCS_COMPSTR, wide.data(), bytes);
-                    std::string utf8;
-                    appendUtf8(utf8, wide);
-                    m_text.SetComposition(utf8, static_cast<uint32_t>(utf8.size()));
-                }
-                else
-                {
-                    m_text.ClearComposition();
-                }
-            }
+            // A result and the start of the next pre-edit can share one message.
             if ((lparam & GCS_RESULTSTR) != 0)
             {
-                const LONG bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
-                if (bytes > 0)
+                const auto result = readString(context, GCS_RESULTSTR);
+                if (!m_text.CommitText(result, windowId, m_input.AllocateActivitySequence(), m_input.Now()))
+                    clearComposition();
+            }
+            if ((lparam & GCS_COMPSTR) != 0)
+            {
+                auto text = readString(context, GCS_COMPSTR);
+                if (text.empty())
+                    clearComposition();
+                else
                 {
-                    std::wstring wide(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                    ImmGetCompositionStringW(context, GCS_RESULTSTR, wide.data(), bytes);
-                    std::string utf8;
-                    appendUtf8(utf8, wide);
-                    m_text.CommitText(utf8, windowId, m_input.AllocateActivitySequence(), m_input.Now());
+                    const auto cursor = static_cast<uint32_t>(text.size());
+                    m_text.SetComposition(std::move(text), cursor, windowId, m_input.AllocateActivitySequence(), m_input.Now());
                 }
-                m_text.ClearComposition();
             }
             ImmReleaseContext(window, context);
         }
-        // Both composition and result were extracted above. Consume the message so
-        // DefWindowProc does not turn the result into a second WM_CHAR commit.
+        if (lparam == 0)
+            clearComposition();
         handled = true;
     }
     else if (window != nullptr && message == WM_IME_NOTIFY)
     {
-        // IMN_SETCONVERSIONMODE reports whether the IME is in NATIVE (CJK)
-        // input, and The reference records it so UI can show the current mode. Nullus already had
-        // TextInputService::SetImeSelected as the destination but NOTHING called it -- a setter with no
-        // producer. This message is the missing producer.
         if (wparam == IMN_SETCONVERSIONMODE)
         {
             HIMC context = ImmGetContext(window);
@@ -573,20 +542,11 @@ bool PlatformInputBackend::HandleNativeInputMessage(void* hwnd, Input::WindowId 
                 DWORD sentence = 0u;
                 if (ImmGetConversionStatus(context, &conversion, &sentence) != 0)
                 {
-                    // IME_CMODE_NATIVE is the bit separating native input (Kana/Hangul) from
-                    // alphanumeric, which is exactly what the checks (WinIME.cpp:158-161).
                     m_text.SetImeSelected((conversion & IME_CMODE_NATIVE) != 0u);
                 }
                 ImmReleaseContext(window, context);
             }
         }
-        // While the window covers its monitor the candidate list is
-        // suppressed, because a candidate window painted over a fullscreen game is worse than none.
-        //
-        // The condition is IsFullscreen() and NOT IsModeFullscreen(m_displayMode): the question is
-        // whether the window actually covers the monitor, and FullscreenMode::Invalid counts as
-        // fullscreen in that helper -- which would suppress candidates on ordinary windows. That is
-        // the trap the SetupDisplay guard fell into three times.
         if (windowId == m_mainWindow && m_window.IsFullscreen() &&
             (wparam == IMN_OPENCANDIDATE || wparam == IMN_CHANGECANDIDATE ||
                 wparam == IMN_CLOSECANDIDATE))
@@ -626,7 +586,15 @@ bool PlatformInputBackend::HandleNativeInputMessage(void* hwnd, Input::WindowId 
 
 void PlatformInputBackend::Receive(Registration& registration, WindowInputEvent event)
 {
-    if (event.type == WindowInputEventType::FocusLost) ClearTextInputRect(registration.id);
+    if (event.type == WindowInputEventType::FocusLost)
+    {
+        if (m_text.HasComposition(registration.id))
+            m_text.ClearComposition(registration.id, m_input.AllocateActivitySequence(), m_input.Now());
+        ClearTextInputRect(registration.id);
+#ifdef _WIN32
+        registration.surrogate.Clear();
+#endif
+    }
     if (event.type == WindowInputEventType::FocusLost && registration.id == m_captureWindow) SetPointerCapture(false, nullptr);
     if (event.type == WindowInputEventType::PointerMove && !event.pointerWarp && registration.pendingWarp &&
         std::abs(event.x - registration.warpTarget.x) < .5 && std::abs(event.y - registration.warpTarget.y) < .5)
@@ -839,6 +807,8 @@ bool PlatformInputBackend::UnregisterWindow(Input::WindowId id)
         [id](const auto& value) { return value->id == id; });
     if (found == m_registrations.end()) return false;
     auto& r = **found;
+    if (m_text.HasComposition(id))
+        m_text.ClearComposition(id, m_input.AllocateActivitySequence(), m_input.Now());
     ClearTextInputRect(id);
     RestoreTextCallbacks(r);
     if (r.ownerWindow && r.listener) r.ownerWindow->InputEvent.RemoveListener(r.listener);
@@ -1104,8 +1074,6 @@ void PlatformInputBackend::HandleNativeTextMessage(void* handle, unsigned int me
     const auto window = FindWindowId(reinterpret_cast<uintptr_t>(handle));
     if (!window) return;
     if (message == WM_CAPTURECHANGED && window == m_captureWindow && GetCapture() != static_cast<HWND>(handle)) SetPointerCapture(false, nullptr);
-    // Committed text arrives through the ordinary Win32 character ingress.
-    // IME composition state is not surfaced: nothing observes WM_IME_*.
     (void)parameter;
 }
 bool PlatformInputBackend::SetNativeTextInputRect(Input::WindowId window, Maths::Vector2 screenPosition, float lineHeight)
@@ -1370,7 +1338,8 @@ LRESULT CALLBACK PlatformInputBackend::Registration::WindowProc(HWND hwnd, UINT 
     Registration::ContextScope context(r->forwarding);
     if (r->mainWindow == nullptr)
     {
-        r->backend->HandleNativeInputMessage(hwnd, r->id, message, wparam, lparam);
+        if (r->backend->HandleNativeInputMessage(hwnd, r->id, message, wparam, lparam))
+            return message == WM_IME_REQUEST ? TRUE : 0;
         r->backend->HandleNativeTextMessage(hwnd, message, static_cast<long long>(lparam));
     }
     WindowInputEvent event;
@@ -1380,6 +1349,11 @@ LRESULT CALLBACK PlatformInputBackend::Registration::WindowProc(HWND hwnd, UINT 
     {
     case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP:
     {
+        if (wparam == VK_PROCESSKEY)
+        {
+            submit = false;
+            break;
+        }
         const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
         event.type = up ? WindowInputEventType::KeyUp :
             (lparam & (LPARAM{1} << 30)) ? WindowInputEventType::KeyRepeat : WindowInputEventType::KeyDown;
@@ -1495,27 +1469,14 @@ LRESULT CALLBACK PlatformInputBackend::Registration::WindowProc(HWND hwnd, UINT 
     case WM_CAPTURECHANGED: event.type = WindowInputEventType::CaptureLost; break;
     case WM_CHAR:
     {
-        if (r->mainWindow != nullptr)
-        {
-            // The main Window wrapper commits WM_CHAR through HandleNativeTextMessage.
-            submit = false;
-            break;
-        }
-        event.type = WindowInputEventType::Character;
-        const auto unit = static_cast<char16_t>(wparam);
-        if (unit >= 0xd800 && unit <= 0xdbff) { r->highSurrogate = unit; submit = false; }
-        else if (unit >= 0xdc00 && unit <= 0xdfff)
-        {
-            event.character = r->highSurrogate ? 0x10000u + ((r->highSurrogate - 0xd800u) << 10u) + (unit - 0xdc00u) : 0xfffdu;
-            r->highSurrogate = 0;
-        }
-        else { event.character = unit; r->highSurrogate = 0; }
+        const auto translated = NLS::Platform::TranslateMessage({message, wparam, lparam}, r->surrogate);
+        event = translated.event;
+        submit = translated.hasEvent && event.character >= 0x20u && event.character != 0x7fu;
         break;
     }
     default: submit = false; break;
     }
     if (submit) r->backend->Receive(*targetRegistration, event);
-    // The saved ImGui platform WndProc already forwards to ImGui. Call it once.
     return CallWindowProcW(r->originalProc, hwnd, message, wparam, lparam);
 }
 #endif // _WIN32: the Win32 window procedure

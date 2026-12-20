@@ -57,6 +57,32 @@ protected:
     }
 };
 
+TEST_F(ImePositionTests, SecondaryWindowOwnsImeMessagesAndCommitsCharactersOnce)
+{
+    NLS::Windowing::Window secondary(device, Settings());
+    const auto handle = static_cast<HWND>(secondary.GetNativeWindowHandle());
+    const auto id = backend.RegisterWin32Window(handle);
+    ASSERT_TRUE(id);
+    EXPECT_TRUE(backend.GetTextInputCapabilities(id).composition);
+    EXPECT_TRUE(backend.GetTextInputCapabilities(id).candidatePosition);
+    SendMessageW(handle, WM_IME_STARTCOMPOSITION, 0, 0);
+    EXPECT_TRUE(backend.GetTextInput().HasComposition(id));
+    SendMessageW(handle, WM_IME_CHAR, L'中', 0);
+    SendMessageW(handle, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(handle, WM_CHAR, L'中', 0);
+    SendMessageW(handle, WM_CHAR, VK_BACK, 0);
+    SendMessageW(hwnd, WM_CHAR, L'A', 0);
+    const auto operations = backend.GetTextInput().GetOperations();
+    EXPECT_EQ(backend.GetTextInput().GetCommittedText(), "中A");
+    EXPECT_EQ(operations.size(), 2u);
+    if (operations.size() == 2u)
+    {
+        EXPECT_EQ(operations[0].window, id);
+        EXPECT_EQ(operations[1].window, backend.GetMainWindowId());
+    }
+    EXPECT_TRUE(backend.UnregisterWindow(id));
+}
+
 TEST_F(ImePositionTests, ScreenCaretBecomesClientFormsWithoutAddingLineHeightTwice)
 {
     const POINT screen = ScreenCaret();

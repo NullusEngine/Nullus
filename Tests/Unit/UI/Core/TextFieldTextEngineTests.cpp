@@ -2,7 +2,9 @@
 #include "UI/Text/UIImeBridge.h"
 #include "UI/Text/UITextHandle.h"
 #include "UI/Events/UIInputRouter.h"
+#include "UI/Events/UITextInput.h"
 #include "UI/Events/EventBase.h"
+#include <Windowing/Inputs/TextInputService.h>
 
 #include <gtest/gtest.h>
 
@@ -23,6 +25,67 @@ TEST(TextFieldTextEngineTests, CompositionIsVisibleWithoutChangingTheBuffer)
     field.ClearPendingComposition();
     EXPECT_EQ(field.GetDisplayText(), "ab");
 }
+}
+
+TEST(TextFieldTextEngineTests, CompositionFollowsFocusWithoutChangingTheSelectionUntilCommit)
+{
+    const NLS::Input::WindowId window{1u};
+    const NLS::Input::WindowId other{2u};
+    NLS::Windowing::TextInputService text;
+    text.SetComposition("ni", 2u, window, 1u, 0.1);
+    text.SetComposition("ni", 2u, window, 2u, 0.2);
+    text.ClearComposition(other, 3u, 0.3);
+    ASSERT_EQ(text.GetOperations().size(), 1u);
+    EXPECT_TRUE(text.GetCommittedText().empty());
+    text.ClearComposition(window, 4u, 0.4);
+    text.SetComposition("nihao", 5u, window, 5u, 0.5);
+    text.CommitText("你好", window, 6u, 0.6);
+    text.ClearComposition(window, 7u, 0.7);
+    EXPECT_FALSE(text.GetComposition().active);
+
+    TextField field("field");
+    field.Synchronize("old", {});
+    ASSERT_TRUE(field.BeginEdit(true).started);
+    UIInputRouter router;
+    router.SetRoot(&field);
+    router.Focus(&field);
+    int changes = 0;
+    field.AddEventListener(UIEventType::ValueChanged, [&](UIEvent&)
+                           { ++changes; });
+    UITextInput events(text.GetOperations(), window, 0u);
+    const auto dispatch = [&](const UIInputEvent& event)
+    { router.Dispatch(event); };
+    events.DispatchThrough(3u, true, dispatch);
+    EXPECT_EQ(field.GetDisplayText(), "ni");
+    EXPECT_EQ(field.GetEditBuffer(), "old");
+    EXPECT_TRUE(field.HasSelection());
+    events.DispatchThrough(4u, true, dispatch);
+    EXPECT_EQ(field.GetDisplayText(), "old");
+    EXPECT_EQ(changes, 0);
+    events.DispatchThrough(5u, true, dispatch);
+    EXPECT_EQ(field.GetDisplayText(), "nihao");
+    text.EndFrame(5u);
+    EXPECT_EQ(text.GetCommittedText(), "你好");
+    events.DispatchThrough(7u, true, dispatch);
+    EXPECT_EQ(field.GetDisplayText(), "你好");
+    EXPECT_EQ(changes, 1);
+}
+
+TEST(TextFieldTextEngineTests, FocusLossClearsPreeditWithoutCommittingIt)
+{
+    TextField field("field");
+    field.Synchronize("ab", {});
+    UIInputRouter router;
+    router.SetRoot(&field);
+    router.Focus(&field);
+    UIInputEvent event;
+    event.type = UIEventType::ImeCompositionUpdate;
+    event.text = "ni";
+    ASSERT_TRUE(router.Dispatch(event));
+    EXPECT_EQ(field.GetDisplayText(), "abni");
+    router.ClearFocus();
+    EXPECT_EQ(field.GetDisplayText(), "ab");
+    EXPECT_EQ(field.GetEditBuffer(), "ab");
 }
 
 TEST(TextFieldTextEngineTests, CompositionDrivesTheImePlacementBridge)

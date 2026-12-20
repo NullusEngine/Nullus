@@ -151,9 +151,11 @@ uint32_t TextField::CaretByteAtClientX(const float clientX, const bool nearest) 
 
 void TextField::OnDefaultAction(UIEvent& event)
 {
-    // A disabled or read-only field consumed nothing, which leaves the event unhandled so the base's own type
-    // branches could still act -- except they no longer exist for a text field, so this reports honestly that
-    // nothing happened rather than claiming the keystroke.
+    if (event.type == UIEventType::FocusLost)
+    {
+        ClearPendingComposition();
+        return;
+    }
     if (m_options.control.disabled || m_options.control.readOnly)
         return;
 
@@ -162,7 +164,7 @@ void TextField::OnDefaultAction(UIEvent& event)
 
     ControlResult result{};
 
-    if (event.type == UIEventType::KeyDown && !m_editing)
+    if (!m_editing && (event.type == UIEventType::KeyDown || event.type == UIEventType::ImeCompositionUpdate))
     {
         result = BeginEdit(false);
         m_implicitEditing = true;
@@ -765,6 +767,7 @@ void TextField::SetPendingComposition(std::string_view composition)
         return;
     m_composition.assign(composition);
     Touch();
+    MarkPaintDirtyForElement();
     if (UIImeBridge* bridge = UIImeBridgeSystem::Get())
         bridge->SetCandidateRect(GetFocusedCaretClientRect());
 }
@@ -775,6 +778,7 @@ void TextField::ClearPendingComposition()
         return;
     m_composition.clear();
     Touch();
+    MarkPaintDirtyForElement();
     if (UIImeBridge* bridge = UIImeBridgeSystem::Get())
         bridge->Hide();
 }

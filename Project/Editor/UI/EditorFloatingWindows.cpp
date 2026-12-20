@@ -9,6 +9,7 @@
 #include "UI/Panels/Panel.h"
 #include "UI/Panels/PanelView.h"
 #include "UI/Events/InputEventQueue.h"
+#include "UI/Events/UITextInput.h"
 
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverAccess.h"
@@ -490,6 +491,19 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
         if (entry.windowId == NLS::Input::WindowId{} ||
             (entry.panel == nullptr && entry.dock == nullptr))
             continue;
+        const auto operations = m_inputBackend ? m_inputBackend->GetTextInput().GetOperations() : std::span<const Windowing::TextInputOperation>{};
+        UI::UITextInput textInput(operations, entry.windowId, entry.lastInputSequence);
+        const auto dispatch = [&](const UI::UIInputEvent& event)
+        {
+            if (entry.dock != nullptr)
+            {
+                if (m_dockInput)
+                    (void)m_dockInput(*entry.dock, event);
+                entry.nextPresent = now;
+            }
+            else if (entry.panel->DispatchAt(event))
+                entry.nextPresent = now;
+        };
         for (const auto& raw : inputSystem.GetEvents())
         {
             if (raw.sequence <= entry.lastInputSequence)
@@ -498,6 +512,7 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
                 break;
             if (!(raw.window == entry.windowId))
                 continue;
+            textInput.DispatchThrough(raw.sequence, entry.focused, dispatch);
             switch (raw.type)
             {
             case NLS::Input::InputEventType::FocusGained:
@@ -622,9 +637,7 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
             }
             if (entry.dock != nullptr)
             {
-                if (m_dockInput)
-                    (void)m_dockInput(*entry.dock, event);
-                entry.nextPresent = now;
+                dispatch(event);
                 continue;
             }
             const auto menuItemAt = [this, &entry](const NLS::Maths::Vector2 point) -> int
@@ -713,9 +726,9 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
                 // The panel content starts below the dock chrome, so its input space is shifted.
                 event.position.y -= kFloatingChromeHeight;
             }
-            if (entry.panel->DispatchAt(event))
-                entry.nextPresent = now;
+            dispatch(event);
         }
+        textInput.DispatchThrough(through, entry.focused, dispatch);
         entry.lastInputSequence = through;
     }
 }

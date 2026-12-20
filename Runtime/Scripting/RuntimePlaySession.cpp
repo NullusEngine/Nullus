@@ -14,6 +14,7 @@
 #include <cmath>
 #include <chrono>
 #include <Core/ServiceLocator.h>
+#include <UI/Events/UITextInput.h>
 #include <Windowing/Inputs/PlatformInputBackend.h>
 #include <Windowing/Inputs/WindowKeyToUiKey.h>
 
@@ -277,33 +278,20 @@ void RuntimePlaySession::TickFrame(float unscaledDeltaTime, bool singleStep)
             events.Push(event);
         };
         const bool currentText = !input->hasOrderedEvents || !m_inputSystem || input->sourceInputFrame == m_inputSystem->GetFrameIndex();
-        size_t textOperation = 0;
-        const auto dispatchTextThrough = [&](uint64_t sequence)
+        const auto operations = currentText ? input->textOperations : std::span<const Windowing::TextInputOperation>{};
+        UI::UITextInput textInput(operations, {}, 0u);
+        const auto dispatchText = [&](const UI::UIInputEvent& event)
         {
-            if (!currentText) return;
-            for (;;)
-            {
-                const auto* edit = textOperation < input->textOperations.size() ? &input->textOperations[textOperation] : nullptr;
-                if (edit && edit->sequence <= sequence)
-                {
-                    NLS::UI::UIInputEvent event;
-                    event.type = NLS::UI::UIEventType::TextInput; event.device = NLS::UI::UIInputDevice::Ime;
-                    event.timestamp = edit->sequence; event.text = edit->text;
-                    ++textOperation;
-                    uiKeyboardConsumed |= m_ui.DispatchInput(event);
-                }
-                else break;
-            }
+            uiKeyboardConsumed |= m_ui.DispatchInput(event);
         };
         if (input->hasOrderedEvents && m_inputSystem)
         {
             auto pointerPosition = m_hasUiPointer ? m_uiPointer : NLS::Maths::Vector2{input->position.x, input->position.y};
-            const bool current = input->sourceInputFrame == m_inputSystem->GetFrameIndex();
-            for (const auto& raw : current ? input->orderedEvents : std::span<const Input::InputEvent>{})
+            for (const auto& raw : currentText ? input->orderedEvents : std::span<const Input::InputEvent>{})
             {
                 // Text and physical controls share the host sequence. Keep a
                 // cursor move or focus change between the corresponding edits.
-                dispatchTextThrough(raw.sequence);
+                textInput.DispatchThrough(raw.sequence, input->focused, dispatchText);
                 const auto* device = m_inputSystem->FindDevice(raw.device);
                 if (!device || device->descriptor.kind == Input::DeviceKind::Gamepad) continue;
                 const bool pointer = device->descriptor.kind == Input::DeviceKind::Mouse;
@@ -354,7 +342,7 @@ void RuntimePlaySession::TickFrame(float unscaledDeltaTime, bool singleStep)
         if(input->textOperations.empty() && !input->text.empty() && currentText)
         {NLS::UI::UIInputEvent text;text.type=NLS::UI::UIEventType::TextInput;text.device=NLS::UI::UIInputDevice::Keyboard;text.text=input->text;events.Push(std::move(text));}
         m_ui.DispatchInputQueue(events);
-        dispatchTextThrough(~uint64_t{0});
+        textInput.DispatchThrough(~uint64_t{0}, input->focused, dispatchText);
         if (m_textBackend && !m_textBackendLifetime.expired() && input->pointerScale.x > 0 && input->pointerScale.y > 0)
             if (const auto rect = m_ui.GetTextInputRect())
             {

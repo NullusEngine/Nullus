@@ -72,9 +72,11 @@ public:
     bool SetTextInputRect(Input::WindowId window, Maths::Vector2 screenPosition, float lineHeight, const void* owner);
     bool SetTextInputRect(Input::WindowId window, Maths::Vector2 screenPosition, float lineHeight, const void* owner, uint64_t ownerToken);
     bool ClearTextInputRect(Input::WindowId window, const void* owner = nullptr);
-    // Committed text only: this engine does not surface IME composition state or
-    // candidate positioning, because the platform exposes no hooks for them and
-    // Nullus does not patch third-party libraries.
+    /**
+     * @brief Queries text support for this window's platform backend.
+     * @param window Registered window.
+     * @return Supported features, all false for an unknown window.
+     */
     TextInputCapabilities GetTextInputCapabilities(Input::WindowId window) const;
 
     // Whether a pointer capture also enables infinite cursor wrapping.

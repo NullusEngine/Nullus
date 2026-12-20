@@ -4,6 +4,7 @@
 
 #include "UI/EditorUiOverlayPresenter.h"
 #include "UI/Events/InputEventQueue.h"
+#include "UI/Events/UITextInput.h"
 #include "UI/Layout/UICommon.h"
 #include "UI/Panels/Panel.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
@@ -443,12 +444,22 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
             continue;
         }
         bool dismissed = false;
+        bool focused = UI::UITextInput::WasFocused(inputSystem, entry->windowId, entry->lastInputSequence);
+        UI::UITextInput textInput(text, entry->windowId, entry->lastInputSequence);
+        const auto dispatch = [entry](const UI::UIInputEvent& event)
+        { entry->panel->DispatchAt(event); };
         for (const auto& raw : inputSystem.GetEvents())
         {
             if (raw.window != entry->windowId || raw.sequence <= entry->lastInputSequence)
                 continue;
             if (raw.sequence > through)
                 break;
+            textInput.DispatchThrough(raw.sequence, focused, dispatch);
+            if (raw.type == NLS::Input::InputEventType::FocusGained)
+            {
+                focused = true;
+                continue;
+            }
             if (raw.type == NLS::Input::InputEventType::FocusLost)
             {
                 Dismiss(*entry);
@@ -548,24 +559,12 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
                     }
                 }
             }
-            entry->panel->DispatchAt(event);
+            dispatch(event);
         }
         if (dismissed)
             continue;
 
-        for (const auto& commit : text)
-        {
-            if (commit.window != entry->windowId || commit.sequence <= entry->lastInputSequence)
-                continue;
-            if (commit.sequence > through)
-                break;
-            NLS::UI::UIInputEvent event;
-            event.type = NLS::UI::UIEventType::TextInput;
-            event.device = NLS::UI::UIInputDevice::Text;
-            event.timestamp = commit.sequence;
-            event.text = commit.text;
-            entry->panel->DispatchAt(event);
-        }
+        textInput.DispatchThrough(through, focused, dispatch);
         entry->lastInputSequence = through;
         ++index;
     }

@@ -1865,6 +1865,14 @@ bool EditorViewHost::DispatchNativeFloating(UI::DockWindow& window, const UI::UI
 {
     if (localInput.type == UI::UIEventType::KeyDown && localInput.keyCode == 27u && IsTabDragActive())
         return Dispatch(localInput);
+    if (localInput.device == UI::UIInputDevice::Keyboard || localInput.device == UI::UIInputDevice::Text || localInput.device == UI::UIInputDevice::Ime)
+    {
+        const auto* focused = m_panels ? m_panels->GetRegistry().GetFocused() : nullptr;
+        if (!focused)
+            return false;
+        const auto pane = m_paneViews.find(focused->GetIdentity());
+        return pane != m_paneViews.end() && window.ContainsPane(*pane->second) && Dispatch(localInput);
+    }
     UI::UIInputEvent input = localInput;
     const auto& rect = window.GetRect();
     input.position.x += rect.x;

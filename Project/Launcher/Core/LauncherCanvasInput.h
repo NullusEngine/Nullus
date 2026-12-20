@@ -22,10 +22,21 @@ struct LauncherCanvasInputResult
 class LauncherCanvasInput final
 {
 public:
+    /**
+     * @brief Delivers the sealed input pump to the visible view once.
+     * @param view Launcher surface.
+     * @param input Physical input source.
+     * @param text Ordered text operations.
+     * @param window Window owning this surface.
+     * @param clientOrigin Screen position of the client origin.
+     * @param initialPointer Client position before the first pointer sample.
+     * @param viewScale Conversion from client pixels to view points.
+     * @return Redraw and content invalidation requested by input.
+     */
     [[nodiscard]] LauncherCanvasInputResult Dispatch(UI::GUIView& view, const Input::InputSystem& input,
-        std::span<const Windowing::TextInputOperation> text, const Windowing::TextCompositionState& composition,
-        Input::WindowId window, Maths::Vector2 clientOrigin, Maths::Vector2 initialPointer,
-        UI::UiViewScale viewScale = {});
+                                                     std::span<const Windowing::TextInputOperation> text,
+                                                     Input::WindowId window, Maths::Vector2 clientOrigin, Maths::Vector2 initialPointer,
+                                                     UI::UiViewScale viewScale = {});
 
     [[nodiscard]] bool ConsumedKeyboardInput() const { return m_consumedKeyboard; }
     [[nodiscard]] bool ConsumedPointerInput() const { return m_consumedPointer; }
@@ -35,8 +46,6 @@ private:
     Maths::Vector2 m_pointer{};
     bool m_hasPointer = false;
     Windowing::PointerClickTracker m_pointerClicks;
-    std::string m_lastComposition;
-    bool m_compositionActive = false;
     bool m_consumedKeyboard = false;
     bool m_consumedPointer = false;
 };

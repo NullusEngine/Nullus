@@ -283,6 +283,41 @@ TEST_F(IconBrowserPanelTests, ClosingAndRemovingPanelDropsOutputAndInput)
     EXPECT_FALSE(host.Dispatch(text));
 }
 
+TEST_F(IconBrowserPanelTests, NativeDockCompositionPreviewsWithoutFilteringAndCommitsOnce)
+{
+    Draw();
+    ClickText("Search icons");
+    auto* area = host.FindDockContaining("Icon Browser");
+    ASSERT_NE(area, nullptr);
+    Input::InputSystem input;
+    const auto window = input.RegisterWindow(1, Input::IngressKind::Virtual, true);
+    const auto other = input.RegisterWindow(2, Input::IngressKind::Virtual, false);
+    Windowing::TextInputService text;
+    EditorCanvasInput adapter;
+    const auto dispatch = [&]
+    {
+        adapter.Dispatch(host, input, text.GetOperations(), window, {}, 1.0f, area, false);
+        Draw();
+    };
+
+    text.SetComposition("zhong", 5u, window, input.AllocateActivitySequence(), 1.0);
+    input.FinishEventPump();
+    text.CommitText("中", window, input.AllocateActivitySequence(), 2.0);
+    dispatch();
+    EXPECT_NE(Run("zhong"), nullptr);
+    EXPECT_NE(Run("folder"), nullptr);
+    text.EndFrame(input.GetEventPumpSequence());
+    input.EndFrame();
+    text.CommitText("X", other, input.AllocateActivitySequence(), 3.0);
+    input.FinishEventPump();
+    dispatch();
+    EXPECT_EQ(Run("zhong"), nullptr);
+    EXPECT_NE(Run("中"), nullptr);
+    EXPECT_EQ(Run("folder"), nullptr);
+    dispatch();
+    EXPECT_NE(Run("中"), nullptr);
+}
+
 TEST_F(IconBrowserPanelTests, NativePumpOrdersTextWithKeysInTheCorrectWindowOnlyOnce)
 {
     Draw();

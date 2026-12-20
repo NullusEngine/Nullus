@@ -21,30 +21,39 @@ bool TextInputService::Commit(char32_t codepoint, Input::WindowId window, uint64
     const auto value = static_cast<uint32_t>(codepoint);
     if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return false;
     m_events.push_back({sequence, timestamp, window, codepoint});
-    TextInputOperation operation; operation.sequence = sequence; operation.timestamp = timestamp; operation.window = window;
-    AppendUtf8(operation.text, value); m_operations.push_back(std::move(operation));
-    AppendUtf8(m_text, value);
-    return true;
+    std::string text;
+    AppendUtf8(text, value);
+    return CommitText(text, window, sequence, timestamp);
 }
 bool TextInputService::CommitText(std::string_view text, Input::WindowId window, uint64_t sequence, double timestamp)
 {
     if (text.empty())
         return false;
     m_operations.push_back({sequence, timestamp, window, std::string(text)});
-    m_text.append(text);
+    m_text.append(m_operations.back().text);
+    if (HasComposition(window))
+        m_composition = {};
     return true;
 }
 
-bool TextInputService::SetComposition(std::string text, const uint32_t cursor)
+void TextInputService::SetComposition(std::string text, const uint32_t cursor, Input::WindowId window, uint64_t sequence, double timestamp)
 {
+    if (m_composition.active && m_composition.window != window)
+        ClearComposition(m_composition.window, sequence, timestamp);
+    if (text != m_composition.text)
+        m_operations.push_back({sequence, timestamp, window, text, StandardTextEvent::Kind::CompositionUpdate});
     m_composition.text = std::move(text);
     m_composition.cursor = (std::min)(cursor, static_cast<uint32_t>(m_composition.text.size()));
     m_composition.active = true;
-    return true;
+    m_composition.window = window;
 }
 
-void TextInputService::ClearComposition()
+void TextInputService::ClearComposition(Input::WindowId window, uint64_t sequence, double timestamp)
 {
+    if (!HasComposition(window))
+        return;
+    if (!m_composition.text.empty())
+        m_operations.push_back({sequence, timestamp, window, {}, StandardTextEvent::Kind::Cancel});
     m_composition = {};
 }
 
@@ -53,6 +62,8 @@ void TextInputService::EndFrame(uint64_t through)
     std::erase_if(m_events, [through](const auto& event) { return event.sequence <= through; });
     std::erase_if(m_operations, [through](const auto& event) { return event.sequence <= through; });
     m_text.clear();
-    for (const auto& event : m_events) AppendUtf8(m_text, static_cast<uint32_t>(event.codepoint));
+    for (const auto& operation : m_operations)
+        if (operation.kind == StandardTextEvent::Kind::Commit)
+            m_text.append(operation.text);
 }
 }

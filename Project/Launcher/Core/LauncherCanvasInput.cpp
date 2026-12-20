@@ -1,6 +1,7 @@
 #include "Core/LauncherCanvasInput.h"
 
 #include <Input/InputSystem.h>
+#include <UI/Events/UITextInput.h>
 #include <UI/Panels/GUIView.h>
 #include <Windowing/Inputs/WindowKeyToUiKey.h>
 
@@ -9,9 +10,9 @@
 namespace NLS
 {
 LauncherCanvasInputResult LauncherCanvasInput::Dispatch(UI::GUIView& view, const Input::InputSystem& input,
-    std::span<const Windowing::TextInputOperation> text, const Windowing::TextCompositionState& composition,
-    Input::WindowId window, Maths::Vector2 clientOrigin, Maths::Vector2 initialPointer,
-    const UI::UiViewScale viewScale)
+                                                        std::span<const Windowing::TextInputOperation> text,
+                                                        Input::WindowId window, Maths::Vector2 clientOrigin, Maths::Vector2 initialPointer,
+                                                        const UI::UiViewScale viewScale)
 {
     LauncherCanvasInputResult result;
     const auto dispatchUiEvent = [&view, &result](const UI::UIInputEvent& event)
@@ -36,28 +37,6 @@ LauncherCanvasInputResult LauncherCanvasInput::Dispatch(UI::GUIView& view, const
         }
         return handled;
     };
-    if (composition.active)
-    {
-        if (composition.text != m_lastComposition || !m_compositionActive)
-        {
-            UI::UIInputEvent event;
-            event.type = UI::UIEventType::ImeCompositionUpdate;
-            event.device = UI::UIInputDevice::Text;
-            event.text = composition.text;
-            (void)dispatchUiEvent(event);
-            m_lastComposition = composition.text;
-            m_compositionActive = true;
-        }
-    }
-    else if (m_compositionActive)
-    {
-        UI::UIInputEvent event;
-        event.type = UI::UIEventType::ImeCompositionCancel;
-        event.device = UI::UIInputDevice::Text;
-        (void)dispatchUiEvent(event);
-        m_lastComposition.clear();
-        m_compositionActive = false;
-    }
 
     m_consumedKeyboard = false;
     m_consumedPointer = false;
@@ -74,30 +53,15 @@ LauncherCanvasInputResult LauncherCanvasInput::Dispatch(UI::GUIView& view, const
     if (through <= m_lastSequence) return result;
 
     if (!m_hasPointer) m_pointer = viewScale.ToPoints(initialPointer);
-    bool focused = true;
+    bool focused = UI::UITextInput::WasFocused(input, window, m_lastSequence);
+    UI::UITextInput textInput(text, window, m_lastSequence);
     const auto belongs = [window](Input::WindowId source) { return !source || source == window; };
-    auto deliverText = [&](uint64_t sequence) {
-        while (!text.empty() && text.front().sequence <= sequence)
-        {
-            const auto& commit = text.front();
-            if (focused && commit.sequence > m_lastSequence && belongs(commit.window) && !commit.text.empty())
-            {
-                UI::UIInputEvent event;
-                event.type = UI::UIEventType::TextInput;
-                event.device = UI::UIInputDevice::Text;
-                event.timestamp = commit.sequence;
-                event.text = commit.text;
-                (void)dispatchUiEvent(event);
-            }
-            text = text.subspan(1);
-        }
-    };
 
     for (const auto& raw : input.GetEvents())
     {
         if (raw.sequence <= m_lastSequence) continue;
         if (raw.sequence > through) break;
-        deliverText(raw.sequence);
+        textInput.DispatchThrough(raw.sequence, focused, dispatchUiEvent);
         if (!belongs(raw.window)) continue;
         if (raw.type == Input::InputEventType::FocusLost || raw.type == Input::InputEventType::CaptureLost ||
             raw.type == Input::InputEventType::DeviceReset || raw.type == Input::InputEventType::DeviceRemoved)
@@ -172,7 +136,7 @@ LauncherCanvasInputResult LauncherCanvasInput::Dispatch(UI::GUIView& view, const
             else if (event.type != UI::UIEventType::KeyUp) m_consumedKeyboard = true;
         }
     }
-    deliverText(through);
+    textInput.DispatchThrough(through, focused, dispatchUiEvent);
     m_lastSequence = through;
     return result;
 }

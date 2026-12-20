@@ -4582,9 +4582,7 @@ void Launcher::RenderFrame(const bool dispatchInput)
         const auto& backend = m_inputManager->GetPlatformBackend();
         const auto clientOrigin = m_window->GetClientOriginOnScreen();
         auto initialPointer = m_inputManager->GetMousePosition();
-        inputUpdate = m_canvasInput.Dispatch(*m_view, input, backend.GetTextInput().GetOperations(),
-            backend.GetTextInput().GetComposition(), backend.GetMainWindowId(),
-            clientOrigin, initialPointer, scale);
+        inputUpdate = m_canvasInput.Dispatch(*m_view, input, backend.GetTextInput().GetOperations(), backend.GetMainWindowId(), clientOrigin, initialPointer, scale);
     }
 
     const auto now = std::chrono::steady_clock::now();

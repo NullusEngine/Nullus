@@ -2,6 +2,7 @@
 
 #include <Input/InputSystem.h>
 #include "UI/EditorViewHost.h"
+#include <UI/Events/UITextInput.h>
 #include <Windowing/Inputs/WindowKeyToUiKey.h>
 
 #include <algorithm>
@@ -53,39 +54,11 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
     if (through <= m_lastSequence) return;
     if (!m_hasPointer) m_pointer = input.GetMousePosition();
     const auto belongs = [window](Input::WindowId source) { return !source || source == window; };
-    // WindowState is the final state. A completed click can precede a focus transfer in the same pump.
-    bool focused = state->focused;
-    for (const auto& raw : input.GetEvents())
-    {
-        if (raw.sequence > through)
-            break;
-        if (raw.sequence <= m_lastSequence || raw.window != window)
-            continue;
-        if (raw.type == Input::InputEventType::FocusGained || raw.type == Input::InputEventType::FocusLost)
-        {
-            focused = raw.type == Input::InputEventType::FocusLost;
-            break;
-        }
-    }
+    bool focused = UI::UITextInput::WasFocused(input, window, m_lastSequence);
+    UI::UITextInput textInput(text, window, m_lastSequence);
     const auto dispatchEvent = [&target, area](const UI::UIInputEvent& event)
     {
         return area != nullptr ? target.DispatchNativeDockArea(*area, event) : target.Dispatch(event);
-    };
-    auto deliverText = [&](uint64_t sequence) {
-        while (!text.empty() && text.front().sequence <= sequence)
-        {
-            const auto& commit = text.front();
-            if (focused && commit.sequence > m_lastSequence && belongs(commit.window) && !commit.text.empty())
-            {
-                UI::UIInputEvent event;
-                event.type = UI::UIEventType::TextInput;
-                event.device = UI::UIInputDevice::Text;
-                event.timestamp = commit.sequence;
-                event.text = commit.text;
-                dispatchEvent(event);
-            }
-            text = text.subspan(1);
-        }
     };
 
     const size_t eventCount = input.GetEvents().size();
@@ -94,7 +67,7 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
         const auto sequence = input.GetEvents()[index].sequence;
         if (sequence <= m_lastSequence) continue;
         if (sequence > through) break;
-        deliverText(sequence);
+        textInput.DispatchThrough(sequence, focused, dispatchEvent);
 
         // A dispatched event can append samples through a nested native message loop.
         const auto events = input.GetEvents().first(eventCount);
@@ -105,7 +78,6 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
             index + 1u < eventCount && IsContinuousMotion(first, events[index + 1u]) && CanMergeHover(input, target))
         {
             while (index + 1u < eventCount && events[index + 1u].sequence <= through &&
-                   (text.empty() || text.front().sequence > events[index + 1u].sequence) &&
                    IsContinuousMotion(events[index], events[index + 1u]))
                 ++index;
         }
@@ -218,7 +190,7 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
             else if (event.type != UI::UIEventType::KeyUp && target.WasLastKeyConsumed()) m_consumedKeyboard = true;
         }
     }
-    deliverText(through);
+    textInput.DispatchThrough(through, focused, dispatchEvent);
     m_lastSequence = through;
 }
 

@@ -39,6 +39,7 @@ nls_test_sources(_font_gpu_tests GPU/FontAtlas)
 nls_test_sources(_overlay_tests GPU/Overlay)
 nls_test_sources(_packing_tests Unit/UI/FontAtlas)
 nls_test_sources(_launcher_tests Unit/Launcher/Settings)
+nls_test_sources(_launcher_input_tests Unit/Launcher/Input)
 
 file(GLOB_RECURSE NULLUS_UNIT_TEST_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
@@ -74,7 +75,7 @@ nls_add_meta_generation(NullusUnitTests
 target_link_libraries(NullusUnitTests PRIVATE
     NLS_AnimationCompiler NLS_Build NLS_Cook NLS_MaterialCompiler NLS_StaticMeshBuild)
 
-add_executable(NullusLauncherTests ${_launcher_tests})
+add_executable(NullusLauncherTests ${_launcher_tests} ${_launcher_input_tests})
 target_compile_features(NullusLauncherTests PRIVATE cxx_std_20)
 target_link_libraries(NullusLauncherTests PRIVATE gtest_main LauncherProject)
 set_target_properties(NullusLauncherTests PROPERTIES

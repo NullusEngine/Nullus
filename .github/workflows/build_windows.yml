@@ -51,6 +51,7 @@ jobs:
           dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
 
       - name: Cache third-party downloads
+        id: third_party_cache
         timeout-minutes: 10
         uses: actions/cache/restore@v4
         with:
@@ -282,7 +283,7 @@ jobs:
           }
 
       - name: Save third-party download cache
-        if: always()
+        if: always() && steps.third_party_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ThirdParty/.cache

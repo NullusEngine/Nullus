@@ -36,6 +36,7 @@
 #include "Engine/Assets/AssetLoadService.h"
 #include "Assets/AssetPath.h"
 #include "Assets/EditorAssetPath.h"
+#include "Assets/EditorAssetPathUtils.h"
 #include "Assets/ImporterTypeRegistry.h"
 #include "Assets/ImporterConfigSettings.h"
 #include "Assets/AssetImporterSettings.h"
@@ -333,6 +334,13 @@ bool IsProjectOverrideAllowedForReadOnlyAlias(const std::string& editorAssetPath
 bool IsDependencyKindAssetReference(const NLS::Core::AssetDependencyKind kind)
 {
     return NLS::Core::IsAssetDependencyReferenceKind(kind);
+}
+
+bool IsBuiltInImportedArtifactReference(const NLS::Core::AssetDependencyRecord& dependency)
+{
+    if (dependency.kind != NLS::Core::AssetDependencyKind::ImportedArtifact)
+        return false;
+    return IsBuiltInResourcePath(dependency.hashOrVersion);
 }
 
 bool IsStampDependencyKind(const NLS::Core::AssetDependencyKind kind)
@@ -3602,7 +3610,7 @@ bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportP
         {
             for (const auto& dependency : dependencyManifest.dependencies)
             {
-                if (!IsDependencyKindAssetReference(dependency.kind))
+                if (!IsDependencyKindAssetReference(dependency.kind) || IsBuiltInImportedArtifactReference(dependency))
                     continue;
                 const auto dependencyId = ParseAssetId(dependency.value);
                 if (!dependencyId.IsValid() || (cookedDependencies.contains(dependencyId) && !dependencyStack.contains(dependencyId)))

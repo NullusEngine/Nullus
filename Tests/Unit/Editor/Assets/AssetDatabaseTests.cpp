@@ -7251,6 +7251,43 @@ TEST(AssetDatabaseTests, FileWatcherPreimportImportsSavedPrefabWithExternalAsset
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetDatabaseTests, PrefabWithBuiltInPrimitiveReferenceImportsWithoutSourceAsset)
+{
+    using namespace NLS::Core;
+    using namespace NLS::Editor;
+    using namespace NLS::Engine;
+
+    const auto root = MakeAssetDatabaseRoot();
+    GameObject gameObject("Cube", "Prefab");
+    auto* meshFilter = gameObject.AddComponent<MeshFilter>();
+    const auto builtinId = ParseAssetId("921ffe28-e1da-4522-9131-7233e25b685c");
+    const auto builtinMeshPath = std::string("builtin:Primitive/Cube");
+    const auto meshReference = ObjectIdentifier::Asset(
+        NLS::Engine::AssetId(builtinId.GetGuid()),
+        MakeLocalIdentifierInFile(builtinId.GetGuid(), builtinMeshPath),
+        builtinMeshPath);
+    meshFilter->SetMeshReference(MakeObjectRef<NLS::Render::Mesh>(meshReference));
+
+    const auto prefabId = ParseAssetId("e9191919-0909-4919-8909-090909090909");
+    const auto created = PrefabEditorWorkflow().CreatePrefabFromSelection({&gameObject,
+                                                                           {},
+                                                                           prefabId,
+                                                                           "Assets/Prefabs/BuiltinCube.prefab"});
+    ASSERT_EQ(created.status, PrefabEditorOperationStatus::Committed);
+
+    const auto databaseRoots = MakeProjectEditorAssetRoots(root);
+    ASSERT_TRUE(AssetDatabase::Refresh(databaseRoots));
+    ASSERT_TRUE(AssetDatabase::CreateTextAsset(
+        created.prefabSourceText,
+        "Assets/Prefabs/BuiltinCube.prefab",
+        prefabId,
+        databaseRoots));
+    ASSERT_TRUE(AssetDatabase::ImportAsset("Assets/Prefabs/BuiltinCube.prefab", databaseRoots))
+        << FormatAssetDiagnostics(AssetDatabase::GetDiagnostics(databaseRoots));
+
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetDatabaseTests, ArtifactGarbageCollectorDeletesOnlyOldOrphans)
 {
     using namespace NLS::Core;

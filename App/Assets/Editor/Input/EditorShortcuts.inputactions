@@ -95,7 +95,7 @@
       "aggregation": 0
     },
     {
-      "id": "c01089a2-af3b-48f5-ba82-ef0b2a986bce",
+      "id": "cb7a924c-8761-43c1-8a91-1bf0b440e5cb",
       "name": "profiler.toggle-recording",
       "type": 0,
       "nature": 0,
@@ -1100,56 +1100,56 @@
       "aggregation": 0
     },
     {
-      "id": "6a7a2aa3-194c-547d-9668-6f4208553558",
+      "id": "4e93a392-1722-4fb6-883e-ce0a4aa38bb0",
       "name": "sprite-editor.save",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "8b175267-abe5-50ed-bb87-1884789b3be2",
+      "id": "293d0ec6-7052-4255-97aa-78d96fbc2717",
       "name": "sprite-editor.undo",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "718567aa-f68c-5db0-9324-7c237c0bb551",
+      "id": "5767b19c-ed84-407f-899a-b814f7edf841",
       "name": "sprite-editor.redo",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "f22360e1-e962-53cf-826b-d981e940ba5b",
+      "id": "8ea5821d-7607-4708-95a3-32369d3ca622",
       "name": "sprite-editor.delete",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "eba50346-176f-51c5-8cd2-852ac76e9461",
+      "id": "9205743e-9039-4dd5-a9a5-029d5cecb1eb",
       "name": "sprite-editor.revert",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "15a17ce5-27e6-58a9-9ef9-72a12d3d20c3",
+      "id": "901c5e1e-ab8a-403d-996e-ee36d8a31703",
       "name": "sprite-editor.cancel",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "4e0cbc51-9822-54da-9e66-393388518dad",
+      "id": "0a3c5e4b-bb1b-4572-b1ff-0a050f6e6180",
       "name": "sprite-editor.frame-all",
       "type": 0,
       "nature": 0,
       "aggregation": 0
     },
     {
-      "id": "48a17308-de99-4e35-908f-6a78a9ac8bb9",
+      "id": "02c22f41-fa38-461a-92c1-bef74e2975a4",
       "name": "quick-search.open",
       "type": 0,
       "nature": 0,
@@ -1321,8 +1321,8 @@
           }
         },
         {
-          "id": "8d18c68c-fc56-4181-859e-ac54bcd0e63d",
-          "action": "48a17308-de99-4e35-908f-6a78a9ac8bb9",
+          "id": "33aeabc5-5b76-4b69-85b7-7f1d037fd4ff",
+          "action": "02c22f41-fa38-461a-92c1-bef74e2975a4",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -1538,8 +1538,8 @@
           }
         },
         {
-          "id": "76f419c0-d05a-4e98-b049-dda235590676",
-          "action": "c01089a2-af3b-48f5-ba82-ef0b2a986bce",
+          "id": "f1100def-6ec1-496e-b9d5-07c2dc63b4cc",
+          "action": "cb7a924c-8761-43c1-8a91-1bf0b440e5cb",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5621,15 +5621,15 @@
       ]
     },
     {
-      "id": "08ca6c1b-3ccf-518e-850a-f2dbd123714b",
+      "id": "3f44c6bb-4c83-4656-858a-29bac53d294c",
       "name": "sprite-editor",
       "priority": 50,
       "consumption": 1,
       "reacquire": 0,
       "bindings": [
         {
-          "id": "921cf13e-1fc9-5614-aa63-be4f43464d45",
-          "action": "6a7a2aa3-194c-547d-9668-6f4208553558",
+          "id": "b8c769fd-6478-4777-b7fc-30058ddfaaed",
+          "action": "4e93a392-1722-4fb6-883e-ce0a4aa38bb0",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5654,8 +5654,8 @@
           }
         },
         {
-          "id": "5fccaad4-2409-5807-aad0-b3b446c762c1",
-          "action": "8b175267-abe5-50ed-bb87-1884789b3be2",
+          "id": "8fc7de63-32cd-4f40-a6eb-44a1cd1efe4e",
+          "action": "293d0ec6-7052-4255-97aa-78d96fbc2717",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5680,8 +5680,8 @@
           }
         },
         {
-          "id": "cdd117cb-be8e-5257-9210-415417007e1d",
-          "action": "718567aa-f68c-5db0-9324-7c237c0bb551",
+          "id": "8da03a7c-882d-4726-b832-ff2c5e723d24",
+          "action": "5767b19c-ed84-407f-899a-b814f7edf841",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5706,8 +5706,8 @@
           }
         },
         {
-          "id": "21b7eed2-4cef-51e5-9b73-3cc32393a6b4",
-          "action": "718567aa-f68c-5db0-9324-7c237c0bb551",
+          "id": "ee72169d-87a9-4948-9999-69372f1dc01e",
+          "action": "5767b19c-ed84-407f-899a-b814f7edf841",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5732,8 +5732,8 @@
           }
         },
         {
-          "id": "c76d26ad-6200-5075-9be5-e2d4a72220e8",
-          "action": "f22360e1-e962-53cf-826b-d981e940ba5b",
+          "id": "f109ab81-cc80-48f1-a2dd-ba772577488f",
+          "action": "8ea5821d-7607-4708-95a3-32369d3ca622",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5758,8 +5758,8 @@
           }
         },
         {
-          "id": "8475e98f-1b1f-5a9a-8a4d-67c5a4f35476",
-          "action": "eba50346-176f-51c5-8cd2-852ac76e9461",
+          "id": "1c811706-c748-4364-9b0d-d9dd31349dde",
+          "action": "9205743e-9039-4dd5-a9a5-029d5cecb1eb",
           "nature": 0,
           "composite": 0,
           "parts": [],
@@ -5771,8 +5771,8 @@
           }
         },
         {
-          "id": "c891801f-6520-5e52-9b10-0c3a334510f4",
-          "action": "15a17ce5-27e6-58a9-9ef9-72a12d3d20c3",
+          "id": "84383988-7f19-4108-b85d-8f0bdc1aa79a",
+          "action": "901c5e1e-ab8a-403d-996e-ee36d8a31703",
           "nature": 0,
           "composite": 0,
           "parts": [
@@ -5797,8 +5797,8 @@
           }
         },
         {
-          "id": "aff2b122-7861-5733-a643-287423d69dfd",
-          "action": "4e0cbc51-9822-54da-9e66-393388518dad",
+          "id": "9f76ec47-bc84-44ad-8fb8-f25e69c779c7",
+          "action": "0a3c5e4b-bb1b-4572-b1ff-0a050f6e6180",
           "nature": 0,
           "composite": 0,
           "parts": [

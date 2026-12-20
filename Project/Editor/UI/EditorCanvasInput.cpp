@@ -212,7 +212,10 @@ void EditorCanvasInput::DispatchImpl(Target& target, const Input::InputSystem& i
         if (dispatchEvent(event))
         {
             if (pointer) m_consumedPointer = true;
-            else if (event.type != UI::UIEventType::KeyUp) m_consumedKeyboard = true;
+            // A key that reached a focused control without being acted on is still the host's to
+            // handle: reporting delivery as consumption blocked every panel shortcut whenever any
+            // focusable row happened to hold focus.
+            else if (event.type != UI::UIEventType::KeyUp && target.WasLastKeyConsumed()) m_consumedKeyboard = true;
         }
     }
     deliverText(through);

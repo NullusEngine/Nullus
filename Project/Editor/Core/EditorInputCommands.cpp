@@ -105,13 +105,12 @@ void Editor::RegisterPanelCommands()
         };
     }
 
-    m_shortcutService.RegisterContext({"quick-search-open", "Quick Search", 40, "", [] { return true; }});
     {
         ShortcutCommand openQuickSearch;
         openQuickSearch.id = "quick-search.open";
         openQuickSearch.displayName = "Open Quick Search";
         openQuickSearch.category = "Quick Search";
-        openQuickSearch.context = "quick-search-open";
+        openQuickSearch.context = ShortcutContexts::Global;
         openQuickSearch.execute = [this] {
             m_panelsManager.GetPanelAs<QuickSearchPanel>("Quick Search").OpenQuickSearch();
         };

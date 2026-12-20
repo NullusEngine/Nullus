@@ -1009,18 +1009,30 @@ bool EditorViewHost::Dispatch(const UI::UIInputEvent& input)
     if (input.type == UI::UIEventType::KeyDown && input.keyCode == 27u && IsTabDragActive())
     {
         CancelTabDrag();
+        // The dock consumed this key itself, so no control owns it. Leaving the previous key's
+        // answer here would make the next query describe an event that already finished.
+        m_lastKeyConsumed = false;
         return true;
     }
     const bool continuation = input.type == UI::UIEventType::PointerUp || input.type == UI::UIEventType::PointerMove || input.type == UI::UIEventType::PointerCancel;
     const bool focusRequest = input.type == UI::UIEventType::PointerDown || input.type == UI::UIEventType::ContextMenu;
     const bool pointer = continuation || focusRequest || input.type == UI::UIEventType::Scroll;
 
+    // Reset before every routing branch: a path that cannot report consumption (a floating window
+    // that dispatches to its own panel) must not leave the previous key's answer behind.
+    if (!pointer)
+        m_lastKeyConsumed = false;
+
     if (!pointer)
     {
         if (m_panels != nullptr)
         {
             if (auto* focused = m_panels->GetRegistry().GetFocused())
-                return focused->DispatchAt(input);
+            {
+                const bool delivered = focused->DispatchAt(input);
+                m_lastKeyConsumed = focused->WasLastKeyConsumed();
+                return delivered;
+            }
         }
         std::vector<UI::DockWindow*> windows;
         windows.push_back(m_mainWindow.get());
@@ -1039,7 +1051,11 @@ bool EditorViewHost::Dispatch(const UI::UIInputEvent& input)
                     continue;
                 for (std::size_t index = 0u; index < area->GetPaneCount(); ++index)
                     if (auto* pane = dynamic_cast<UI::PanelView*>(area->GetPane(index)))
-                        return pane->GetSourcePanel().DispatchAt(input);
+                    {
+                        const bool delivered = pane->GetSourcePanel().DispatchAt(input);
+                        m_lastKeyConsumed = pane->GetSourcePanel().WasLastKeyConsumed();
+                        return delivered;
+                    }
             }
         }
         return false;

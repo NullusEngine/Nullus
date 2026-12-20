@@ -235,6 +235,11 @@ bool Panel::DispatchAt(const UIInputEvent& input)
     return DispatchLocal(input);
 }
 
+bool Panel::WasLastKeyConsumed() const
+{
+    return m_surface != nullptr && m_surface->input.WasLastKeyConsumed();
+}
+
 void Panel::SetCursorChangedCallback(std::function<void(UICursor)> callback)
 {
     m_cursorChangedCallback = std::move(callback);

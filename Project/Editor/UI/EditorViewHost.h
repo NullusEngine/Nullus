@@ -41,6 +41,13 @@ public:
     // Pointer/scroll input that arrived on a native DockArea child window. `input.position` is in
     // host logical coordinates. Non-pointer events fall back to the focused panel path.
     bool DispatchNativeDockArea(UI::DockArea& area, const UI::UIInputEvent& input);
+    /**
+     * @brief Whether the last key event dispatched here was acted on by a control.
+     * @return True only when a control consumed the key; false when it merely reached a panel.
+     * @note Dispatch reports delivery. A host that must not also run its own shortcut for a key
+     * a focused control already handled has to ask this instead of trusting the return value.
+     */
+    [[nodiscard]] bool WasLastKeyConsumed() const { return m_lastKeyConsumed; }
     // Makes the area's selected pane the editor's focused panel (child-window focus gain).
     void FocusNativeDockArea(UI::DockArea& area);
     /**
@@ -262,5 +269,6 @@ private:
     FloatingWindowPicker m_floatingWindowPicker;
     FloatingWindowControlHandler m_floatingWindowControl;
     PanelPredicate m_excludedPanel;
+    bool m_lastKeyConsumed = false;
 };
 } // namespace NLS::Editor

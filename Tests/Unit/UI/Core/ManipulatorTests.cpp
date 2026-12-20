@@ -446,4 +446,58 @@ TEST(TextFieldKeyboardTests, DefaultFontHandleProducesCjkAdvances)
     for (const auto& placement : handle.GetLayout().glyphs)
         EXPECT_GT(placement.glyph.advance, 0.0f);
 }
+
+TEST(UIInputRouterTests, DeliveredKeysReportConsumptionSeparatelyFromDelivery)
+{
+    // A host has to know whether the focused control actually used a key before it also runs its
+    // own shortcut for that key. Delivery alone says nothing: a focusable row receives keys and
+    // lets them pass, which is exactly the case that used to swallow every panel shortcut.
+    UIElement root(UIElementType::Panel, "root");
+    auto row = std::make_unique<UIElement>(UIElementType::Panel, "row");
+    row->SetInteractive(true);
+    row->SetFocusable(true);
+    auto* rowRaw = row.get();
+    root.AddChild(std::move(row));
+    root.LayoutWith({ 100.0f, 40.0f });
+
+    UIInputRouter router;
+    router.SetRoot(&root);
+    router.Focus(rowRaw);
+    EXPECT_TRUE(router.DispatchKey(UIEventType::KeyDown, 261u));
+    EXPECT_TRUE(router.DispatchKey(UIEventType::KeyDown, 261u));
+    EXPECT_FALSE(router.WasLastKeyConsumed())
+        << "a focused row that has no default action must not report the key as consumed";
+
+    int handled = 0;
+    rowRaw->AddEventListener(UIEventType::KeyDown, [&handled](UIEvent& event)
+    {
+        ++handled;
+        event.StopPropagation();
+    });
+    EXPECT_TRUE(router.DispatchKey(UIEventType::KeyDown, 261u));
+    EXPECT_EQ(handled, 1);
+    EXPECT_TRUE(router.WasLastKeyConsumed())
+        << "a listener that stops propagation consumed the key and must be reported as such";
+}
+
+TEST(UIInputRouterTests, TextFieldConsumesTheKeysItHandles)
+{
+    TextField field("search");
+    NLS::UI::TextFieldOptions options;
+    options.commitMode = NLS::UI::ETextFieldCommitMode::Continuous;
+    field.Synchronize("abc", options);
+    UILayoutParams layout;
+    layout.size = { 200.0f, 24.0f };
+    field.SetLayout(layout);
+    field.LayoutWith({ 200.0f, 24.0f }, 1.0f);
+    field.BeginEdit(false);
+
+    UIInputRouter router;
+    router.SetRoot(&field);
+    router.Focus(&field);
+    ASSERT_TRUE(router.DispatchKey(UIEventType::KeyDown, 8u));
+    EXPECT_EQ(field.GetText(), "ab");
+    EXPECT_TRUE(router.WasLastKeyConsumed())
+        << "a text field that edited its buffer owns the key and must report it as consumed";
+}
 }

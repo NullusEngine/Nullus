@@ -267,6 +267,13 @@ public:
     void SetStyleSheet(std::shared_ptr<const UIStyleSheet> styleSheet);
     [[nodiscard]] const std::shared_ptr<const UIStyleSheet>& GetStyleSheet() const { return m_styleSheet; }
     bool DispatchAt(const struct UIInputEvent& input);
+    /**
+     * @brief Whether the last key event dispatched here was consumed by a control.
+     * @return True only when a control acted on the key; false when it merely reached the panel.
+     * @note A panel that only receives a key (a row, an empty region) leaves it for the host's
+     * shortcuts. Callers must not treat dispatch success as consumption.
+     */
+    [[nodiscard]] bool WasLastKeyConsumed() const;
     void CancelInputAt();
     // Routes the hovered element's style cursor out to the host. The panel keeps
     // the callback because its input router is created with the first surface.

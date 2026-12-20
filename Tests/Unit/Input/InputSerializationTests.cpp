@@ -2,6 +2,7 @@
 #include <Core/Inputs/InputSerialization.h>
 #include <Serialize/AssetDefinitionSerializer.h>
 #include <Serialize/Serializer.h>
+#include <algorithm>
 using namespace NLS;
 using namespace NLS::Input;
 TEST(InputSerializationTests, DefinitionRoundTripPreservesStableIdsAndProcessing)
@@ -91,6 +92,35 @@ TEST(InputSerializationTests, ShippedEditorDefaultsAreValidAndUseStableCommandBi
     { found=true;EXPECT_EQ(entry.action,Guid::NewDeterministic("editor.action.file.save-scene"));ASSERT_EQ(entry.parts.size(),1u);EXPECT_EQ(entry.parts[0].path.control,83); }
     EXPECT_TRUE(found);
 }
+
+// The editor resolves every command's action by hashing "editor.action.<id>", so an asset entry
+// whose id was written by hand under a different scheme binds nothing and the shortcut silently
+// never fires. This pins the whole shipped file to that contract rather than one command at a time.
+TEST(InputSerializationTests, ShippedEditorActionsResolveToTheirRuntimeIds)
+{
+    InputDefinition definition; std::vector<std::string> diagnostics;
+    const auto path = std::filesystem::path(NLS_ROOT_DIR) / "App/Assets/Editor/Input/EditorShortcuts.inputactions";
+    ASSERT_TRUE(Core::LoadInputDefinition(path, definition, diagnostics)) << (diagnostics.empty() ? "" : diagnostics.front());
+
+    // The six fly commands share one vector action; every other action is named after its command.
+    const auto navigation = Guid::NewDeterministic("editor.action.editor.navigation.move");
+    std::vector<Guid> runtimeActions;
+    for (const auto& action : definition.actions)
+    {
+        const auto expected = action.name.starts_with("scene-view.fly-")
+            ? navigation
+            : Guid::NewDeterministic("editor.action." + action.name);
+        EXPECT_EQ(action.id, expected) << "action " << action.name << " would never bind its command";
+        runtimeActions.push_back(expected);
+    }
+
+    for (const auto& context : definition.contexts)
+        for (const auto& binding : context.bindings)
+            EXPECT_NE(std::find(runtimeActions.begin(), runtimeActions.end(), binding.action), runtimeActions.end())
+                << "binding " << binding.id.ToString() << " in context " << context.name
+                << " targets an action no runtime command resolves to";
+}
+
 TEST(InputSerializationTests, ShippedGameplayKeepsPointerDeltaAndStickRateInSeparateActions)
 {
     InputDefinition definition; std::vector<std::string> diagnostics;

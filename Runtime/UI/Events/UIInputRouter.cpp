@@ -321,13 +321,19 @@ namespace NLS::UI
         case UIEventType::Cancel:
         case UIEventType::Submit:
         {
+            m_lastKeyConsumed = false;
             if (!m_focused.element)
                 return false;
             UIEvent event;
             event.type = input.type; event.keyCode = input.keyCode; event.modifiers = input.modifiers;
             event.timestamp = input.timestamp; event.device = input.device; event.deviceId = input.deviceId;
             event.isRepeat = input.isRepeat; event.repeatCount = input.repeatCount;
-            return DispatchToTarget(event, m_focused.element) || event.consumed;
+            const bool delivered = DispatchToTarget(event, m_focused.element) || event.consumed;
+            // Reaching the focused control is not the same as that control acting on the key: a row
+            // or a plain panel lets it pass. A host that must not also run its own shortcut for a
+            // key a control already acted on needs this, not the delivery result.
+            m_lastKeyConsumed = event.consumed;
+            return delivered;
         }
         case UIEventType::Navigation:
         {
@@ -417,6 +423,7 @@ namespace NLS::UI
         const uint32_t modifiers,
         const uint64_t timestamp)
     {
+        m_lastKeyConsumed = false;
         if (!m_focused.element)
             return false;
         UIEvent event;
@@ -425,7 +432,9 @@ namespace NLS::UI
         event.keyCode = keyCode;
         event.modifiers = modifiers;
         event.timestamp = timestamp;
-        return DispatchToTarget(event, m_focused.element) || event.consumed;
+        const bool delivered = DispatchToTarget(event, m_focused.element) || event.consumed;
+        m_lastKeyConsumed = event.consumed;
+        return delivered;
     }
 
     bool UIInputRouter::DispatchTextInput(std::string text, const uint64_t timestamp)

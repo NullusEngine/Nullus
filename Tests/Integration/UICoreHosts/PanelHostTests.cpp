@@ -305,4 +305,77 @@ TEST(PanelHostTests, DragReleaseOutsideWorkspaceFloatsThePanel)
     // The tab that was not dragged stays docked in the workspace.
     EXPECT_NE(second.GetDock(), UI::EPanelDock::Floating);
 }
+
+// A focusable row receives every key the panel is given, but it does not act on any of them. The
+// host must keep reporting such a key as unconsumed, or a shortcut such as Delete never runs while
+// the hierarchy or asset grid holds focus.
+TEST(PanelHostTests, AFocusedRowDoesNotReportItsKeysAsConsumed)
+{
+    // Mirrors the Hierarchy shape: rows are focusable, and the panel root listens for keys to run
+    // its own navigation but deliberately leaves Delete to the shortcut. That combination used to
+    // report the key as consumed and silently block the command.
+    class RowPanel final : public UI::Panel
+    {
+    public:
+        explicit RowPanel(const std::string& name)
+            : UI::Panel({.name = name, .identity = name, .showTitleStrip = false}) {}
+
+        std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override
+        {
+            auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "content");
+            UI::UILayoutParams rootLayout;
+            rootLayout.mode = UI::UILayoutMode::Absolute;
+            rootLayout.size = {width, height};
+            root->SetLayout(rootLayout);
+            root->AddEventListener(UI::UIEventType::KeyDown, [this](UI::UIEvent& event)
+            {
+                // Same contract as Hierarchy::HandleKey: act on the keys this panel owns and let
+                // everything else continue to the editor's shortcuts.
+                if (event.keyCode == 38u || event.keyCode == 40u)
+                    event.StopPropagation();
+            });
+            auto row = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "row");
+            UI::UILayoutParams rowLayout;
+            rowLayout.mode = UI::UILayoutMode::Absolute;
+            rowLayout.offsetMin = {0.0f, 0.0f};
+            rowLayout.size = {width, 20.0f};
+            row->SetLayout(rowLayout);
+            row->SetInteractive(true);
+            row->SetFocusable(true);
+            root->AddChild(std::move(row));
+            return root;
+        }
+    };
+
+    PanelsManager manager;
+    manager.SetDockspace(false);
+    auto& panel = manager.CreatePanel<RowPanel>("Rows");
+    panel.Focus();
+    panel.SetRect({0.0f, 0.0f, 200.0f, 120.0f});
+    EditorViewHost host;
+    UI::UIDrawSnapshot snapshot;
+    host.Sync(manager, {200.0f, 120.0f}, 1u);
+    ASSERT_TRUE(host.BuildFrame(snapshot, 1u));
+
+    UI::UIInputEvent down;
+    down.type = UI::UIEventType::PointerDown;
+    down.device = UI::UIInputDevice::Mouse;
+    down.position = {20.0f, 8.0f};
+    ASSERT_TRUE(host.Dispatch(down));
+    down.type = UI::UIEventType::PointerUp;
+    ASSERT_TRUE(host.Dispatch(down));
+
+    UI::UIInputEvent key;
+    key.type = UI::UIEventType::KeyDown;
+    key.device = UI::UIInputDevice::Keyboard;
+    key.keyCode = 127u;
+    EXPECT_TRUE(host.Dispatch(key)) << "the key still reaches the panel";
+    EXPECT_FALSE(host.WasLastKeyConsumed()) << "a row that did nothing with the key did not consume it";
+
+    auto* focused = panel.GetVisualPanel() ? panel.GetVisualPanel()->GetRoot()->FindByName("row") : nullptr;
+    ASSERT_NE(focused, nullptr);
+    focused->AddEventListener(UI::UIEventType::KeyDown, [](UI::UIEvent& event) { event.StopPropagation(); });
+    EXPECT_TRUE(host.Dispatch(key));
+    EXPECT_TRUE(host.WasLastKeyConsumed()) << "a control that handled the key must report it as consumed";
+}
 } // namespace NLS::Editor

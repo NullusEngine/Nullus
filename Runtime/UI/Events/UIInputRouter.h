@@ -31,6 +31,14 @@ namespace NLS::UI
         }
         [[nodiscard]] bool HasPointerDown() const { return !m_pointerDownTargets.empty(); }
         [[nodiscard]] bool HasPointerDown(uint32_t pointerId) const { return m_pointerDownTargets.contains(pointerId); }
+        /**
+         * @brief Whether the last key event was acted on by the focused control.
+         * @return True only when a control consumed the key, not merely received it.
+         * @note Dispatch reports delivery so callers can tell an empty surface from a key that
+         * reached a control. A host deciding whether to also run its own shortcut needs this
+         * instead: a row or plain panel receives keys without using them.
+         */
+        [[nodiscard]] bool WasLastKeyConsumed() const { return m_lastKeyConsumed; }
 
         UIElement* HitTest(NLS::Maths::Vector2 position) const;
         bool DispatchPointer(
@@ -91,6 +99,7 @@ namespace NLS::UI
         std::unordered_map<uint32_t, InputTarget> m_pointerDownTargets;
         bool m_dropdownOpen = false;
         int32_t m_dropdownHoveredRow = -1;
+        bool m_lastKeyConsumed = false;
         UICursor m_hoveredCursor = UICursor::Default;
         CursorChangedCallback m_cursorChangedCallback;
     };

@@ -1116,6 +1116,19 @@ def source_is_current(package: SourcePackage, repo_root: Path) -> bool:
     return (repo_root / package.cache_dir / "src").is_dir()
 
 
+def _extended_path(path: Path) -> Path:
+    """Use the Windows extended-length path syntax for filesystem operations."""
+    if os.name != "nt":
+        return path
+
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
 def _extract_source(package: SourcePackage, repo_root: Path, archive: Path, stdout: TextIO) -> None:
     cache = repo_root / package.cache_dir
     name = package.file_name.lower()
@@ -1132,7 +1145,7 @@ def _extract_source(package: SourcePackage, repo_root: Path, archive: Path, stdo
         print(f"Placed single-file {package.file_name} at {src}", file=stdout)
         return
 
-    extract_root = cache / "extract"
+    extract_root = _extended_path(cache / "extract")
     if extract_root.exists():
         shutil.rmtree(extract_root)
     extract_root.mkdir(parents=True)

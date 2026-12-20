@@ -66,7 +66,6 @@ namespace NLS::Editor
         bool IsSlotOverridden(const std::string& id, size_t slot) const;
         bool IsCommandOverridden(const std::string& id) const;
         std::map<Windowing::EKey, EShortcutBindState> GetKeyBindStates() const;
-        std::vector<std::string> GetUnresolvedCommandIds() const;
         bool ResetAllBindings();
         std::vector<const ShortcutDescriptor*> SearchCommandsByBindingPrefix(const std::string& prefix) const;
         std::vector<const ShortcutDescriptor*> GetCommandsBoundToKey(Windowing::EKey key) const;

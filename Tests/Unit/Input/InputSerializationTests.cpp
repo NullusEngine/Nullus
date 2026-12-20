@@ -3,6 +3,7 @@
 #include <Serialize/AssetDefinitionSerializer.h>
 #include <Serialize/Serializer.h>
 #include <algorithm>
+#include <set>
 using namespace NLS;
 using namespace NLS::Input;
 TEST(InputSerializationTests, DefinitionRoundTripPreservesStableIdsAndProcessing)
@@ -119,6 +120,29 @@ TEST(InputSerializationTests, ShippedEditorActionsResolveToTheirRuntimeIds)
             EXPECT_NE(std::find(runtimeActions.begin(), runtimeActions.end(), binding.action), runtimeActions.end())
                 << "binding " << binding.id.ToString() << " in context " << context.name
                 << " targets an action no runtime command resolves to";
+}
+
+// A context the editor never registers can never become active, so every binding under it is
+// permanently dead. The adapter also only creates a context the asset names, which makes an
+// unregistered asset context invisible in the Shortcut Manager rather than merely inert.
+TEST(InputSerializationTests, ShippedEditorContextsAreRegisteredScopes)
+{
+    InputDefinition definition; std::vector<std::string> diagnostics;
+    const auto path = std::filesystem::path(NLS_ROOT_DIR) / "App/Assets/Editor/Input/EditorShortcuts.inputactions";
+    ASSERT_TRUE(Core::LoadInputDefinition(path, definition, diagnostics)) << (diagnostics.empty() ? "" : diagnostics.front());
+
+    // Every scope Editor registers, plus the ones the adapter synthesizes itself.
+    const std::set<std::string> registered{
+        "global", "editor-session-controls", "game-input-controls", "edit-gesture", "text-input",
+        "scene-view", "scene-view-fly-mode", "hierarchy", "asset-browser", "inspector",
+        "scene-input-gesture", "scene-pointer-controls", "scene-selection-controls",
+        "camera-navigation", "camera-angle", "camera-preview",
+        "ui-designer", "ui-designer-pointer-controls", "ui-designer-selection-controls",
+        "vfx-editor", "vfx-library", "vfx-timeline-controls",
+        "console", "input-editor", "sprite-editor", "quick-search-open"};
+    for (const auto& context : definition.contexts)
+        EXPECT_TRUE(registered.contains(context.name))
+            << "context " << context.name << " is not registered, so its bindings can never fire";
 }
 
 TEST(InputSerializationTests, ShippedGameplayKeepsPointerDeltaAndStickRateInSeparateActions)

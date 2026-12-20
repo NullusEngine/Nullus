@@ -227,21 +227,6 @@ namespace NLS::Editor
         }
         return result;
     }
-    std::vector<std::string> EditorShortcutService::GetUnresolvedCommandIds() const
-    {
-        std::vector<std::string> result;
-        if (!m_adapter)
-            return result;
-        for (const auto& item : m_adapter->GetUser().GetProfile().unresolved)
-        {
-            if (const auto* descriptor = FindBindingDescriptor(item.binding))
-            {
-                if (std::find(result.begin(), result.end(), descriptor->id) == result.end())
-                    result.push_back(descriptor->id);
-            }
-        }
-        return result;
-    }
     std::vector<const ShortcutDescriptor*> EditorShortcutService::GetCommandsBoundToKey(Windowing::EKey key) const
     {
         std::vector<const ShortcutDescriptor*> result;
@@ -734,12 +719,14 @@ namespace NLS::Editor
             if (id == first) a = context.id;
             if (id == second) b = context.id;
         }
-        // Owned documents disable the ordinary Global context in the router.
-        // Their Save/Undo defaults can therefore share bindings with Global.
+        // Owned documents disable the ordinary Global context in the router, so their Save/Undo
+        // defaults can share bindings with Global. Keep this list identical to the scopes
+        // Editor::GetInputRoute publishes as ownedScope, or a document shortcut either reports a
+        // false conflict or silently loses to the global one.
         const auto ownsGlobal = [](const std::string& scope)
         {
             return scope == "ui-designer" || scope == "vfx-editor" || scope == "vfx-library" ||
-                scope == "animation-workbench" || scope == "input-editor" || scope == "node-graph" || scope == "node-graph-clipboard";
+                scope == "animation-workbench" || scope == "input-editor" || scope == "sprite-editor";
         };
         if ((a == ShortcutContexts::Global && ownsGlobal(b)) || (b == ShortcutContexts::Global && ownsGlobal(a))) return true;
         return AreContextsMutuallyExclusive(a, b);

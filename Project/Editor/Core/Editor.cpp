@@ -2749,10 +2749,9 @@ EditorInputRoute Editor::Editor::GetInputRoute()
         route.ownedScope = "input-editor";
     if (spriteEditor != nullptr && spriteEditor->OwnsShortcuts())
         route.ownedScope = "sprite-editor";
-    // Node-graph canvases are retained panels now and take keyboard focus themselves, so no graph input
+    // Node-graph canvases are retained panels now and take keyboard focus themselves, so they own
+    // input through ownedScope like any other workbench.
     route.cameraOwnsInput = CameraController::GetKeyboardInputTarget() || CameraController::NavigationOwnsInput();
-    route.graphOwnsInput = false;
-    route.workbenchOwnsInput |= route.graphOwnsInput;
     route.workbenchOwnsInput = route.workbenchOwnsInput || !route.ownedScope.empty();
     return route;
 }

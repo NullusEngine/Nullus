@@ -26,8 +26,6 @@ namespace NLS::Editor
         inline const ShortcutContextId Hierarchy = "hierarchy";
         inline const ShortcutContextId AssetBrowser = "asset-browser";
         inline const ShortcutContextId Inspector = "inspector";
-        inline const ShortcutContextId GameView = "game-view";
-        inline const ShortcutContextId Menu = "menu";
         inline const ShortcutContextId TextInput = "text-input";
     }
 

@@ -87,8 +87,6 @@ std::string ContextDisplayName(const ShortcutContextId& context)
     if (context == ShortcutContexts::Hierarchy) return "Hierarchy";
     if (context == ShortcutContexts::AssetBrowser) return "Asset Browser";
     if (context == ShortcutContexts::Inspector) return "Inspector";
-    if (context == ShortcutContexts::GameView) return "Game View";
-    if (context == ShortcutContexts::Menu) return "Menu";
     if (context == ShortcutContexts::TextInput) return "Text Input";
     if (context == ShortcutContexts::Global) return "";
     return NicifyContext(context);

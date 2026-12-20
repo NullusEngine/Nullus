@@ -14,7 +14,6 @@ struct EditorInputRoute
     bool workbenchOwnsInput = false;
     std::string ownedScope;
     bool gestureOwnsEscape = false;
-    bool graphOwnsInput = false;
     bool cameraOwnsInput = false;
     bool widgetOwnsPointer = false;
     bool widgetKeyboardActivation = false;
@@ -27,18 +26,13 @@ class EditorInputRouter final
 public:
     void SetRoute(EditorInputRoute route) { m_route = route; }
     const EditorInputRoute& GetRoute() const { return m_route; }
-    bool AllowsOrdinaryCommands() const
-    {
-        return m_route.windowFocused && !m_route.textEditing && !m_route.modal && !m_route.menuActive && !m_route.widgetKeyboardActivation && !m_route.workbenchOwnsInput &&
-            (!m_route.gameOwnsInput || m_route.allowEditorInGame);
-    }
     bool AllowsControlCommands() const { return m_route.windowFocused && !m_route.modal; }
     bool AllowsScope(const std::string& scope) const
     {
         return m_route.windowFocused && !m_route.textEditing && !m_route.modal && !m_route.menuActive && !m_route.widgetKeyboardActivation &&
             (!m_route.gameOwnsInput || m_route.allowEditorInGame) &&
             (!m_route.workbenchOwnsInput || (!m_route.ownedScope.empty() && scope == m_route.ownedScope) ||
-                (m_route.graphOwnsInput && (scope == "node-graph" || scope == "node-graph-clipboard")) || (m_route.cameraOwnsInput &&
+                (m_route.cameraOwnsInput &&
                     (scope == "camera-angle" || scope == "camera-preview" || scope == ShortcutContexts::SceneViewFlyMode)));
     }
 private:

@@ -1,4 +1,4 @@
-﻿#include "Debug/StackTrace.h"
+#include "Debug/StackTrace.h"
 
 #include "Containers/Deque.h"
 
@@ -227,31 +227,47 @@ StackResolver& Resolver()
     return resolver;
 }
 
-std::mutex g_resolverGate;
-StackResolver* g_activeResolver = nullptr;
-bool g_resolverStopped = false;
+// Function-local statics: a trace can be submitted while the process is tearing
+// down, after namespace-scope statics have been destroyed.
+std::mutex& ResolverGate()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+StackResolver*& ActiveResolver()
+{
+    static StackResolver* resolver = nullptr;
+    return resolver;
+}
+
+bool& ResolverStopped()
+{
+    static bool stopped = false;
+    return stopped;
+}
 
 void SubmitTrace(const std::shared_ptr<NLS::Debug::NativeStackTrace>& trace)
 {
-    std::lock_guard lock(g_resolverGate);
-    if (g_resolverStopped)
+    std::lock_guard lock(ResolverGate());
+    if (ResolverStopped())
     {
         trace->resolved = NLS::Debug::StackTrace::RawText(trace->frames);
         trace->resolvedFrames = StackResolver::AddressOnlyFrames(trace->frames);
         trace->ready.store(true, std::memory_order_release);
         return;
     }
-    g_activeResolver = &Resolver();
-    g_activeResolver->Submit(trace);
+    ActiveResolver() = &Resolver();
+    ActiveResolver()->Submit(trace);
 }
 
 void StopResolver()
 {
     StackResolver* resolver = nullptr;
     {
-        std::lock_guard lock(g_resolverGate);
-        g_resolverStopped = true;
-        resolver = g_activeResolver;
+        std::lock_guard lock(ResolverGate());
+        ResolverStopped() = true;
+        resolver = ActiveResolver();
     }
     if (resolver) resolver->Shutdown();
 }

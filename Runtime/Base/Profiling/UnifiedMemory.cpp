@@ -35,8 +35,9 @@ struct StatsState
 
 StatsState& State()
 {
-    static StatsState state;
-    return state;
+    // Static containers can release their storage after the allocator's first-use statics are destroyed.
+    static auto* const state = new StatsState();
+    return *state;
 }
 
 int PoolClassIndexFor(const size_t blockSize)

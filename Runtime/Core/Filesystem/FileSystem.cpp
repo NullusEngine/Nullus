@@ -315,7 +315,12 @@ bool FileSystem::CreatePath(const std::string& path, std::string* diagnostics)
     if (hostPath.is_absolute())
     {
         std::error_code error;
-        if (std::filesystem::is_directory(hostPath, error))
+        const auto isDirectory = [&]
+        {
+            error.clear();
+            return std::filesystem::is_directory(hostPath, error) && !error;
+        };
+        if (isDirectory())
         {
             m_lastError = kFileSystemErrorSuccess;
             return true;
@@ -323,6 +328,11 @@ bool FileSystem::CreatePath(const std::string& path, std::string* diagnostics)
         error.clear();
         if (std::filesystem::exists(hostPath, error))
         {
+            if (isDirectory())
+            {
+                m_lastError = kFileSystemErrorSuccess;
+                return true;
+            }
             m_lastError = kFileSystemErrorAlreadyExists;
             m_lastErrorMessage = FilesystemQuery::DescribeError(m_lastError);
             if (diagnostics != nullptr)
@@ -331,11 +341,14 @@ bool FileSystem::CreatePath(const std::string& path, std::string* diagnostics)
         }
         error.clear();
         std::filesystem::create_directories(hostPath, error);
-        if (!error && std::filesystem::is_directory(hostPath, error))
+        const auto createError = error;
+        if (isDirectory())
         {
             m_lastError = kFileSystemErrorSuccess;
             return true;
         }
+        if (createError)
+            error = createError;
         const auto code = error ? static_cast<std::errc>(error.value()) : std::errc::invalid_argument;
         if (code == std::errc::permission_denied || code == std::errc::operation_not_permitted)
             m_lastError = kFileSystemErrorAccessDenied;

@@ -52,7 +52,7 @@ jobs:
 
       - name: Cache third-party downloads
         timeout-minutes: 10
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ThirdParty/.cache
           key: third-party-linux-${{ hashFiles('ThirdParty/dependencies.json') }}
@@ -88,16 +88,14 @@ jobs:
           echo "DXC_PATH=${dxc_path}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${PWD}/ThirdParty/DirectXShaderCompiler/lib:${PWD}/ThirdParty/DirectXShaderCompiler/bin:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      # ccache addresses objects by their own content hash, so the cache key only
-      # has to separate toolchains: binding it to the CMake files made every
-      # source change start from an empty cache even though the objects for the
-      # unchanged translation units were still valid.
+      # ccache addresses objects by content. A per-run key lets new entries be
+      # saved because GitHub cache entries are immutable.
       - name: Cache the compiler output
         timeout-minutes: 10
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-linux-${{ runner.os }}-${{ hashFiles('CMakePresets.json') }}
+          key: ccache-linux-${{ runner.os }}-${{ hashFiles('CMakePresets.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-linux-${{ runner.os }}-
             ccache-linux-
@@ -190,3 +188,17 @@ jobs:
             --no-tests=error -LE performance \
             -E '^(NullusUnitTests|NullusPluginTestsShared|NullusPluginTestsStatic|NullusRdgParityTests)$'
           run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"
+
+      - name: Save third-party download cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-linux-${{ hashFiles('ThirdParty/dependencies.json') }}
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ runner.os }}-${{ hashFiles('CMakePresets.json') }}-${{ github.run_id }}-${{ github.run_attempt }}

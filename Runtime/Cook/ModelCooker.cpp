@@ -630,8 +630,18 @@ std::optional<std::filesystem::path> CookEmbeddedTexture(
 }
 } // namespace
 
-bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem::path& destination, bool editorHelper)
+bool CookBuiltinMesh(
+    const std::filesystem::path& source,
+    const std::filesystem::path& destination,
+    bool editorHelper,
+    std::string* error)
 {
+    const auto fail = [&](const std::string& message)
+    {
+        if (error)
+            *error = message;
+        return false;
+    };
     NLS::Render::ModelReadRequest request;
     request.source = source;
     request.purpose = NLS::Render::ModelReadPurpose::BakedMesh;
@@ -640,25 +650,31 @@ bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem:
     request.settings.importAnimations = false;
     auto result = NLS::Render::ReadModelSource(request);
     if (!result.document || result.document->geometry.empty())
-        return false;
+    {
+        if (!result.error.empty())
+            return fail(result.error);
+        if (!result.diagnostics.empty())
+            return fail(result.diagnostics.front().message);
+        return fail("model import produced no geometry");
+    }
     auto& geometry = result.document->geometry;
     std::vector<const ParsedMeshData*> parts;
     for (const auto& primitive : geometry)
     {
         if (primitive.sourceKey != geometry.front().sourceKey)
-            return false;
+            return fail("model geometry contains more than one source key");
         parts.push_back(&primitive);
     }
     NLS::Render::MeshArtifactData mesh;
     if (!AssembleMesh(parts, mesh))
-        return false;
+        return fail("model geometry could not be assembled");
     const auto bytes = NLS::Render::SerializeMeshArtifact(mesh);
     if (bytes.empty())
-        return false;
+        return fail("model artifact serialization produced no bytes");
     std::error_code ec;
     std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec)
-        return false;
+        return fail("cannot create artifact directory: " + ec.message());
     // Keep the temporary name shorter than the final digest in deep Player staging trees.
     const auto temp = destination.parent_path() / (NLS::Guid::New().ToString() + ".tmp");
     try
@@ -667,19 +683,23 @@ bool CookBuiltinMesh(const std::filesystem::path& source, const std::filesystem:
         Platform::ReplaceFileAtomically(temp, destination);
         return true;
     }
-    catch (const std::exception&)
+    catch (const std::exception& exception)
     {
         std::filesystem::remove(temp, ec);
-        return false;
+        return fail(exception.what());
     }
 }
 
 bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::filesystem::path& projectRoot, std::string* error)
 {
-    const auto fail = [&](const std::filesystem::path& path)
+    const auto fail = [&](const std::filesystem::path& path, const std::string& detail = std::string{})
     {
         if (error)
+        {
             *error = "Cannot prepare built-in mesh: " + path.generic_string();
+            if (!detail.empty())
+                *error += ": " + detail;
+        }
         return false;
     };
     if (engineRoot.empty() || projectRoot.empty())
@@ -730,10 +750,11 @@ bool PrepareBuiltinMeshes(const std::filesystem::path& engineRoot, const std::fi
             if (!status && built >= modified && (!std::filesystem::exists(meta, status) || built >= std::filesystem::last_write_time(meta, status)) && !status)
                 continue;
         }
-        if (!CookBuiltinMesh(source, dest, false))
+        std::string cookError;
+        if (!CookBuiltinMesh(source, dest, false, &cookError))
         {
             if (complete)
-                fail(source);
+                fail(source, cookError);
             complete = false;
         }
     }

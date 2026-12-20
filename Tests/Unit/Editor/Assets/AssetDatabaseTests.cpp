@@ -2087,11 +2087,14 @@ TEST(AssetDatabaseTests, ShaderArtifactManifestCurrentRejectsMissingCompilerTool
         NLS::Core::AssetDependencyKind::PostprocessorVersion,
         "shader-compiler-toolchain");
 
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(importerRoots));
     const auto restartedRoots = MakeProjectEditorAssetRoots(root);
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(restartedRoots));
     EXPECT_FALSE(NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath("Assets/Shaders/ToolchainFreshness.shader", false, restartedRoots));
 
-    std::filesystem::remove_all(root);
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(restartedRoots));
+    std::error_code cleanupError;
+    std::filesystem::remove_all(root, cleanupError);
 }
 
 TEST(AssetDatabaseTests, ShaderLabImportWritesMultiCompileAndMaterialFeatureVariants)
@@ -2376,7 +2379,8 @@ TEST(AssetDatabaseTests, ShaderLabImportDisambiguatesDuplicateLightModePassSubAs
 
     const auto databaseRoots = MakeProjectEditorAssetRoots(root);
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(databaseRoots));
-    ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Shaders/DuplicateForward.shader", databaseRoots));
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Shaders/DuplicateForward.shader", databaseRoots))
+        << FormatAssetDiagnostics(NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots));
 
     const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath("Assets/Shaders/DuplicateForward.shader", databaseRoots);
     ASSERT_TRUE(manifest.has_value());
@@ -2384,7 +2388,9 @@ TEST(AssetDatabaseTests, ShaderLabImportDisambiguatesDuplicateLightModePassSubAs
     EXPECT_NE(manifest->FindSubAsset("shader:DuplicateForward/ForwardAlphaTest#1"), nullptr);
     EXPECT_EQ(manifest->subAssets.size(), 2u);
 
-    std::filesystem::remove_all(root);
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(databaseRoots));
+    std::error_code cleanupError;
+    std::filesystem::remove_all(root, cleanupError);
 }
 
 TEST(AssetDatabaseTests, ShaderLabImportGeneratedSourcePathIncludesAssetPathToAvoidSameStemCollisions)

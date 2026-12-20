@@ -87,7 +87,7 @@ std::filesystem::path DirectoryContentSource::ResolveHostPath(const std::string_
 {
     if (path.empty())
         return {};
-    const auto relative=std::filesystem::u8path(path.begin(),path.end());
+    const auto relative = FilesystemQuery::FromUtf8Path(std::string(path));
     if (relative.is_absolute() || relative.has_root_name() || relative.has_root_directory())
         return {};
     for (const auto& part : relative)

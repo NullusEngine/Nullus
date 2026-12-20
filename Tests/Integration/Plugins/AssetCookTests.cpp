@@ -8,10 +8,12 @@
 #include "Core/Assets/PluginAssetPath.h"
 #include "Core/Assets/NpakArchive.h"
 #include "Core/Assets/ArtifactManifest.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Guid.h"
 #include <Json/json.hpp>
 #include <array>
 #include <fstream>
+#include <memory>
 namespace
 {
 struct AssetFixture
@@ -33,13 +35,37 @@ struct AssetFixture
     ~AssetFixture() { std::error_code ignored; std::filesystem::remove_all(root,ignored); }
 };
 struct Cooked { NLS::Core::AssetId id; std::string artifactHash; size_t cooked,skipped; };
+std::string HashPluginContent(const std::filesystem::path& root)
+{
+    try
+    {
+        return NLS::Core::HashContentDirectory(root);
+    }
+    catch (const std::exception& error)
+    {
+        throw std::runtime_error("plugin content hash failed: " + std::string(error.what()));
+    }
+}
+std::unique_ptr<NLS::Build::PluginBuildInputs> CreatePluginBuildInputs(const std::filesystem::path& root)
+{
+    try
+    {
+        return std::make_unique<NLS::Build::PluginBuildInputs>(root, "Windows");
+    }
+    catch (const std::exception& error)
+    {
+        throw std::runtime_error("plugin Cook staging failed: " + std::string(error.what()));
+    }
+}
 Cooked Cook(AssetFixture& fixture,const std::string& relative="icon.tga")
 {
-    NLS::Build::PluginBuildInputs inputs(fixture.root,"Windows");
-    const auto asset = inputs.CookRoot() / "Assets/Plugins/org.fixture.images/content" / std::filesystem::u8path(relative);
+    const auto inputs = CreatePluginBuildInputs(fixture.root);
+    const auto asset = inputs->CookRoot() / "Assets/Plugins/org.fixture.images/content" / NLS::Core::FilesystemQuery::FromUtf8Path(relative);
     const auto meta = NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(asset));
     if (!meta) throw std::runtime_error("virtual metadata was not created");
-    NLS::Cook::CookOptions options; options.projectRoot=inputs.CookRoot(); options.assetsRoot=options.projectRoot / "Assets";
+    NLS::Cook::CookOptions options;
+    options.projectRoot = inputs->CookRoot();
+    options.assetsRoot = options.projectRoot / "Assets";
     options.artifactRoot=fixture.root / "Library/Artifacts"; options.artifactDatabasePath=fixture.root / "Library/ArtifactDB";
     options.stagingRoot=fixture.root / "Library/Staging"; options.target.artifactPlatform="win64-dx12";
     const auto summary=NLS::Cook::AssetCompiler::CookProject(options);
@@ -54,7 +80,7 @@ Cooked Cook(AssetFixture& fixture,const std::string& relative="icon.tga")
     // through the real NPAK writer, independently of stable asset identity.
     const auto hash=NLS::Core::HashContentFile(file);
     NLS::Core::NpakWriter writer; std::string error;
-    for (const auto& raw : inputs.RawFiles())
+    for (const auto& raw : inputs->RawFiles())
         if (!writer.AddFileFromDisk(raw.relativePath,raw.hostPath,&error)) throw std::runtime_error(error);
     const auto pack=fixture.root / "retained.npak";
     if (!writer.Write(pack,{},&error)) throw std::runtime_error(error);
@@ -95,13 +121,15 @@ TEST(PlayerPluginIsolation, RejectsNativePackageToolsAndManagedEditorAssemblies)
 TEST(PluginAssetCook, NormalizedDynamicKeepUsesCanonicalPathInActualNpak)
 {
     AssetFixture fixture;
-    std::ofstream(fixture.content / std::filesystem::u8path("Cafe\xcc\x81.txt")) << "retained unicode data";
+    std::ofstream(fixture.content / NLS::Core::FilesystemQuery::FromUtf8Path("Cafe\xcc\x81.txt")) << "retained unicode data";
+    ASSERT_FALSE(HashPluginContent(fixture.root / "Plugins/Images").empty());
     const auto path=fixture.content.parent_path() / "plugin.json";
     std::ifstream input(path); auto manifest=nlohmann::json::parse(input); input.close();
     manifest["content"][0]["runtimeKeep"].push_back("Caf\xc3\xa9.txt"); std::ofstream(path) << manifest.dump(2);
-    NLS::Build::PluginBuildInputs inputs(fixture.root,"Windows");
+    const auto inputs = CreatePluginBuildInputs(fixture.root);
     NLS::Core::NpakWriter writer; std::string error;
-    for (const auto& raw : inputs.RawFiles()) ASSERT_TRUE(writer.AddFileFromDisk(raw.relativePath,raw.hostPath,&error)) << error;
+    for (const auto& raw : inputs->RawFiles())
+        ASSERT_TRUE(writer.AddFileFromDisk(raw.relativePath, raw.hostPath, &error)) << error;
     const auto pack=fixture.root / "unicode-retained.npak"; ASSERT_TRUE(writer.Write(pack,{},&error)) << error;
     const auto archive=NLS::Core::NpakArchive::Open(pack,&error); ASSERT_TRUE(archive) << error;
     EXPECT_TRUE(archive->VerifyPayload("Assets/Plugins/org.fixture.images/content/Caf\xc3\xa9.txt",&error)) << error;
@@ -109,7 +137,9 @@ TEST(PluginAssetCook, NormalizedDynamicKeepUsesCanonicalPathInActualNpak)
 TEST(PluginAssetCook, DecomposedTextureFilenameCooksWithCanonicalStableIdentity)
 {
     AssetFixture fixture; const std::string canonical="Caf\xc3\xa9.tga";
-    std::filesystem::rename(fixture.content / "icon.tga",fixture.content / std::filesystem::u8path("Cafe\xcc\x81.tga"));
+    std::filesystem::rename(fixture.content / "icon.tga",
+                            fixture.content / NLS::Core::FilesystemQuery::FromUtf8Path("Cafe\xcc\x81.tga"));
+    ASSERT_FALSE(HashPluginContent(fixture.root / "Plugins/Images").empty());
     const auto path=fixture.content.parent_path() / "plugin.json";
     std::ifstream input(path); auto manifest=nlohmann::json::parse(input); input.close();
     manifest["content"][0]["runtimeKeep"]=nlohmann::json::array({canonical}); std::ofstream(path) << manifest.dump(2);

@@ -60,13 +60,23 @@ inline std::string BuildSourceFileHashCacheFileStamp(const std::filesystem::path
     std::string stamp = "size:" + std::to_string(size) + "|mtime:" + std::to_string(writeTimeTicks);
 
 #if defined(_WIN32)
-    // One attributes call replaces open + two handle queries per dependency
-    // file; creation/write times plus size still detect replacement or edits.
-    WIN32_FILE_ATTRIBUTE_DATA attributes {};
-    if (GetFileAttributesExW(path.wstring().c_str(), GetFileExInfoStandard, &attributes))
+    const HANDLE file = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file != INVALID_HANDLE_VALUE)
     {
-        stamp += "|ctime:" + std::to_string(static_cast<unsigned long long>(attributes.ftCreationTime.dwHighDateTime) << 32 |
-            attributes.ftCreationTime.dwLowDateTime);
+        BY_HANDLE_FILE_INFORMATION information{};
+        if (GetFileInformationByHandle(file, &information))
+        {
+            const auto fileId = static_cast<uint64_t>(information.nFileIndexHigh) << 32 | information.nFileIndexLow;
+            stamp += "|fileId:" + std::to_string(information.dwVolumeSerialNumber) + ":" + std::to_string(fileId);
+        }
+        CloseHandle(file);
     }
 #endif
 

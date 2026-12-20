@@ -770,11 +770,23 @@ TEST(RenderSceneCacheTests, BaseSceneRendererStoresLargeSceneSettingsOverride)
         const std::filesystem::path& engineAssetsRoot,
         const std::string& virtualSourcePath)
     {
-        return engineAssetsRoot /
-            "Library" /
-            "BuiltinArtifacts" /
-            "Models" /
-            NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath);
+        return engineAssetsRoot / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath);
+    }
+
+    void RegisterCubeTestMesh(NLS::Core::MeshManager& meshManager)
+    {
+        NLS::Render::MeshArtifactData mesh;
+        mesh.vertices = {
+            VertexAt(-0.5f, -0.5f, 0.0f),
+            VertexAt(0.5f, -0.5f, 0.0f),
+            VertexAt(0.0f, 0.5f, 0.0f)};
+        mesh.indices = {0u, 1u, 2u};
+
+        NLS::Render::MeshArtifactBundle artifact;
+        artifact.lodResources.push_back({std::move(mesh), 1.0f});
+        auto resource = NLS::Render::Mesh::CreateFromArtifact(artifact);
+        ASSERT_NE(resource, nullptr);
+        meshManager.RegisterResource("builtin:Primitive/Cube", resource.release());
     }
 
     void WriteBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
@@ -872,9 +884,16 @@ TEST(RenderSceneCacheTests, BaseSceneRendererStoresLargeSceneSettingsOverride)
             projectRoot /
             "Library" /
             "Artifacts" /
-            "33333333444445558666777777777777" /
             fileName;
-        WriteBytes(artifactPath, NLS::Render::SerializeShaderArtifact(artifact));
+        const auto serialized = NLS::Render::SerializeShaderArtifact(artifact);
+        ASSERT_FALSE(serialized.empty());
+        WriteBytes(artifactPath, serialized);
+        ASSERT_TRUE(std::filesystem::is_regular_file(artifactPath)) << artifactPath.string();
+        ASSERT_EQ(std::filesystem::file_size(artifactPath), serialized.size()) << artifactPath.string();
+        ASSERT_TRUE(NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
+                        artifactPath, NLS::Core::ArtifactType::Shader, 1u, 0u, 16u * 1024u)
+                        .has_value())
+            << artifactPath.string();
 
         auto* shader = NLS::Render::ShaderLoader::Create(artifactPath.string());
         ASSERT_NE(shader, nullptr);
@@ -2149,9 +2168,6 @@ TEST(RenderSceneCacheTests, SceneRendererDrawsLoadedPrimitiveCubeWithColdDefault
         ("nullus_loaded_primitive_cube_" + NLS::Guid::New().ToString()));
     const auto projectAssetsRoot = (root.Path() / "Project" / "Assets").string() + "/";
     const auto engineAssetsRoot = (root.Path() / "EngineAssets").string() + "/";
-    WriteCubeMeshArtifact(
-        BuiltinMeshArtifactPath(root.Path() / "EngineAssets", "Models/Cube.fbx"));
-
     NLS::Core::MeshManager meshManager;
     NLS::Core::MaterialManager materialManager;
     NLS::Core::ShaderManager shaderManager;
@@ -2161,6 +2177,7 @@ TEST(RenderSceneCacheTests, SceneRendererDrawsLoadedPrimitiveCubeWithColdDefault
         shaderManager,
         projectAssetsRoot,
         engineAssetsRoot);
+    RegisterCubeTestMesh(meshManager);
 
     RegisterImportedFallbackShaderArtifact(root.Path() / "Project", shaderManager);
     NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager);
@@ -2441,9 +2458,6 @@ TEST(RenderSceneCacheTests, SceneRendererDoesNotUseArbitraryShaderLabArtifactAsD
         ("nullus_loaded_primitive_cube_no_default_shader_" + NLS::Guid::New().ToString()));
     const auto projectAssetsRoot = (root.Path() / "Project" / "Assets").string() + "/";
     const auto engineAssetsRoot = (root.Path() / "EngineAssets").string() + "/";
-    WriteCubeMeshArtifact(
-        BuiltinMeshArtifactPath(root.Path() / "EngineAssets", "Models/Cube.fbx"));
-
     NLS::Core::MeshManager meshManager;
     NLS::Core::MaterialManager materialManager;
     NLS::Core::ShaderManager shaderManager;
@@ -2453,7 +2467,7 @@ TEST(RenderSceneCacheTests, SceneRendererDoesNotUseArbitraryShaderLabArtifactAsD
         shaderManager,
         projectAssetsRoot,
         engineAssetsRoot);
-
+    RegisterCubeTestMesh(meshManager);
     RegisterImportedNonDefaultShaderLabArtifact(root.Path() / "Project", shaderManager);
     NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager);
 
@@ -2500,9 +2514,6 @@ TEST(RenderSceneCacheTests, SceneRendererUsesOnlyExactStandardPbrForwardArtifact
         ("nullus_loaded_primitive_cube_exact_default_shader_" + NLS::Guid::New().ToString()));
     const auto projectAssetsRoot = (root.Path() / "Project" / "Assets").string() + "/";
     const auto engineAssetsRoot = (root.Path() / "EngineAssets").string() + "/";
-    WriteCubeMeshArtifact(
-        BuiltinMeshArtifactPath(root.Path() / "EngineAssets", "Models/Cube.fbx"));
-
     NLS::Core::MeshManager meshManager;
     NLS::Core::MaterialManager materialManager;
     NLS::Core::ShaderManager shaderManager;
@@ -2512,7 +2523,7 @@ TEST(RenderSceneCacheTests, SceneRendererUsesOnlyExactStandardPbrForwardArtifact
         shaderManager,
         projectAssetsRoot,
         engineAssetsRoot);
-
+    RegisterCubeTestMesh(meshManager);
     RegisterImportedForwardPreviewShaderLabArtifact(root.Path() / "Project", shaderManager);
     RegisterImportedFallbackShaderArtifact(root.Path() / "Project", shaderManager);
     NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager);

@@ -212,7 +212,12 @@ TEST(PluginContent, DecomposedFilenameIsReadThroughCanonicalMountAndRetainedAfte
         ApplicationPlugins application(NLS::Core::HostKind::Editor,fixture.project);
         ASSERT_EQ(application.Manager().ContentRoots().roots.size(),1u);
         logical=application.Manager().ContentRoots().roots[0].logicalPath / NLS::Core::FilesystemQuery::FromUtf8Path(canonical);
-        std::vector<uint8_t> bytes; ASSERT_TRUE(table.ReadAll(logical,bytes));
+        const auto resolution = table.Resolve(logical);
+        ASSERT_TRUE(resolution) << NLS::Core::FilesystemQuery::ToUtf8Path(logical);
+        EXPECT_EQ(resolution->relativePath, canonical);
+        std::vector<uint8_t> bytes;
+        std::string diagnostics;
+        ASSERT_TRUE(table.ReadAll(logical, bytes, &diagnostics)) << diagnostics;
         EXPECT_EQ(std::string(bytes.begin(),bytes.end()),"normalized payload");
         held=table.Resolve(logical); ASSERT_TRUE(held);
     }

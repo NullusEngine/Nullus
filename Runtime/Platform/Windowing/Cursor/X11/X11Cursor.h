@@ -9,7 +9,7 @@
 // ------------------
 // Linux cursors used to come from a windowing library (create / set / destroy),
 // which is why the Platform target needed to link it even though the window is native. X11 has
-// its own font cursors for the standard shapes, so the same six shapes can be produced without a
+// its own font cursors for the standard shapes, so the cursor feedback can be produced without a
 // third-party library.
 //
 // The handle is a plain XID behind a tagged struct, mirroring Win32's CursorHandle: the tag is what
@@ -19,8 +19,7 @@
 
 namespace NLS::Platform
 {
-// Which standard shape a handle refers to. Matches NLS::Cursor::ECursorShape one-to-one, kept as a
-// local enum so this header does not depend on the engine's cursor header.
+/** @brief Native cursor shapes supported by the X11 backend. */
 enum class StandardCursorShape : uint8_t
 {
     Arrow = 0,
@@ -28,7 +27,10 @@ enum class StandardCursorShape : uint8_t
     Crosshair,
     Hand,
     HResize,
-    VResize
+    VResize,
+    Copy,
+    Link,
+    NotAllowed
 };
 
 struct CursorHandle

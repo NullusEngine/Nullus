@@ -5397,6 +5397,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     const float contentWidth = grid->GetLayoutRect().width;
 
     m_folderDropTargets.clear();
+    const auto gridDropFolder = NormalizeProjectBrowserPath(m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets"));
+    if (grid->GetIdentity() != 0u && !gridDropFolder.empty())
+        m_folderDropTargets[grid->GetIdentity()] = gridDropFolder;
     if (m_twoColumnLayout)
     {
         int sidebarRowCounter = 0;

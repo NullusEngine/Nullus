@@ -18,8 +18,7 @@
 
 namespace NLS::Platform
 {
-// Which standard shape a handle refers to. Matches NLS::Cursor::ECursorShape one-to-one, kept as a
-// local enum so this header does not depend on the engine's cursor header.
+/** @brief Native cursor shapes supported by the Cocoa backend. */
 enum class StandardCursorShape : uint8_t
 {
     Arrow = 0,
@@ -27,7 +26,10 @@ enum class StandardCursorShape : uint8_t
     Crosshair,
     Hand,
     HResize,
-    VResize
+    VResize,
+    Copy,
+    Link,
+    NotAllowed
 };
 
 struct CursorHandle

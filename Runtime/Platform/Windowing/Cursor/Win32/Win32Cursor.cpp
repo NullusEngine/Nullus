@@ -96,9 +96,9 @@ uint32_t SystemCursorIdForShape(const NLS::Cursor::ECursorShape shape)
         case NLS::Cursor::ECursorShape::VRESIZE:
             return 32645u; // IDC_SIZENS
         case NLS::Cursor::ECursorShape::COPY:
-            return 32650u; // IDC_COPY
         case NLS::Cursor::ECursorShape::LINK:
-            return 32651u; // IDC_LINK
+            // Win32 has no dedicated copy/link system cursors; use the standard drop-target hand.
+            return 32649u; // IDC_HAND
         case NLS::Cursor::ECursorShape::NOT_ALLOWED:
             return 32648u; // IDC_NO
         default:

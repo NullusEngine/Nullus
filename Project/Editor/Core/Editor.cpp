@@ -3925,7 +3925,6 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
                 dragModifiers |= UI::UIInputModifierSuper;
             m_editorDragAndDrop.Update(
                 mouse, primaryDown, dragModifiers, keyDown(NLS::Windowing::EKey::KEY_ESCAPE));
-            ApplyEditorDragCursor();
         }
         if (m_floatingWindows && m_context.window)
             m_floatingWindows->DispatchInput(input.GetInputSystem(), *m_context.window);
@@ -4034,6 +4033,7 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         if (mainWindow != nullptr)
             m_nativeDockAreas->Sync(*mainWindow, nativeAreas, scale.clientPerPoint, hideAll);
     }
+    ApplyEditorDragCursor();
     m_uiOverlayPresenter.Render(*m_context.driver, m_editorViewHost, size, framebuffer, m_elapsedFrames + 1u);
 }
 

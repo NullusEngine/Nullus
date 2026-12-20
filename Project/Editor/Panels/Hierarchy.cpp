@@ -2652,7 +2652,10 @@ Hierarchy::DropTarget Hierarchy::GetExternalAssetDropTarget(const Maths::Vector2
 {
     const auto* row = HitRow(position);
     if (!row)
-        return {};
+    {
+        const bool insideViewport = position.x >= m_viewport.x && position.x < m_viewport.x + m_viewport.width && position.y >= m_viewport.y && position.y < m_viewport.y + m_viewport.height;
+        return insideViewport && m_sceneHeader != 0u ? DropTarget{m_sceneHeader, DropPlacement::SceneRoot} : DropTarget{};
+    }
     const auto identity = row->GetIdentity();
     if (identity == kViewportIdentity)
         return m_sceneHeader ? DropTarget{m_sceneHeader, DropPlacement::SceneRoot} : DropTarget{};

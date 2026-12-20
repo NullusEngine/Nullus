@@ -19,13 +19,26 @@ unsigned int FontGlyphForShape(StandardCursorShape shape)
 {
     switch (shape)
     {
-    case StandardCursorShape::Arrow: return XC_left_ptr;
-    case StandardCursorShape::IBeam: return XC_xterm;
-    case StandardCursorShape::Crosshair: return XC_crosshair;
-    case StandardCursorShape::Hand: return XC_hand2;
-    case StandardCursorShape::HResize: return XC_sb_h_double_arrow;
-    case StandardCursorShape::VResize: return XC_sb_v_double_arrow;
-    default: return XC_left_ptr;
+        case StandardCursorShape::Arrow:
+            return XC_left_ptr;
+        case StandardCursorShape::IBeam:
+            return XC_xterm;
+        case StandardCursorShape::Crosshair:
+            return XC_crosshair;
+        case StandardCursorShape::Hand:
+            return XC_hand2;
+        case StandardCursorShape::HResize:
+            return XC_sb_h_double_arrow;
+        case StandardCursorShape::VResize:
+            return XC_sb_v_double_arrow;
+        case StandardCursorShape::Copy:
+            return XC_hand2;
+        case StandardCursorShape::Link:
+            return XC_hand2;
+        case StandardCursorShape::NotAllowed:
+            return XC_X_cursor;
+        default:
+            return XC_left_ptr;
     }
 }
 } // namespace
@@ -34,13 +47,26 @@ StandardCursorShape StandardShapeFromIndex(uint32_t shapeIndex)
 {
     switch (shapeIndex)
     {
-    case 0u: return StandardCursorShape::Arrow;
-    case 1u: return StandardCursorShape::IBeam;
-    case 2u: return StandardCursorShape::Crosshair;
-    case 3u: return StandardCursorShape::Hand;
-    case 4u: return StandardCursorShape::HResize;
-    case 5u: return StandardCursorShape::VResize;
-    default: return StandardCursorShape::Arrow;
+        case 0u:
+            return StandardCursorShape::Arrow;
+        case 1u:
+            return StandardCursorShape::IBeam;
+        case 2u:
+            return StandardCursorShape::Crosshair;
+        case 3u:
+            return StandardCursorShape::Hand;
+        case 4u:
+            return StandardCursorShape::HResize;
+        case 5u:
+            return StandardCursorShape::VResize;
+        case 6u:
+            return StandardCursorShape::Copy;
+        case 7u:
+            return StandardCursorShape::Link;
+        case 8u:
+            return StandardCursorShape::NotAllowed;
+        default:
+            return StandardCursorShape::Arrow;
     }
 }
 

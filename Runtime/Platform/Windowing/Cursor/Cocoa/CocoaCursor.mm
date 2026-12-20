@@ -27,13 +27,26 @@ StandardCursorShape StandardShapeFromIndex(uint32_t shapeIndex)
 {
     switch (shapeIndex)
     {
-    case 0u: return StandardCursorShape::Arrow;
-    case 1u: return StandardCursorShape::IBeam;
-    case 2u: return StandardCursorShape::Crosshair;
-    case 3u: return StandardCursorShape::Hand;
-    case 4u: return StandardCursorShape::HResize;
-    case 5u: return StandardCursorShape::VResize;
-    default: return StandardCursorShape::Arrow;
+        case 0u:
+            return StandardCursorShape::Arrow;
+        case 1u:
+            return StandardCursorShape::IBeam;
+        case 2u:
+            return StandardCursorShape::Crosshair;
+        case 3u:
+            return StandardCursorShape::Hand;
+        case 4u:
+            return StandardCursorShape::HResize;
+        case 5u:
+            return StandardCursorShape::VResize;
+        case 6u:
+            return StandardCursorShape::Copy;
+        case 7u:
+            return StandardCursorShape::Link;
+        case 8u:
+            return StandardCursorShape::NotAllowed;
+        default:
+            return StandardCursorShape::Arrow;
     }
 }
 
@@ -42,13 +55,36 @@ CursorHandle LoadSystemCursor(StandardCursorShape shape)
     NSCursor* cursor = nil;
     switch (shape)
     {
-    case StandardCursorShape::Arrow: cursor = [NSCursor arrowCursor]; break;
-    case StandardCursorShape::IBeam: cursor = [NSCursor IBeamCursor]; break;
-    case StandardCursorShape::Crosshair: cursor = [NSCursor crosshairCursor]; break;
-    case StandardCursorShape::Hand: cursor = [NSCursor pointingHandCursor]; break;
-    case StandardCursorShape::HResize: cursor = [NSCursor resizeLeftRightCursor]; break;
-    case StandardCursorShape::VResize: cursor = [NSCursor resizeUpDownCursor]; break;
-    default: cursor = [NSCursor arrowCursor]; break;
+        case StandardCursorShape::Arrow:
+            cursor = [NSCursor arrowCursor];
+            break;
+        case StandardCursorShape::IBeam:
+            cursor = [NSCursor IBeamCursor];
+            break;
+        case StandardCursorShape::Crosshair:
+            cursor = [NSCursor crosshairCursor];
+            break;
+        case StandardCursorShape::Hand:
+            cursor = [NSCursor pointingHandCursor];
+            break;
+        case StandardCursorShape::HResize:
+            cursor = [NSCursor resizeLeftRightCursor];
+            break;
+        case StandardCursorShape::VResize:
+            cursor = [NSCursor resizeUpDownCursor];
+            break;
+        case StandardCursorShape::Copy:
+            cursor = [NSCursor dragCopyCursor];
+            break;
+        case StandardCursorShape::Link:
+            cursor = [NSCursor dragLinkCursor];
+            break;
+        case StandardCursorShape::NotAllowed:
+            cursor = [NSCursor operationNotAllowedCursor];
+            break;
+        default:
+            cursor = [NSCursor arrowCursor];
+            break;
     }
 
     CursorHandle handle{};

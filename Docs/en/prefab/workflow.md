@@ -22,7 +22,8 @@ Prerequisites: edit mode, a scene already saved under the project's `Assets/`, a
 
 1. Arrange the hierarchy and name its root, for example `Crate`.
 2. Create and open `Assets/Prefabs` with `Create > Folder` in the Asset Browser.
-3. Drag the root from the Hierarchy into that directory. The editor creates `Crate.prefab`, appending a number on collisions, and connects the original objects as an instance.
+3. Drag the root from the Hierarchy into an empty area of the Asset Browser's current file grid to save it in the current folder, or onto a folder row or card to choose another folder.
+   The editor creates `Crate.prefab`, appending a number on collisions, and connects the original objects as an instance.
 4. Wait for import, then drag `Crate.prefab` onto empty space in the Hierarchy for a second instance, or onto an object row for a child instance.
 5. Save the scene. Both instances should appear and retain their Prefab references after reopening the scene.
 
@@ -33,6 +34,8 @@ Model import also generates read-only Prefab sub-assets. They can be instantiate
 ## Drag Placement Behavior
 
 Dragging a Prefab from the Asset Browser into the scene or Hierarchy places it as follows:
+
+- **Cursor feedback**: A placement cursor means the current drop target accepts the drag; the not-allowed cursor means it does not.
 
 - **Scene View**: the object follows the pointer as a preview while dragging. On release, the drop point tries collider surfaces first, then the grid plane, and falls back to a field-of-view-scaled distance. In Center pivot mode the object rests on the surface by its geometry; holding Alt adds the Prefab root's local offset; 2D mode keeps the Prefab's Z depth.
 - **Hierarchy**: dropping on the middle of a row creates a child; dropping in the top/bottom edge band (4px) inserts between siblings; dropping on a scene header or empty space creates a root object. While searching, only the row middle accepts drops. Hovering a collapsed row for about 0.7 seconds auto-expands it, and cancelling or leaving the panel restores the pre-drag expansion state.

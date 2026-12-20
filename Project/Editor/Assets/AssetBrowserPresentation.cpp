@@ -3209,8 +3209,7 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     const AssetBrowserItem& item,
     const AssetDatabasePublishedState* database)
 {
-    if (item.kind == AssetBrowserItemKind::Folder ||
-        item.dragResourcePath.empty())
+    if (item.kind == AssetBrowserItemKind::Folder || item.dragResourcePath.empty())
     {
         return std::nullopt;
     }
@@ -3221,11 +3220,21 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     // Keep the stricter AssetId requirement for every other source/generated
     // asset so a path-only payload cannot accidentally represent an imported
     // sub-asset or a resource that needs database identity.
-    const bool isUiDocumentSource =
-        item.kind == AssetBrowserItemKind::SourceAsset &&
-        NLS::Core::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::AssetType::VisualTreeAsset;
-    if (!item.assetId.IsValid() && !isUiDocumentSource)
+    auto assetId = item.assetId;
+    // A Prefab can appear before its import record is published while its .meta
+    // still supplies a stable drag identity.
+    if (!assetId.IsValid() && item.kind == AssetBrowserItemKind::SourceAsset && item.type == AssetBrowserItemType::Prefab && !item.absolutePath.empty())
+    {
+        if (const auto meta = NLS::Core::AssetMeta::Load(
+                NLS::Core::GetAssetMetaPath(item.absolutePath));
+            meta.has_value() && meta->id.IsValid())
+        {
+            assetId = meta->id;
+        }
+    }
+
+    const bool isUiDocumentSource = item.kind == AssetBrowserItemKind::SourceAsset && NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::VisualTreeAsset;
+    if (!assetId.IsValid() && !isUiDocumentSource)
         return std::nullopt;
 
     if (database != nullptr && item.kind == AssetBrowserItemKind::GeneratedSubAsset && !NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(*database, item.dragResourcePath))
@@ -3237,12 +3246,8 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     auto artifactType = item.artifactType;
     if (item.kind == AssetBrowserItemKind::SourceAsset)
     {
-        const bool isUiDocument =
-            NLS::Core::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::AssetType::VisualTreeAsset;
-        const bool isFont =
-            NLS::Core::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::AssetType::Font;
+        const bool isUiDocument = NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::VisualTreeAsset;
+        const bool isFont = NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::Font;
         if (subAssetKey.empty())
         {
             const auto stem = std::filesystem::path(item.dragResourcePath).stem().generic_string();
@@ -3255,22 +3260,16 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
         }
         if (artifactType == NLS::Core::ArtifactType::Unknown)
         {
-            artifactType = isUiDocument
-                ? NLS::Core::ArtifactType::VisualTreeAsset
-                : (isFont
-                    ? NLS::Core::ArtifactType::Font
-                    : DefaultDragArtifactTypeForSourceAssetType(item.type));
+            artifactType = isUiDocument ? NLS::Core::ArtifactType::VisualTreeAsset : (isFont ? NLS::Core::ArtifactType::Font : DefaultDragArtifactTypeForSourceAssetType(item.type));
         }
     }
     const bool scriptAsset = IsScriptAssetPath(item.dragResourcePath);
     if (subAssetKey.empty() || (!scriptAsset && artifactType == NLS::Core::ArtifactType::Unknown))
         return std::nullopt;
-    if (!CanStoreEditorAssetDragPayload(item.dragResourcePath, item.assetId, subAssetKey))
+    if (!CanStoreEditorAssetDragPayload(item.dragResourcePath, assetId, subAssetKey))
         return std::nullopt;
 
-    const bool generatedModelPrefab =
-        item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
-        artifactType == NLS::Core::ArtifactType::Prefab;
+    const bool generatedModelPrefab = item.kind == AssetBrowserItemKind::GeneratedSubAsset && artifactType == NLS::Core::ArtifactType::Prefab;
     // "Imported" means a published artifact exists for this path, not that the source asset
     // carries a sub-asset key: a .prefab source has none, yet its artifact is what the drop needs.
     // Reading only the source key sent every source Prefab down the pending-import branch, so
@@ -3278,12 +3277,10 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     // The artifact type alone cannot answer this: the fallback below derives it from the file
     // extension, so an unimported .prefab would still look ready. The database's artifact path is
     // the actual evidence that an import has published something.
-    const bool imported = item.kind == AssetBrowserItemKind::GeneratedSubAsset ||
-        !item.subAssetKey.empty() ||
-        !item.artifactPath.empty();
+    const bool imported = item.kind == AssetBrowserItemKind::GeneratedSubAsset || !item.subAssetKey.empty() || !item.artifactPath.empty();
     return MakeEditorAssetDragPayload(
         item.dragResourcePath,
-        item.assetId,
+        assetId,
         subAssetKey,
         artifactType,
         generatedModelPrefab,
@@ -3296,23 +3293,17 @@ bool ShouldUseEditorAssetDragPayload(const AssetBrowserItem& item)
     if (item.kind != AssetBrowserItemKind::SourceAsset)
         return false;
 
-    if (item.type == AssetBrowserItemType::Model ||
-        item.type == AssetBrowserItemType::Prefab ||
-        item.type == AssetBrowserItemType::Material ||
-        item.type == AssetBrowserItemType::Texture ||
-        item.type == AssetBrowserItemType::Shader)
+    if (item.type == AssetBrowserItemType::Model || item.type == AssetBrowserItemType::Prefab || item.type == AssetBrowserItemType::Material || item.type == AssetBrowserItemType::Texture || item.type == AssetBrowserItemType::Shader)
     {
         return true;
     }
 
-    if (item.type == AssetBrowserItemType::Script &&
-        IsScriptAssetPath(item.dragResourcePath))
+    if (item.type == AssetBrowserItemType::Script && IsScriptAssetPath(item.dragResourcePath))
     {
         return true;
     }
 
-    return NLS::Core::InferAssetType(item.dragResourcePath) ==
-        NLS::Core::AssetType::VisualTreeAsset;
+    return NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::VisualTreeAsset;
 }
 
 void SetObjectReferencePickerAssetRoots(std::vector<EditorAssetRoot> roots)

@@ -415,49 +415,46 @@ void NLS::Context::Device::BindErrorCallback()
 void NLS::Context::Device::CreateCursors()
 {
 #ifdef _WIN32
-	// Standard shapes use shared Win32 cursors; custom Scene View cursors load catalog icons below.
-	m_cursors[Cursor::ECursorShape::ARROW] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::ARROW);
-	m_cursors[Cursor::ECursorShape::IBEAM] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::IBEAM);
-	m_cursors[Cursor::ECursorShape::CROSSHAIR] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::CROSSHAIR);
-	m_cursors[Cursor::ECursorShape::HAND] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::HAND);
-	m_cursors[Cursor::ECursorShape::HRESIZE] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::HRESIZE);
-	m_cursors[Cursor::ECursorShape::VRESIZE] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::VRESIZE);
+    // Standard shapes use shared Win32 cursors; custom Scene View cursors load catalog icons below.
+    m_cursors[Cursor::ECursorShape::ARROW] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::ARROW);
+    m_cursors[Cursor::ECursorShape::IBEAM] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::IBEAM);
+    m_cursors[Cursor::ECursorShape::CROSSHAIR] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::CROSSHAIR);
+    m_cursors[Cursor::ECursorShape::HAND] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::HAND);
+    m_cursors[Cursor::ECursorShape::HRESIZE] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::HRESIZE);
+    m_cursors[Cursor::ECursorShape::VRESIZE] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::VRESIZE);
+    m_cursors[Cursor::ECursorShape::COPY] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::COPY);
+    m_cursors[Cursor::ECursorShape::LINK] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::LINK);
+    m_cursors[Cursor::ECursorShape::NOT_ALLOWED] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::NOT_ALLOWED);
 #elif defined(__linux__)
-	// Standard shapes come from X's cursor font. Custom Scene View cursors load catalog icons below.
-	m_cursors[Cursor::ECursorShape::ARROW] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Arrow);
-	m_cursors[Cursor::ECursorShape::IBEAM] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::IBeam);
-	m_cursors[Cursor::ECursorShape::CROSSHAIR] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Crosshair);
-	m_cursors[Cursor::ECursorShape::HAND] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Hand);
-	m_cursors[Cursor::ECursorShape::HRESIZE] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::HResize);
-	m_cursors[Cursor::ECursorShape::VRESIZE] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::VResize);
+    // Standard shapes come from X's cursor font. Custom Scene View cursors load catalog icons below.
+    m_cursors[Cursor::ECursorShape::ARROW] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Arrow);
+    m_cursors[Cursor::ECursorShape::IBEAM] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::IBeam);
+    m_cursors[Cursor::ECursorShape::CROSSHAIR] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Crosshair);
+    m_cursors[Cursor::ECursorShape::HAND] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Hand);
+    m_cursors[Cursor::ECursorShape::HRESIZE] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::HResize);
+    m_cursors[Cursor::ECursorShape::VRESIZE] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::VResize);
+    m_cursors[Cursor::ECursorShape::COPY] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Copy);
+    m_cursors[Cursor::ECursorShape::LINK] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Link);
+    m_cursors[Cursor::ECursorShape::NOT_ALLOWED] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::NotAllowed);
 #elif defined(__APPLE__)
-	// Standard shapes come from AppKit. Custom Scene View cursors load catalog icons below.
-	m_cursors[Cursor::ECursorShape::ARROW] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Arrow);
-	m_cursors[Cursor::ECursorShape::IBEAM] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::IBeam);
-	m_cursors[Cursor::ECursorShape::CROSSHAIR] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Crosshair);
-	m_cursors[Cursor::ECursorShape::HAND] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Hand);
-	m_cursors[Cursor::ECursorShape::HRESIZE] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::HResize);
-	m_cursors[Cursor::ECursorShape::VRESIZE] =
-		NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::VResize);
+    // Standard shapes come from AppKit. Custom Scene View cursors load catalog icons below.
+    m_cursors[Cursor::ECursorShape::ARROW] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Arrow);
+    m_cursors[Cursor::ECursorShape::IBEAM] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::IBeam);
+    m_cursors[Cursor::ECursorShape::CROSSHAIR] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Crosshair);
+    m_cursors[Cursor::ECursorShape::HAND] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Hand);
+    m_cursors[Cursor::ECursorShape::HRESIZE] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::HResize);
+    m_cursors[Cursor::ECursorShape::VRESIZE] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::VResize);
+    m_cursors[Cursor::ECursorShape::COPY] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Copy);
+    m_cursors[Cursor::ECursorShape::LINK] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Link);
+    m_cursors[Cursor::ECursorShape::NOT_ALLOWED] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::NotAllowed);
 #endif
 
-	for (const auto& asset : kEditorCursorAssets)
-	{
-		auto pixels = LoadEditorCursorPixels(asset);
-		if (!pixels.empty())
-			m_cursors[asset.shape] = NLS::Platform::CreateImageCursor(pixels.data(), 32u, 32u, 16, 16);
-	}
+    for (const auto& asset : kEditorCursorAssets)
+    {
+        auto pixels = LoadEditorCursorPixels(asset);
+        if (!pixels.empty())
+            m_cursors[asset.shape] = NLS::Platform::CreateImageCursor(pixels.data(), 32u, 32u, 16, 16);
+    }
 }
 
 void NLS::Context::Device::DestroyCursors()

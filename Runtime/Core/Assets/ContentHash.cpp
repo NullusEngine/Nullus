@@ -1,6 +1,7 @@
 #include "ContentHash.h"
 #include "ArtifactManifest.h"
 #include "PluginAssetPath.h"
+#include "Filesystem/FileSystemQuery.h"
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -26,7 +27,7 @@ std::string HashContentDirectory(const std::filesystem::path& root, uint32_t max
     uint64_t total = 0; uint32_t count = 0;
     for (auto it = std::filesystem::recursive_directory_iterator(root); it != std::filesystem::recursive_directory_iterator(); ++it)
     {
-        if (PluginAssetCollisionKey(it->path().filename().generic_string()) == ".git")
+        if (PluginAssetCollisionKey(FilesystemQuery::ToUtf8Path(it->path().filename())) == ".git")
         {
             if (!ignoreVcsMetadata) throw std::runtime_error("package cache contains untracked Git metadata");
             if (it->is_directory()) it.disable_recursion_pending(); continue;

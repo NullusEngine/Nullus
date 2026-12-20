@@ -243,5 +243,12 @@ int main(int argc, char** argv)
 
     ::testing::InitGoogleTest(&argc, argv);
     ::testing::UnitTest::GetInstance()->listeners().Append(new TestSchedulerListener());
-    return RUN_ALL_TESTS();
+    const int testResult = RUN_ALL_TESTS();
+
+    // Worker threads must not outlive main: static destruction runs afterwards, and a pool thread
+    // that wakes up then locks a mutex that has already been destroyed, which libc++ reports as
+    // "mutex lock failed: Invalid argument". Shutting the shared graph down here is idempotent.
+    if (NLS::Base::IsGlobalTaskGraphStarted())
+        NLS::Base::ShutdownGlobalTaskGraph();
+    return testResult;
 }

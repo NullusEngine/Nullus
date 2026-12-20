@@ -736,7 +736,9 @@ TEST_F(HierarchyPanelTests, DismissingSharedPopupClearsTheSourceRowWithoutReopen
     Editor::MenuBar popup;
     std::function<void()> dismiss;
     popup.SetPopupPresenter([&](Editor::MenuBar&, Maths::Rect, std::function<void()> close)
-                            { dismiss = std::move(close); });
+                            {
+        dismiss = std::move(close);
+        return true; });
     Repaint();
     const auto point = Centre(Identity(object));
     ASSERT_TRUE(Pointer(UI::UIEventType::ContextMenu, point));

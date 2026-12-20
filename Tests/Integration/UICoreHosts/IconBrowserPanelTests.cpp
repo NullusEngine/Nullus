@@ -696,7 +696,9 @@ TEST(EditorMenuBarTests, WindowKeepsItsSurfaceAndRestoresPanelHoverAfterOpeningL
     auto& menu = manager.GetPanelAs<MenuBar>("Editor Menu");
     Maths::Rect presented;
     bar.SetPopupPresenter([&](MenuBar&, Maths::Rect rect, std::function<void()>)
-                          { presented = rect; });
+                          {
+        presented = rect;
+        return true; });
     const auto click = [](UI::Panel& target, Maths::Vector2 point)
     {
         UI::UIInputEvent event;
@@ -818,7 +820,8 @@ TEST(EditorMenuBarTests, FileCarriesBuildAndWindowCarriesLayout)
     manager.SetSurfaceSize({1280.0f, 720.0f});
     EditorTopBar bar(manager);
     auto& menu = manager.GetPanelAs<MenuBar>("Editor Menu");
-    bar.SetPopupPresenter([](MenuBar&, Maths::Rect, std::function<void()>) {});
+    bar.SetPopupPresenter([](MenuBar&, Maths::Rect, std::function<void()>)
+                          { return true; });
     bar.SetRect({0.0f, 0.0f, 1280.0f, 30.0f});
     UI::UIDrawSnapshot toolbar;
     ASSERT_TRUE(bar.RepaintAt(1280.0f, 30.0f, 1u, toolbar));

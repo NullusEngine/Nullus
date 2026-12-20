@@ -1875,8 +1875,9 @@ void Editor::Editor::SetupFloatingWindows()
     {
         topBar->SetPopupPresenter([this](MenuBar& menu, const Maths::Rect rect, std::function<void()> onDismiss)
                                   {
-            if (m_popupWindows != nullptr)
-                (void)m_popupWindows->Show(menu, rect, std::move(onDismiss)); });
+            if (m_popupWindows == nullptr)
+                return false;
+            return m_popupWindows->Show(menu, rect, std::move(onDismiss)); });
     }
     host.SetNativeWindowPanelPredicate([this](const UI::Panel& panel)
                                        { return m_floatingWindows != nullptr && m_floatingWindows->IsOpen(panel); });

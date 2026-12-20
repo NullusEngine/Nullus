@@ -3294,6 +3294,9 @@ void Hierarchy::SyncContextMenu(MenuBar& popup, const Maths::Vector2 surface, co
         // Focus moves to the popup while its actions still need the original row.
         m_contextMenuHosted = true;
         popup.ShowContextMenu(m_contextMenuControl);
+        // A refused native window leaves the menu painted by the docked panel instead.
+        if (!popup.IsHostedNatively())
+            m_contextMenuHosted = false;
     }
 }
 

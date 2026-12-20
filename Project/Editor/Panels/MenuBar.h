@@ -46,7 +46,12 @@ public:
      * @return True while a panel menu is open.
      */
     [[nodiscard]] bool IsContextMenu() const { return IsOpened() && m_contextMenu != nullptr; }
-    using PopupPresenter = std::function<void(MenuBar&, Maths::Rect, std::function<void()>)>;
+    /**
+     * @brief Reports whether the visible menu surface belongs to the native popup host.
+     * @return False when the host refused the window and the docked panel paints the menu.
+     */
+    [[nodiscard]] bool IsHostedNatively() const { return m_hostedNatively; }
+    using PopupPresenter = std::function<bool(MenuBar&, Maths::Rect, std::function<void()>)>;
     void SetPopupPresenter(PopupPresenter presenter) { m_popupPresenter = std::move(presenter); }
     void DrainActions();
     /**
@@ -75,6 +80,9 @@ private:
     std::shared_ptr<UI::GenericMenu> m_contextMenu;
     std::function<void()> m_pendingAction;
     bool m_closeAfterInput = false;
+    // True when the native popup host owns the visible menu surface; the docked panel only
+    // paints the menu itself when hosting failed.
+    bool m_hostedNatively = false;
     PopupPresenter m_popupPresenter;
 };
 }

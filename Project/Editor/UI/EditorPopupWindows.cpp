@@ -245,11 +245,22 @@ void EditorPopupWindows::UpdateWindow(Entry& entry)
 bool EditorPopupWindows::Show(NLS::UI::Panel& panel, const NLS::Maths::Rect hostRect,
     std::function<void()> onDismiss)
 {
+    ++m_syncSerial;
+    // A refused window is not retried every frame: the editor would recreate a doomed HWND and
+    // DXGI swapchain on each sync. The docked panel keeps painting the menu meanwhile.
+    for (auto& refused : m_refusedPanels)
+    {
+        if (refused.panel == &panel && m_syncSerial < refused.retryAfterSync)
+            return false;
+    }
     Entry* entry = Find(panel);
     if (entry == nullptr)
         entry = Ensure(panel, hostRect);
     if (entry == nullptr)
+    {
+        RecordRefusedPanel(panel);
         return false;
+    }
     entry->hostRect = hostRect;
     entry->onDismiss = std::move(onDismiss);
     entry->open = true;
@@ -260,6 +271,20 @@ bool EditorPopupWindows::Show(NLS::UI::Panel& panel, const NLS::Maths::Rect host
     entry->lastInputSequence = m_inputSystem.GetEventPumpSequence();
     UpdateWindow(*entry);
     return true;
+}
+
+void EditorPopupWindows::RecordRefusedPanel(NLS::UI::Panel& panel)
+{
+    const auto retryAfter = m_syncSerial + kRefusedPanelRetrySyncs;
+    for (auto& refused : m_refusedPanels)
+    {
+        if (refused.panel == &panel)
+        {
+            refused.retryAfterSync = retryAfter;
+            return;
+        }
+    }
+    m_refusedPanels.push_back({&panel, retryAfter});
 }
 
 void EditorPopupWindows::Destroy(Entry& entry)
@@ -552,7 +577,11 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
 
 bool EditorPopupWindows::IsPopupPanel(const NLS::UI::Panel& panel) const
 {
-    return Find(panel) != nullptr;
+    // Only a panel with a live native window is excluded from docked drawing. An entry whose
+    // window or swapchain creation failed has nothing on screen, so the panel must keep painting
+    // itself or the menu appears frozen.
+    const auto* entry = Find(panel);
+    return entry != nullptr && entry->window != nullptr;
 }
 
 bool EditorPopupWindows::IsShowing() const

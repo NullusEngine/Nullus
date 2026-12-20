@@ -107,6 +107,7 @@ private:
     [[nodiscard]] Entry* Find(const NLS::UI::Panel& panel);
     [[nodiscard]] const Entry* Find(const NLS::UI::Panel& panel) const;
     Entry* Ensure(NLS::UI::Panel& panel, NLS::Maths::Rect hostRect);
+    void RecordRefusedPanel(NLS::UI::Panel& panel);
     void Destroy(Entry& entry);
     void Dismiss(Entry& entry);
     void UpdateWindow(Entry& entry);
@@ -121,5 +122,16 @@ private:
     // Windows and swapchains are not destroyed with the popup; this bounds how many idle ones are
     // kept so a long session cannot accumulate an OS window per panel that ever opened a menu.
     std::size_t m_idleWindowBudget = 2u;
+    // A panel whose popup window or swapchain was refused is not retried every frame: the editor
+    // would otherwise recreate a doomed HWND each sync and flood the log. The menu is drawn by the
+    // docked panel until this many syncs have passed.
+    struct RefusedPanel
+    {
+        const NLS::UI::Panel* panel = nullptr;
+        uint64_t retryAfterSync = 0u;
+    };
+    std::vector<RefusedPanel> m_refusedPanels;
+    uint64_t m_syncSerial = 0u;
+    static constexpr uint64_t kRefusedPanelRetrySyncs = 120u;
 };
 } // namespace NLS::Editor

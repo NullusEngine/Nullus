@@ -4803,6 +4803,10 @@ void AssetBrowser::SyncContextMenu(MenuBar& popup, const Maths::Vector2 surface,
     {
         m_contextMenuHosted = true;
         popup.ShowContextMenu(m_contextMenuControl);
+        // The popup host may refuse its native window; MenuBar then keeps drawing the menu in
+        // its docked panel, so the browser must not treat the menu as externally hosted.
+        if (!popup.IsHostedNatively())
+            m_contextMenuHosted = false;
     }
 }
 

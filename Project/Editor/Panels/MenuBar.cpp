@@ -4,6 +4,7 @@
 
 #include <UI/Controls/GenericMenuElement.h>
 #include <UI/Core/IdentityScope.h>
+#include <Debug/Logger.h>
 
 #include <algorithm>
 #include <utility>
@@ -164,6 +165,22 @@ void MenuBar::OpenMenu()
 {
     MarkContentDirty();
     UpdatePopupBounds(true);
+    // A native popup host that refuses the window must not leave the menu logically open with
+    // nothing on screen to paint it: the panel would then never retry, and the menu would look
+    // frozen. Fall back to drawing the menu inside the docked panel instead.
+    bool presented = true;
+    if (m_popupPresenter)
+    {
+        presented = m_popupPresenter(*this, GetRect(), [this]
+        {
+            SetOpened(false);
+            if (m_windowRoot != nullptr)
+                m_windowRoot->DismissPopup("editor-menu");
+        });
+        if (!presented)
+            NLS_LOG_WARNING("MenuBar: native popup host refused the window; drawing the menu in the docked panel.");
+    }
+    m_hostedNatively = presented;
     Open();
     Focus();
     // Keyboard navigation needs a content target, not only the panel. The menu element takes it so
@@ -171,15 +188,6 @@ void MenuBar::OpenMenu()
     {
         UI::IdentityScopeGuard identity(GetContentIdentity());
         RequestContentFocus(UI::IdentityScope::CombineName("menu-list"));
-    }
-    if (m_popupPresenter)
-    {
-        m_popupPresenter(*this, GetRect(), [this]
-        {
-            SetOpened(false);
-            if (m_windowRoot != nullptr)
-                m_windowRoot->DismissPopup("editor-menu");
-        });
     }
 }
 

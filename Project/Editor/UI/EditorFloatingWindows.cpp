@@ -10,6 +10,7 @@
 #include "UI/Panels/PanelView.h"
 #include "UI/Events/InputEventQueue.h"
 #include "UI/Events/UITextInput.h"
+#include "UI/Text/UIImeBridge.h"
 
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverAccess.h"
@@ -431,6 +432,8 @@ void EditorFloatingWindows::RenderFrames(NLS::Render::Driver& driver, const uint
             frame.viewportWidth = static_cast<uint32_t>(logicalSize.x);
             frame.viewportHeight = static_cast<uint32_t>(logicalSize.y);
             const bool built = entry.dock->BuildFrame(frame, frameId);
+            if (m_inputBackend)
+                UI::UIImeBridge(*m_inputBackend, *entry.window, m_clientPerPoint).Sync(*entry.dock);
             // The dock tree builds in host-window coordinates so its drop previews and pane rects
             // stay consistent; the native swapchain starts at the window's own client origin.
             for (auto& vertex : frame.vertices)
@@ -471,6 +474,8 @@ void EditorFloatingWindows::RenderFrames(NLS::Render::Driver& driver, const uint
         if (entry.window->GetTitle() != title)
             entry.window->SetTitle(title);
         entry.presenter->RenderPanelWithChrome(driver, *entry.panel, title, logicalSize, framebuffer, frameId, kFloatingChromeHeight, entry.menuOpen, entry.menuPosition, entry.menuHover, entry.maximized);
+        if (m_inputBackend)
+            UI::UIImeBridge(*m_inputBackend, *entry.window, m_clientPerPoint).Sync(*entry.panel, {0.0f, kFloatingChromeHeight});
         Render::DriverUIAccess::PresentSwapchain(driver);
         (void)driver.ActivateSecondaryPlatformSwapchain(nullptr);
         entry.nextPresent = std::chrono::steady_clock::now() + kPresentInterval;

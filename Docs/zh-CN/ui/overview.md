@@ -209,7 +209,7 @@ Button { background-color: var(--accent, #808080); }
 
 `UITextInput` 按焦点窗口分发预编辑、取消和上屏事件，顺序与按键和指针事件一致。搜索等业务逻辑监听 `ValueChanged`，只在文本值实际改变时响应。平台的 `GetCommittedText()` 不包含拼音预览。
 
-Windows 宿主通过 `SetTextInputRect` 注册当前聚焦光标左上角的屏幕像素坐标和行高。平台后端把矩形转换为客户区坐标来定位组合与候选窗口，并在 `IMR_QUERYCHARPOSITION` 中返回屏幕坐标。组合输入开始前就应注册光标，窗口移动或布局变化后更新。
+Launcher 和 Editor 在面板绘制后调用 `UIImeBridge::Sync`。它读取当前窗口中焦点文本框的光标，计入面板偏移和 DPI 缩放，再通过 `SetTextInputRect` 登记光标左上角的屏幕像素坐标和行高。在 Windows 上，候选窗随光标定位，停靠面板和浮动窗口使用各自的客户区。光标闪烁时定位保持稳定，焦点离开输入框后清除定位。
 
 ## 动画
 

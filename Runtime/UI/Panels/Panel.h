@@ -164,6 +164,11 @@ public:
 
     [[nodiscard]] bool IsHovered() const { return m_hovered; }
     [[nodiscard]] bool WantsTextInput() const;
+    /**
+     * @brief Returns the caret of the focused text field on this surface.
+     * @return Logical panel coordinates, empty when there is no editing field.
+     */
+    [[nodiscard]] Maths::Rect GetTextInputRect() const;
     [[nodiscard]] UIElement* GetHoveredElement() const;
     [[nodiscard]] bool HasPointerCapture() const;
     [[nodiscard]] bool HasPointerCapture(uint32_t pointerId) const;

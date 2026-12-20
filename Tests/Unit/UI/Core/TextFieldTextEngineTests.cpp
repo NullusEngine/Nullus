@@ -1,5 +1,4 @@
 #include "UI/Controls/TextField.h"
-#include "UI/Text/UIImeBridge.h"
 #include "UI/Text/UITextHandle.h"
 #include "UI/Events/UIInputRouter.h"
 #include "UI/Events/UITextInput.h"
@@ -88,27 +87,6 @@ TEST(TextFieldTextEngineTests, FocusLossClearsPreeditWithoutCommittingIt)
     EXPECT_EQ(field.GetEditBuffer(), "ab");
 }
 
-TEST(TextFieldTextEngineTests, CompositionDrivesTheImePlacementBridge)
-{
-    int placements = 0;
-    int hides = 0;
-    UIFunctionalImeBridge bridge(
-        [&placements](const NLS::Maths::Rect&) { ++placements; },
-        [&hides] { ++hides; });
-    UIImeBridgeSystem::Set(&bridge);
-
-    TextField field("field");
-    TextFieldOptions options;
-    field.Synchronize("ab", options);
-    field.BeginEdit(false);
-    field.SetCaretFromPointer(1u, false);
-    field.SetPendingComposition(std::string("\xE4\xB8\xAD"));
-    EXPECT_GE(placements, 1);
-    field.ClearPendingComposition();
-    EXPECT_GE(hides, 1);
-    UIImeBridgeSystem::Set(nullptr);
-}
-
 TEST(TextFieldTextEngineTests, ChineseCommitLeavesCaretAtTheEnd)
 {
     TextField field("field");
@@ -158,6 +136,25 @@ struct InteractiveField
         EXPECT_TRUE(router.Dispatch(event));
     }
 };
+
+TEST(TextFieldInteractionTests, EachSurfaceKeepsItsOwnCaretWhileAnotherFieldPaints)
+{
+    InteractiveField first("");
+    InteractiveField second("other");
+    UIDrawSnapshot snapshot;
+    first.field.BuildDrawSnapshot(snapshot);
+    const auto initial = first.field.GetCaretRect();
+    ASSERT_GT(initial.height, 0.0f);
+    first.field.SetPendingComposition("ni");
+    first.field.BuildDrawSnapshot(snapshot);
+    const auto preview = first.field.GetCaretRect();
+    EXPECT_GT(preview.x, initial.x);
+    second.field.BuildDrawSnapshot(snapshot);
+    EXPECT_EQ(first.field.GetCaretRect().x, preview.x);
+    first.router.ClearFocus();
+    EXPECT_EQ(first.field.GetCaretRect().height, 0.0f);
+    EXPECT_GT(second.field.GetCaretRect().height, 0.0f);
+}
 
 TEST(TextFieldInteractionTests, BothArrowsWalkOneUtf8CharacterPerPress)
 {

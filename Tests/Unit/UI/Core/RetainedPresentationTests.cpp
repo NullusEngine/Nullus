@@ -61,13 +61,13 @@ TEST(RetainedPresentationTests, CaretMovesChangeTheSignatureBeforeAnyBlink)
             { 240.0f, 28.0f }, id);
     };
     const auto before = frame(1u);
-    const float originalX = TextField::GetFocusedCaretClientRect().x;
+    const float originalX = field.GetCaretRect().x;
     const auto unchanged = frame(2u);
     EXPECT_EQ(before->contentSignature, unchanged->contentSignature);
     // The caret sits at the end of the value; a left arrow moves it one character back.
     ASSERT_TRUE(input.DispatchKey(UIEventType::KeyDown, 37u));
     const auto after = frame(3u);
-    EXPECT_LT(TextField::GetFocusedCaretClientRect().x, originalX);
+    EXPECT_LT(field.GetCaretRect().x, originalX);
     ASSERT_EQ(before->drawLists.size(), 1u);
     ASSERT_EQ(after->drawLists.size(), 1u);
     EXPECT_EQ(before->drawLists[0].commands.size(), after->drawLists[0].commands.size());

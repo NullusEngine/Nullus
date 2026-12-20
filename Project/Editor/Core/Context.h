@@ -4,8 +4,6 @@
 #include <Windowing/Inputs/InputManager.h>
 #include <Windowing/Window.h>
 #include "UI/Text/UIClipboard.h"
-#include "UI/Text/UIImeBridge.h"
-#include "Windowing/Inputs/Text/ImeCandidateWindow.h"
 #include "Context/Driver.h"
 #include <memory>
 #include <atomic>
@@ -219,8 +217,6 @@ class Context
     std::unique_ptr<NLS::Context::Device> device;
     std::unique_ptr<NLS::Windowing::Window> window;
     std::unique_ptr<NLS::UI::UIClipboard> uiClipboard;
-    std::unique_ptr<NLS::Platform::ImeCandidateWindow> imeCandidateWindow;
-    std::unique_ptr<NLS::UI::UIImeBridge> uiImeBridge;
     std::unique_ptr<NLS::Windowing::InputManager> inputManager;
     std::unique_ptr<NLS::Render::Driver> driver;
     std::unique_ptr<EditorResources> editorResources;

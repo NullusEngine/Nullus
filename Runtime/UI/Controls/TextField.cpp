@@ -2,7 +2,6 @@
 #include "UI/Controls/ControlGeometry.h"
 #include "UI/Text/UITextMeasure.h"
 #include "UI/Text/UITextHandle.h"
-#include "UI/Text/UIImeBridge.h"
 #include "UI/Text/UIFontAtlas.h"
 #include "UI/Text/UITextUnicode.h"
 
@@ -42,7 +41,7 @@ size_t Utf8CodepointCount(const std::string_view text)
 
 namespace
 {
-// Parallel paint jobs publish geometry for the host cursor and IME.
+// Parallel paint jobs publish hit rectangles for the host cursor.
 // Function-local statics: a TextField that outlives this translation unit's
 // statics still erases itself in its destructor, and a namespace-scope mutex may
 // already be gone by then.
@@ -58,8 +57,6 @@ std::unordered_map<const TextField*, NLS::Maths::Rect>& TextFieldRects()
     return rects;
 }
 
-const TextField* g_focusedCaretField = nullptr;
-NLS::Maths::Rect g_focusedCaretRect{};
 uint64_t g_textFieldRectFrame = 0u;
 } // namespace
 
@@ -86,14 +83,11 @@ TextField::~TextField()
 {
     const std::lock_guard lock(FieldGeometryMutex());
     TextFieldRects().erase(this);
-    if (g_focusedCaretField == this)
-        g_focusedCaretField = nullptr;
 }
 
-NLS::Maths::Rect TextField::GetFocusedCaretClientRect()
+NLS::Maths::Rect TextField::GetCaretRect() const
 {
-    const std::lock_guard lock(FieldGeometryMutex());
-    return g_focusedCaretField != nullptr ? g_focusedCaretRect : NLS::Maths::Rect{};
+    return IsFocused() && m_editing && IsVisibleInHierarchy() && GetStyle().enabled && !m_options.control.readOnly && !m_options.control.disabled ? m_caretRect : NLS::Maths::Rect{};
 }
 
 bool TextField::IsClientPointOverField(const NLS::Maths::Vector2 point)
@@ -394,6 +388,7 @@ NLS::Maths::Vector2 TextField::MeasureContent(const NLS::Maths::Vector2 availabl
 
 void TextField::OnPaint(UiPaintContext& context) const
 {
+    m_caretRect = {};
     if (!context.IsValid())
         return;
 
@@ -417,8 +412,6 @@ void TextField::OnPaint(UiPaintContext& context) const
             TextFieldRects().clear();
         }
         TextFieldRects().insert_or_assign(this, rect);
-        if (g_focusedCaretField == this && (!m_editing || !IsFocused()))
-            g_focusedCaretField = nullptr;
     }
 
     const NLS::Maths::Color border = IsFocused() ? m_focusBorderColor : m_hoverBorderColor;
@@ -528,13 +521,8 @@ void TextField::OnPaint(UiPaintContext& context) const
         rect.x + rect.width - textPadding - kCaretWidth);
     const float caretTop = rect.y + (rect.height - lineHeight) * 0.5f;
 
-    // Report the caret for the IME candidate window even while the caret is in its invisible half; a candidate
-    // window that jumped only when the caret happened to be drawn would flicker.
-    {
-        const std::lock_guard lock(FieldGeometryMutex());
-        g_focusedCaretField = this;
-        g_focusedCaretRect = {left, caretTop, kCaretWidth, lineHeight};
-    }
+    // Keep the candidate anchor stable while the painted caret blinks.
+    m_caretRect = {left, caretTop, kCaretWidth, lineHeight};
 
     // Dear ImGui and native text controls use roughly a one-second cycle: visible for the first half, hidden for
     // the second. Reading a frame counter instead made the rate depend on the host's frame rate, which is why this
@@ -634,6 +622,7 @@ ControlResult TextField::BeginEdit(bool selectAll)
         return result;
 
     m_editing = true;
+    m_caretRect = {};
     m_implicitEditing = false;
     m_valueAtEditStart = m_text;
     const bool preserveSelection = !selectAll && m_editor.GetText() == m_text;
@@ -741,7 +730,7 @@ ControlResult TextField::CommitImeComposition(std::string_view text,
         result.Merge(begun);
     }
 
-    m_composition.clear();
+    ClearPendingComposition();
 
     // Explicit platform ranges are relative to the caret. With no explicit range,
     // normal text input replaces the current selection, including a selected name.
@@ -768,8 +757,6 @@ void TextField::SetPendingComposition(std::string_view composition)
     m_composition.assign(composition);
     Touch();
     MarkPaintDirtyForElement();
-    if (UIImeBridge* bridge = UIImeBridgeSystem::Get())
-        bridge->SetCandidateRect(GetFocusedCaretClientRect());
 }
 
 void TextField::ClearPendingComposition()
@@ -779,8 +766,6 @@ void TextField::ClearPendingComposition()
     m_composition.clear();
     Touch();
     MarkPaintDirtyForElement();
-    if (UIImeBridge* bridge = UIImeBridgeSystem::Get())
-        bridge->Hide();
 }
 
 ControlResult TextField::ReplaceSelectionWith(std::string_view text)

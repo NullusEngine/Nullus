@@ -325,7 +325,7 @@ TEST(TextFieldTests, ThePaintedCaretAndPointerPlacementShareTheTextInset)
     field.MoveCaretToStart(false);
     UIDrawSnapshot snapshot;
     field.BuildDrawSnapshot(snapshot);
-    EXPECT_NEAR(TextField::GetFocusedCaretClientRect().x, 5.0f, 0.01f);
+    EXPECT_NEAR(field.GetCaretRect().x, 5.0f, 0.01f);
 }
 
 // ---- Selection ------------------------------------------------------------

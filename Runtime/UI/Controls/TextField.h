@@ -185,9 +185,11 @@ public:
     // host draws exactly this and does not re-derive masking.
     [[nodiscard]] std::string GetDisplayText() const;
 
-    // The caret of the focused, editing field in client coordinates. The host uses it to place the IME candidate
-    // window; a control that could not report this would force every host to guess where composition starts.
-    [[nodiscard]] static NLS::Maths::Rect GetFocusedCaretClientRect();
+    /**
+     * @brief Reads the caret after painting, including the invisible half of the blink.
+     * @return Panel-local logical rectangle, empty if the field is not editing with focus.
+     */
+    [[nodiscard]] NLS::Maths::Rect GetCaretRect() const;
 
     // True while the pointer is over any painted text field. The host uses it to switch to an I-beam cursor without
     // owning a parallel list of control rectangles.
@@ -412,6 +414,7 @@ private:
     NLS::Maths::Color m_selectionColor { 0.28f, 0.55f, 0.85f, 0.58f };
     uint64_t m_revision = 0u;
     // Paint-local blink state. The revision detects an edit or caret move and restarts the visible half-second.
+    mutable NLS::Maths::Rect m_caretRect{};
     mutable uint64_t m_paintedRevision = 0u;
     mutable std::chrono::steady_clock::time_point m_caretBlinkEpoch{};
     NLS::Maths::Color m_hoverBorderColor{0, 0, 0, 0};

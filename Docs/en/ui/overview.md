@@ -207,7 +207,7 @@ On Windows, click the project search field in Launcher or the search field in th
 
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
-On Windows, hosts register the top-left of the current focused caret in screen pixels plus its line height through `SetTextInputRect`. The platform backend converts this rectangle to client coordinates for composition/candidate placement and returns screen coordinates for `IMR_QUERYCHARPOSITION`. Register the caret before pre-edit starts and refresh it after window moves or layout changes.
+After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.
 
 ## Animation
 

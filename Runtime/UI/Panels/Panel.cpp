@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "UI/Controls/TextField.h"
 #include "UI/Core/IdentityScope.h"
 #include "UI/Core/PanelStylePool.h"
 #include "UI/Core/VisualPanel.h"
@@ -155,6 +156,13 @@ bool Panel::WantsTextInput() const
 {
     const auto* focused = m_surface ? m_surface->input.GetFocusedElement() : nullptr;
     return IsOpened() && IsFocused() && focused && focused->AcceptsTextInput();
+}
+
+Maths::Rect Panel::GetTextInputRect() const
+{
+    const auto* focused = IsOpened() && m_surface ? m_surface->input.GetFocusedElement() : nullptr;
+    const auto* field = dynamic_cast<const TextField*>(focused);
+    return field ? field->GetCaretRect() : Maths::Rect{};
 }
 
 bool Panel::HasPointerCapture() const

@@ -40,6 +40,7 @@
 #include <UI/Rendering/UiDrawDataSnapshot.h>
 #include <UI/Text/TextLayoutEngine.h>
 #include <UI/Text/UIFontAtlas.h>
+#include <UI/Text/UIImeBridge.h>
 #include <UI/Text/UITextMeasure.h>
 
 #include <Engine/Settings/ProjectLaunchOptions.h>
@@ -4589,7 +4590,7 @@ void Launcher::RenderFrame(const bool dispatchInput)
     const bool viewportChanged = (!m_hasRenderedUiFrame && !m_uiPresenter.HasPendingFontSync()) ||
         size.x != m_lastUiWindowWidth || size.y != m_lastUiWindowHeight ||
         framebuffer.x != m_lastUiFramebufferWidth || framebuffer.y != m_lastUiFramebufferHeight;
-    const auto caretBeforeRender = UI::TextField::GetFocusedCaretClientRect();
+    const auto caretBeforeRender = m_mainPanel ? m_mainPanel->GetTextInputRect() : Maths::Rect{};
     const bool caretRefreshDue = caretBeforeRender.width > 0.0f &&
         now - m_lastUiFrameBuild >= std::chrono::milliseconds(500);
     if (pendingOperationsChanged || inputUpdate.rebuildContent || viewportChanged)
@@ -4624,26 +4625,8 @@ void Launcher::RenderFrame(const bool dispatchInput)
         if (rebuildUi)
             m_lastUiFrameBuild = now;
     }
-    if (dispatchInput && m_inputManager)
-    {
-        // Register the current caret before a composition starts. The backend
-        // caches identical screen rectangles and reapplies them when IMM starts
-        // a new session; a window move therefore invalidates the anchor too.
-        const auto caret = UI::TextField::GetFocusedCaretClientRect();
-        auto& platformInput = m_inputManager->GetPlatformBackend();
-        if (caret.width > 0.0f)
-        {
-            // The caret rect is in logical points; the IME anchor is expected in screen pixels.
-            const auto clientOrigin = m_window->GetClientOriginOnScreen();
-            platformInput.SetTextInputRect(platformInput.GetMainWindowId(),
-                { clientOrigin.x + caret.x * scale.clientPerPoint, clientOrigin.y + caret.y * scale.clientPerPoint },
-                caret.height * scale.clientPerPoint);
-        }
-        else
-        {
-            platformInput.ClearTextInputRect(platformInput.GetMainWindowId());
-        }
-    }
+    if (dispatchInput && m_inputManager && m_mainPanel)
+        UI::UIImeBridge(m_inputManager->GetPlatformBackend(), *m_window, scale.clientPerPoint).Sync(*m_mainPanel);
 
     if (m_graphicsBackend != Render::EGraphicsBackend::METAL)
         Render::DriverUIAccess::PresentSwapchain(*m_driver);

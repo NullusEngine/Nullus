@@ -1186,12 +1186,6 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
         [this](std::string_view text) { if (window != nullptr) window->SetClipboardText(text); });
     NLS::UI::UIClipboardSystem::Set(uiClipboard.get());
 
-    imeCandidateWindow = std::make_unique<NLS::Platform::ImeCandidateWindow>();
-    imeCandidateWindow->SetWindow(window->GetNativeWindowHandle());
-    uiImeBridge = std::make_unique<NLS::UI::UIFunctionalImeBridge>(
-        [this](const NLS::Maths::Rect& rect) { imeCandidateWindow->SetCandidateRect(rect); },
-        [this] { imeCandidateWindow->Hide(); });
-    NLS::UI::UIImeBridgeSystem::Set(uiImeBridge.get());
     inputManager = std::make_unique<NLS::Windowing::InputManager>(*window);
 	driverSettings.window = window.get();
 

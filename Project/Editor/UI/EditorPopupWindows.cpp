@@ -8,6 +8,7 @@
 #include "UI/Layout/UICommon.h"
 #include "UI/Panels/Panel.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
+#include "UI/Text/UIImeBridge.h"
 
 #include "Input/InputSystem.h"
 #include "Rendering/Context/Driver.h"
@@ -405,6 +406,8 @@ void EditorPopupWindows::RenderFrames(NLS::Render::Driver& driver, const uint64_
         frame.viewportHeight = static_cast<uint32_t>(entry->logicalHeight);
         const bool painted = entry->panel->RepaintAt(entry->logicalWidth, entry->logicalHeight,
             frameId, frame);
+        if (m_inputBackend)
+            UI::UIImeBridge(*m_inputBackend, *entry->window, EditorUiScale::FromWindow(m_mainWindow).clientPerPoint).Sync(*entry->panel);
         if (!painted)
         {
             frame.AddQuad(0.0f, 0.0f, entry->logicalWidth, entry->logicalHeight,

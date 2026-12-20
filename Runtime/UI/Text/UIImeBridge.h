@@ -2,56 +2,59 @@
 
 #include "UI/UIDef.h"
 
-#include <Math/Rect.h>
+#include <Input/InputTypes.h>
+#include <Math/Vector2.h>
 
-#include <functional>
-#include <utility>
+namespace NLS::Windowing
+{
+class PlatformInputBackend;
+class Window;
+} // namespace NLS::Windowing
 
 namespace NLS::UI
 {
-    // Platform candidate-window placement. The UI only knows the caret rectangle; a host-backed implementation moves
-    // the native IME candidate window.
-    class UIImeBridge
-    {
-    public:
-        virtual ~UIImeBridge() = default;
-        virtual void SetCandidateRect(const NLS::Maths::Rect& clientRect) = 0;
-        virtual void Hide() = 0;
-    };
+class DockArea;
+class DockWindow;
+class Panel;
 
-    class NLS_UI_API UIFunctionalImeBridge final : public UIImeBridge
-    {
-    public:
-        using Placement = std::function<void(const NLS::Maths::Rect&)>;
-        using Hider = std::function<void()>;
+/** @brief Publishes the focused field's painted caret for a single native surface. */
+class NLS_UI_API UIImeBridge final
+{
+public:
+    /**
+     * @brief Binds the current surface for a post-paint update on the window thread.
+     * @param backend Input collector shared by the host's windows.
+     * @param window Native surface displaying the panel.
+     * @param clientPerPoint Native client units per logical layout point.
+     */
+    UIImeBridge(Windowing::PlatformInputBackend& backend, const Windowing::Window& window, float clientPerPoint);
 
-        UIFunctionalImeBridge(Placement placement, Hider hider)
-            : m_placement(std::move(placement))
-            , m_hider(std::move(hider))
-        {
-        }
+    /**
+     * @brief Updates or clears placement for a standalone panel.
+     * @param panel Painted panel.
+     * @param offset Panel origin in window-local layout points.
+     */
+    void Sync(const Panel& panel, Maths::Vector2 offset = {}) const;
 
-        void SetCandidateRect(const NLS::Maths::Rect& clientRect) override
-        {
-            if (m_placement)
-                m_placement(clientRect);
-        }
+    /**
+     * @brief Updates placement for a dock painted into a child window.
+     * @param area Area containing the selected pane.
+     * @param origin Host coordinates at the top left of the child surface.
+     */
+    void Sync(const DockArea& area, Maths::Vector2 origin) const;
 
-        void Hide() override
-        {
-            if (m_hider)
-                m_hider();
-        }
+    /**
+     * @brief Updates placement for the visible focused pane of a dock window.
+     * @param dock Painted dock tree in host coordinates.
+     */
+    void Sync(const DockWindow& dock) const;
 
-    private:
-        Placement m_placement;
-        Hider m_hider;
-    };
+private:
+    void Clear() const;
 
-    class NLS_UI_API UIImeBridgeSystem final
-    {
-    public:
-        static void Set(UIImeBridge* bridge);
-        [[nodiscard]] static UIImeBridge* Get();
-    };
-}
+    Windowing::PlatformInputBackend& m_backend;
+    const Windowing::Window& m_window;
+    float m_clientPerPoint;
+    Input::WindowId m_id;
+};
+} // namespace NLS::UI

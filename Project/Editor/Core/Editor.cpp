@@ -1,6 +1,7 @@
 
 #include <filesystem>
 #include "UI/EditorUiScale.h"
+#include "UI/Text/UIImeBridge.h"
 #include "Icons/IconPainter.h"
 #include "Core/Filesystem/FileSystem.h"
 #include "Core/Filesystem/FileSystemQuery.h"
@@ -4035,6 +4036,8 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
     }
     ApplyEditorDragCursor();
     m_uiOverlayPresenter.Render(*m_context.driver, m_editorViewHost, size, framebuffer, m_elapsedFrames + 1u);
+    if (const auto* dock = m_editorViewHost.GetHost().GetMainWindow(); dock && m_context.inputManager)
+        UI::UIImeBridge(m_context.inputManager->GetPlatformBackend(), *m_context.window, scale.clientPerPoint).Sync(*dock);
 }
 
 void Editor::Editor::PostUpdate()

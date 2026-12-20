@@ -5,6 +5,7 @@
 #include "UI/Panels/DockArea.h"
 #include "UI/Panels/DockWindow.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
+#include "UI/Text/UIImeBridge.h"
 
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverAccess.h"
@@ -434,6 +435,8 @@ void NativeDockAreaHost::RenderFrames(NLS::Render::Driver& driver, const uint64_
             return area->BuildFrame(frame, frameId);
         };
         const bool painted = buildArea();
+        if (m_inputBackend)
+            UI::UIImeBridge(*m_inputBackend, *entry->window, m_dpiScale).Sync(*area, {rect.x, rect.y});
         for (auto& vertex : frame.vertices)
         {
             vertex.position[0] -= rect.x;

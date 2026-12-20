@@ -602,7 +602,7 @@ TEST(ToolbarSearchFieldTests, ClearZoneEmptiesTheBufferAndTextStartsAfterTheIcon
     ASSERT_TRUE(input.DispatchPointer(UIEventType::PointerDown, { 10.0f, 14.0f }));
     UIDrawSnapshot snapshot;
     field.BuildDrawSnapshot(snapshot);
-    EXPECT_NEAR(TextField::GetFocusedCaretClientRect().x, 22.0f, 0.1f);
+    EXPECT_NEAR(field.GetCaretRect().x, 22.0f, 0.1f);
 }
 
 TEST(EnumFieldTests, DropdownSelectionReportsTheNewIndex)

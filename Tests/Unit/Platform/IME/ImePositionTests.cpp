@@ -2,9 +2,15 @@
 
 #include "Platform/Windowing/Window.h"
 #include "Platform/Windowing/Inputs/PlatformInputBackend.h"
-#include "Platform/Windowing/Inputs/Text/ImeCandidateWindow.h"
 #include "Platform/Windowing/Inputs/WindowKeyToUiKey.h"
 #include "Platform/Windowing/Inputs/PointerClickTracker.h"
+#include "UI/Controls/TextField.h"
+#include "UI/Panels/DockArea.h"
+#include "UI/Panels/Panel.h"
+#include "UI/Panels/PanelView.h"
+#include "UI/Text/UIImeBridge.h"
+
+#include <cmath>
 
 #include <Windows.h>
 #include <imm.h>
@@ -136,17 +142,64 @@ TEST_F(ImePositionTests, MovingWindowAndStartingCompositionReuseTheCurrentAnchor
         reinterpret_cast<intptr_t>(&query)));
 }
 
-TEST_F(ImePositionTests, CandidateBridgeUsesTheSameClientCaretContract)
+class CaretPanel final : public UI::Panel
 {
-    NLS::Platform::ImeCandidateWindow bridge;
-    bridge.SetWindow(hwnd);
-    bridge.SetCandidateRect({ 130.0f, 45.0f, 2.0f, 22.0f });
-    CANDIDATEFORM candidate{};
-    ASSERT_TRUE(ImmGetCandidateWindow(context, 0u, &candidate));
-    EXPECT_EQ(candidate.dwStyle, static_cast<DWORD>(CFS_EXCLUDE));
-    EXPECT_EQ(candidate.ptCurrentPos.x, 130);
-    EXPECT_EQ(candidate.ptCurrentPos.y, 45);
-    EXPECT_EQ(candidate.rcArea.bottom, 67);
+public:
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override
+    {
+        auto field = std::make_unique<UI::TextField>("search");
+        field->SetIdentity(42u);
+        UI::UILayoutParams layout;
+        layout.size = {width, height};
+        field->SetLayout(layout);
+        (void)field->BeginEdit(false);
+        RequestContentFocus(field->GetIdentity());
+        return field;
+    }
+};
+
+TEST_F(ImePositionTests, ChildDockPublishesTheScaledCaretBelowTheTabBeforeComposition)
+{
+    auto settings = Settings();
+    settings.decorated = false;
+    settings.child = true;
+    settings.parentNativeHandle = hwnd;
+    Windowing::Window child(device, settings);
+    child.SetPosition(40, 20);
+    const auto handle = static_cast<HWND>(child.GetNativeWindowHandle());
+    const auto id = backend.RegisterWin32Window(handle);
+    ASSERT_TRUE(id);
+    ASSERT_TRUE(input.SynchronizeWindowFocus(id, true, Input::InputEventSource::Win32));
+
+    CaretPanel panel;
+    panel.SetFocused(true);
+    UI::DockArea area("dock");
+    area.SetRect({120.0f, 80.0f, 200.0f, 60.0f});
+    area.SetTabStripVisible(true);
+    area.SetTabHeight(24.0f);
+    area.AddPane(std::make_unique<UI::PanelView>(panel));
+    UI::UIDrawSnapshot snapshot;
+    ASSERT_TRUE(area.BuildFrame(snapshot, 1u));
+    const auto caret = panel.GetTextInputRect();
+    ASSERT_GT(caret.height, 0.0f);
+    const UI::UIImeBridge bridge(backend, child, 1.5f);
+    bridge.Sync(area, {122.0f, 80.0f});
+
+    IMECHARPOSITION query{};
+    query.dwSize = sizeof(query);
+    const auto position = reinterpret_cast<LPARAM>(&query);
+    EXPECT_EQ(SendMessageW(handle, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, position), TRUE);
+    POINT expected{std::lround((caret.x - 2.0f) * 1.5f), std::lround((caret.y + 24.0f) * 1.5f)};
+    EXPECT_TRUE(ClientToScreen(handle, &expected));
+    EXPECT_EQ(query.pt.x, expected.x);
+    EXPECT_EQ(query.pt.y, expected.y);
+    EXPECT_EQ(query.cLineHeight, static_cast<UINT>(std::ceil(caret.height * 1.5f)));
+    EXPECT_FALSE(backend.HandleNativeInputMessage(WM_IME_REQUEST, IMR_QUERYCHARPOSITION, position));
+
+    panel.CancelInputAt();
+    bridge.Sync(area, {122.0f, 80.0f});
+    EXPECT_FALSE(backend.HandleNativeInputMessage(handle, id, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, position));
+    EXPECT_TRUE(backend.UnregisterWindow(id));
 }
 }
 }

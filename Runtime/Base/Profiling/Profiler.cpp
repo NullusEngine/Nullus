@@ -153,11 +153,28 @@ private:
 using ProfilerDestinationRegistrations =
     std::vector<std::shared_ptr<ProfilerDestinationRegistration>>;
 
-std::mutex g_profilerMutex;
+// Function-local statics: a destination can retire while the process is tearing
+// down, after namespace-scope statics have been destroyed.
+std::mutex& ProfilerMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+ProfilerDestinationRegistrations& Destinations()
+{
+    static ProfilerDestinationRegistrations destinations;
+    return destinations;
+}
+
+ProfilerDestinationRegistrations& RetiredDestinations()
+{
+    static ProfilerDestinationRegistrations retired;
+    return retired;
+}
+
 std::atomic_bool g_enabled = false;
 std::atomic_bool g_deepProfileEnabled = false;
-ProfilerDestinationRegistrations g_destinations;
-ProfilerDestinationRegistrations g_retiredDestinations;
 ProfilerSessionStats g_stats;
 ProfilerGpuContextEvent g_lastGpuContext;
 bool g_hasGpuContext = false;
@@ -212,39 +229,39 @@ bool AcceptsGPUContextInitialization(const ProfilerDestinationState& state)
 
 ProfilerDestinationRegistrations GetRegisteredDestinations()
 {
-    std::lock_guard lock(g_profilerMutex);
-    g_retiredDestinations.erase(
+    std::lock_guard lock(ProfilerMutex());
+    RetiredDestinations().erase(
         std::remove_if(
-            g_retiredDestinations.begin(),
-            g_retiredDestinations.end(),
+            RetiredDestinations().begin(),
+            RetiredDestinations().end(),
             [](const auto& registration) {
                 return registration->IsRetiredAndDrained();
             }),
-        g_retiredDestinations.end());
-    return g_destinations;
+        RetiredDestinations().end());
+    return Destinations();
 }
 
 void PruneRetiredDestinationsLocked()
 {
-    g_retiredDestinations.erase(
+    RetiredDestinations().erase(
         std::remove_if(
-            g_retiredDestinations.begin(),
-            g_retiredDestinations.end(),
+            RetiredDestinations().begin(),
+            RetiredDestinations().end(),
             [](const auto& registration) {
                 return registration->IsRetiredAndDrained();
             }),
-        g_retiredDestinations.end());
+        RetiredDestinations().end());
 }
 
 void RetainRetiredDestinationLocked(
     const std::shared_ptr<ProfilerDestinationRegistration>& registration)
 {
     const auto found = std::find(
-        g_retiredDestinations.begin(),
-        g_retiredDestinations.end(),
+        RetiredDestinations().begin(),
+        RetiredDestinations().end(),
         registration);
-    if (found == g_retiredDestinations.end())
-        g_retiredDestinations.push_back(registration);
+    if (found == RetiredDestinations().end())
+        RetiredDestinations().push_back(registration);
 }
 
 bool RegistrationAccepts(
@@ -339,16 +356,16 @@ void Profiler::RegisterDestination(IProfilerDestination& destination)
     std::shared_ptr<ProfilerDestinationRegistration> registration;
     std::optional<ProfilerGpuContextEvent> contextToReplay;
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         PruneRetiredDestinationsLocked();
         const auto found = std::find_if(
-            g_destinations.begin(),
-            g_destinations.end(),
+            Destinations().begin(),
+            Destinations().end(),
             [&](const auto& candidate) { return candidate->Matches(destination); });
-        if (found == g_destinations.end())
+        if (found == Destinations().end())
         {
             registration = std::make_shared<ProfilerDestinationRegistration>(destination);
-            g_destinations.push_back(registration);
+            Destinations().push_back(registration);
         }
         else
         {
@@ -372,11 +389,11 @@ void Profiler::UnregisterDestination(IProfilerDestination& destination)
 {
     ProfilerDestinationRegistrations retiredRegistrations;
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         PruneRetiredDestinationsLocked();
         const auto firstRemoved = std::remove_if(
-            g_destinations.begin(),
-            g_destinations.end(),
+            Destinations().begin(),
+            Destinations().end(),
             [&](const auto& registration) {
                 if (!registration->Matches(destination))
                     return false;
@@ -384,12 +401,12 @@ void Profiler::UnregisterDestination(IProfilerDestination& destination)
                 retiredRegistrations.push_back(registration);
                 return true;
             });
-        g_destinations.erase(firstRemoved, g_destinations.end());
+        Destinations().erase(firstRemoved, Destinations().end());
         RetireRegistrations(retiredRegistrations);
         for (const auto& registration : retiredRegistrations)
             RetainRetiredDestinationLocked(registration);
 
-        for (const auto& registration : g_retiredDestinations)
+        for (const auto& registration : RetiredDestinations())
         {
             if (!registration->Matches(destination) ||
                 std::find(
@@ -407,7 +424,7 @@ void Profiler::UnregisterDestination(IProfilerDestination& destination)
     WaitForRetiredRegistrations(retiredRegistrations);
 
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         PruneRetiredDestinationsLocked();
     }
 }
@@ -417,12 +434,12 @@ void Profiler::ReplayGpuContextIfAvailable(IProfilerDestination& destination)
     std::shared_ptr<ProfilerDestinationRegistration> registration;
     std::optional<ProfilerGpuContextEvent> contextToReplay;
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         const auto found = std::find_if(
-            g_destinations.begin(),
-            g_destinations.end(),
+            Destinations().begin(),
+            Destinations().end(),
             [&](const auto& candidate) { return candidate->Matches(destination); });
-        if (found != g_destinations.end())
+        if (found != Destinations().end())
             registration = *found;
         if (registration != nullptr && g_hasGpuContext)
             contextToReplay = g_lastGpuContext;
@@ -441,7 +458,7 @@ void Profiler::ClearGpuContext(void* nativeDevice)
 {
     auto registrations = GetRegisteredDestinations();
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         if (g_hasGpuContext &&
             (nativeDevice == nullptr || g_lastGpuContext.nativeDevice == nativeDevice))
         {
@@ -464,15 +481,15 @@ void Profiler::ResetForTesting()
 
     ProfilerDestinationRegistrations retiredRegistrations;
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         PruneRetiredDestinationsLocked();
         g_enabled.store(false, std::memory_order_release);
         g_deepProfileEnabled.store(false, std::memory_order_release);
-        auto activeRegistrations = std::move(g_destinations);
+        auto activeRegistrations = std::move(Destinations());
         RetireRegistrations(activeRegistrations);
         for (const auto& registration : activeRegistrations)
             RetainRetiredDestinationLocked(registration);
-        retiredRegistrations = g_retiredDestinations;
+        retiredRegistrations = RetiredDestinations();
         g_stats = {};
         g_lastGpuContext = {};
         g_hasGpuContext = false;
@@ -485,16 +502,16 @@ void Profiler::ResetForTesting()
     WaitForRetiredRegistrations(retiredRegistrations);
 
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         PruneRetiredDestinationsLocked();
     }
 }
 
 size_t Profiler::GetDestinationCountForTesting()
 {
-    std::lock_guard lock(g_profilerMutex);
+    std::lock_guard lock(ProfilerMutex());
     PruneRetiredDestinationsLocked();
-    return g_destinations.size();
+    return Destinations().size();
 }
 
 void Profiler::RegisterThread(const std::string_view name)
@@ -539,7 +556,7 @@ void Profiler::SubmitCounter(const std::string_view name, const std::string_view
         ++delivered;
     }
 
-    std::lock_guard lock(g_profilerMutex);
+    std::lock_guard lock(ProfilerMutex());
     if (delivered > 0u)
         ++g_stats.acceptedEventCount;
     else
@@ -569,7 +586,7 @@ void Profiler::SubmitResolvedGpuSpan(ProfilerResolvedGpuSpan span)
         ++delivered;
     }
 
-    std::lock_guard lock(g_profilerMutex);
+    std::lock_guard lock(ProfilerMutex());
     if (delivered > 0u)
         ++g_stats.acceptedEventCount;
     else
@@ -606,7 +623,7 @@ void Profiler::SubmitFlowEvent(const std::string_view name, const std::string_vi
         ++delivered;
     }
 
-    std::lock_guard lock(g_profilerMutex);
+    std::lock_guard lock(ProfilerMutex());
     if (delivered > 0u)
         ++g_stats.acceptedEventCount;
     else
@@ -624,7 +641,7 @@ ProfilerScopeEvent Profiler::BeginScope(const std::string_view name, const std::
     auto registrations = GetRegisteredDestinations();
     if (registrations.empty())
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.droppedEventCount;
         return event;
     }
@@ -670,14 +687,14 @@ ProfilerScopeEvent Profiler::BeginScope(const std::string_view name, const std::
 
     if (!event.active)
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.droppedEventCount;
         g_stats.droppedEventCount += skippedDestinationCount;
         return event;
     }
 
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.acceptedEventCount;
         g_stats.droppedEventCount += skippedDestinationCount;
     }
@@ -725,7 +742,7 @@ ProfilerGpuScopeEvent Profiler::BeginGpuScope(
     auto registrations = GetRegisteredDestinations();
     if (registrations.empty())
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.droppedEventCount;
         return event;
     }
@@ -765,14 +782,14 @@ ProfilerGpuScopeEvent Profiler::BeginGpuScope(
 
     if (!event.active)
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.droppedEventCount;
         g_stats.droppedEventCount += skippedDestinationCount;
         return event;
     }
 
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         ++g_stats.acceptedEventCount;
         g_stats.droppedEventCount += skippedDestinationCount;
     }
@@ -800,7 +817,7 @@ void Profiler::EndGpuScope(const ProfilerGpuScopeEvent& event)
 void Profiler::InitializeGpuContext(const ProfilerGpuContextEvent& event)
 {
     {
-        std::lock_guard lock(g_profilerMutex);
+        std::lock_guard lock(ProfilerMutex());
         g_lastGpuContext = event;
         g_hasGpuContext = true;
     }
@@ -839,7 +856,7 @@ void Profiler::SubmitGpuCommandLists(const ProfilerGpuCommandListSubmitEvent& ev
 
 ProfilerSessionStats Profiler::GetSessionStats()
 {
-    std::lock_guard lock(g_profilerMutex);
+    std::lock_guard lock(ProfilerMutex());
     return g_stats;
 }
 }

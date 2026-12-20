@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include "Jobs/JoinableThread.h"
@@ -72,9 +73,14 @@ std::optional<HashDB::Row> HashDB::StableHash(const Rows& cached, const std::fil
     return std::nullopt;
 }
 
-void HashDB::HashEntries(const Rows& cached, std::span<DirEntry> entries)
+void HashDB::HashEntries(
+    const Rows& cached,
+    std::span<DirEntry> entries,
+    const ProgressCallback& progress)
 {
     std::atomic<size_t> nextEntry = 0;
+    std::mutex progressMutex;
+    size_t completedEntries = 0;
     const auto hashEntries = [&]
     {
         for (;;)
@@ -86,6 +92,11 @@ void HashDB::HashEntries(const Rows& cached, std::span<DirEntry> entries)
             item.sourceHash = StableHash(cached, item.absolutePath, item.mtime);
             if (item.metaExists)
                 item.metaHash = StableHash(cached, item.metaPath, item.metaMtime);
+            if (progress)
+            {
+                std::lock_guard lock(progressMutex);
+                progress(++completedEntries, entries.size());
+            }
         }
     };
     const auto workers = std::min<size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u), (entries.size() + 15u) / 16u);

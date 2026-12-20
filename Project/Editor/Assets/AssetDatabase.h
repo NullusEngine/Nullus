@@ -166,10 +166,13 @@ struct PreparedAssetImport
 /// @brief Refreshes the project source catalog shared by editor imports and importer settings.
 /// @param roots Ordered mounts sharing the first mount's Library directory.
 /// @param paths Physical files to inspect. An empty span scans all mounts.
+/// @param progress Optional per-entry source scan progress callback.
 /// @return Committed catalog view and any diagnostic messages.
+/// @note The callback may run on a scanner or hashing worker thread and must not throw.
 NLS::Core::SourceAssetDBRefreshResult RefreshSources(
     std::span<const EditorAssetRoot> roots,
-    std::span<const std::filesystem::path> paths = {});
+    std::span<const std::filesystem::path> paths = {},
+    const NLS::Core::SourceAssetScanProgressCallback& progress = {});
 
 /// @brief Checks the source generation observed by an editor import pass.
 /// @param roots Mounts that supplied the original source snapshot.
@@ -187,9 +190,12 @@ std::unordered_map<std::filesystem::path, std::string> ReadCurrentSourceHashes(
 
 /// @brief Selects the default project after its first successful refresh.
 /// @param roots Ordered project mounts.
+/// @param progress Optional per-entry source scan progress callback.
 /// @return True when the project was refreshed and selected.
-/// @note Use the namespace entry points on the editor main thread.
-bool Initialize(std::span<const EditorAssetRoot> roots);
+/// @note Use the namespace entry points on the editor main thread. The callback may run on a scanner or hashing worker thread and must not throw.
+bool Initialize(
+    std::span<const EditorAssetRoot> roots,
+    const NLS::Core::SourceAssetScanProgressCallback& progress = {});
 
 /// @brief Releases all project databases and invalidates outstanding prepared imports.
 void Shutdown();

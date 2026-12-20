@@ -931,7 +931,9 @@ std::shared_ptr<NLS::Core::SourceAssetScanner> GetScanner()
     return state.scanner;
 }
 
-bool Refresh(State& dbState);
+bool Refresh(
+    State& dbState,
+    const NLS::Core::SourceAssetScanProgressCallback& progress = {});
 bool RefreshKnownSourceAssets(State& dbState, std::span<const std::filesystem::path> absoluteAssetPaths);
 bool ImportAsset(State& dbState, const std::string& assetPath);
 bool ImportAsset(State& dbState, const std::string& assetPath, ImportProgressTracker& progressTracker);
@@ -1005,7 +1007,10 @@ const NLS::Core::SourceAssetRecord* FindRecordByEditorAssetPath(auto& dbState, c
 NLS::Core::AssetId ParseAssetId(const std::string& guid);
 std::optional<NLS::Core::AssetMeta> LoadMetaForPath(auto& dbState, const std::string& assetPath, bool* synthetic = nullptr);
 bool SaveMetaForPath(State& dbState, const std::string& assetPath, NLS::Core::AssetMeta meta);
-bool RefreshSourceDatabase(State& dbState, std::span<const std::filesystem::path> paths = {});
+bool RefreshSourceDatabase(
+    State& dbState,
+    std::span<const std::filesystem::path> paths = {},
+    const NLS::Core::SourceAssetScanProgressCallback& progress = {});
 bool RefreshSingle(State& dbState, const std::string& assetPath, ImportProgressTracker* progressTracker = nullptr, ImportJobId existingJob = {}, bool refreshDatabase = true, bool force = false);
 bool RefreshSingleInternal(State& dbState, const std::string& assetPath, ImportProgressTracker* progressTracker, ImportJobId existingJob, bool refreshDatabase, bool force, std::unordered_set<NLS::Core::AssetId>& dependencyStack);
 std::filesystem::path ResolveArtifactPathForRecord(auto& dbState, const NLS::Core::SourceAssetRecord& record, const std::string& artifactPath);
@@ -1044,7 +1049,7 @@ bool IsEditorMode(auto& dbState);
 bool ImportAsset(State& dbState, const std::string& assetPath, ImportProgressTracker* progressTracker, size_t batchTotalAssets = 1u, bool refreshDatabase = true);
 bool ReimportAsset(State& dbState, const std::string& assetPath, ImportProgressTracker* progressTracker, ImportJobId existingJob = {}, size_t batchTotalAssets = 1u, bool refreshDatabase = true);
 
-bool Refresh(State& dbState)
+bool Refresh(State& dbState, const NLS::Core::SourceAssetScanProgressCallback& progress)
 {
     dbState.diagnostics.clear();
     if (!FlushPublications(dbState))
@@ -1062,7 +1067,7 @@ bool Refresh(State& dbState)
         return false;
     }
 
-    if (RefreshSourceDatabase(dbState))
+    if (RefreshSourceDatabase(dbState, {}, progress))
         return true;
 
     {
@@ -3320,14 +3325,17 @@ bool SaveMetaForPath(State& dbState, const std::string& assetPath, NLS::Core::As
     return meta.Save(record->metaPath);
 }
 
-bool RefreshSourceDatabase(State& dbState, std::span<const std::filesystem::path> paths)
+bool RefreshSourceDatabase(
+    State& dbState,
+    std::span<const std::filesystem::path> paths,
+    const NLS::Core::SourceAssetScanProgressCallback& progress)
 {
     NLS_PROFILE_NAMED_SCOPE("AssetDatabase::RefreshSourceDatabase");
 #if defined(NLS_ENABLE_TEST_HOOKS)
     if (paths.empty())
         ++FullSourceRefreshCountForTestingStorage();
 #endif
-    auto refreshed = AssetDatabase::RefreshSources(dbState.roots, paths);
+    auto refreshed = AssetDatabase::RefreshSources(dbState.roots, paths, progress);
     dbState.diagnostics = std::move(refreshed.diagnostics);
     if (!refreshed.ok)
         return false;
@@ -4434,7 +4442,8 @@ std::unordered_map<std::filesystem::path, std::string> ReadCurrentSourceHashes(
 
 NLS::Core::SourceAssetDBRefreshResult RefreshSources(
     std::span<const EditorAssetRoot> roots,
-    std::span<const std::filesystem::path> paths)
+    std::span<const std::filesystem::path> paths,
+    const NLS::Core::SourceAssetScanProgressCallback& progress)
 {
     if (roots.empty())
         return {};
@@ -4444,7 +4453,7 @@ NLS::Core::SourceAssetDBRefreshResult RefreshSources(
     mounts.reserve(roots.size());
     for (const auto& root : roots)
         mounts.push_back({root.path, root.readOnly, root.identityNamespace});
-    return GetScanner()->RefreshAndWait(directory, mounts, paths);
+    return GetScanner()->RefreshAndWait(directory, mounts, paths, progress);
 }
 
 void RegisterGeneratedPrefab(std::span<const EditorAssetRoot> roots, GeneratedPrefabState state)
@@ -4483,12 +4492,14 @@ size_t GetGeneratedPrefabStateCount(std::span<const EditorAssetRoot> roots)
     return project == projects.end() ? 0u : project->second.size();
 }
 
-bool Initialize(std::span<const EditorAssetRoot> roots)
+bool Initialize(
+    std::span<const EditorAssetRoot> roots,
+    const NLS::Core::SourceAssetScanProgressCallback& progress)
 {
     NLS_PROFILE_NAMED_SCOPE("AssetDatabase::Initialize");
     auto project = FindState(roots, AssetDatabaseAccessMode::Editor);
     const std::lock_guard projectLock(project->operationMutex);
-    if (!Refresh(*project))
+    if (!Refresh(*project, progress))
         return false;
     auto& registry = GetRegistry();
     const std::lock_guard lock(registry.mutex);

@@ -18,6 +18,7 @@ struct SourceAssetScanner::Impl
         std::vector<SourceAssetRoot> roots;
         std::vector<std::filesystem::path> paths;
         std::vector<std::promise<SourceAssetDBRefreshResult>> callers;
+        std::vector<SourceAssetScanProgressCallback> progressCallbacks;
 
         bool Matches(const std::filesystem::path& target, std::span<const SourceAssetRoot> mounts) const
         {
@@ -51,7 +52,22 @@ struct SourceAssetScanner::Impl
             constexpr int maxAttempts = 3;
             for (int attempt = 0; attempt < maxAttempts; ++attempt)
             {
-                auto result = database.Refresh(roots, paths);
+                SourceAssetDBRefreshResult result;
+                if (progressCallbacks.empty())
+                {
+                    result = database.Refresh(roots, paths);
+                }
+                else
+                {
+                    const SourceAssetScanProgressCallback progress =
+                        [this](const size_t completedEntries, const size_t totalEntries)
+                    {
+                        for (const auto& callback : progressCallbacks)
+                            if (callback)
+                                callback(completedEntries, totalEntries);
+                    };
+                    result = database.Refresh(roots, paths, progress);
+                }
                 if (!result.ok || database.RefreshVersion() == result.refreshVersion)
                     return result;
             }
@@ -167,7 +183,8 @@ std::unordered_map<std::filesystem::path, std::string> SourceAssetScanner::ReadC
 SourceAssetDBRefreshResult SourceAssetScanner::RefreshAndWait(
     const std::filesystem::path& directory,
     std::span<const SourceAssetRoot> roots,
-    std::span<const std::filesystem::path> paths)
+    std::span<const std::filesystem::path> paths,
+    const SourceAssetScanProgressCallback& progress)
 {
     if (directory.empty() || roots.empty())
     {
@@ -191,6 +208,8 @@ SourceAssetDBRefreshResult SourceAssetScanner::RefreshAndWait(
         {
             queue.back().Consolidate(paths);
         }
+        if (progress)
+            queue.back().progressCallbacks.push_back(progress);
         result = queue.back().callers.emplace_back().get_future();
     }
     m_impl->pending.notify_one();

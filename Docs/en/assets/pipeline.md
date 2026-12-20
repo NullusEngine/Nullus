@@ -250,7 +250,7 @@ The script fully imports startup source assets and verifies available disk space
 
 ## Startup import, workers, and cache maintenance
 
-Startup asset import is synchronous by default, changed assets are imported (with progress shown) before the editor and its scene become usable, so a scene never opens with not-yet-imported objects. Set `NLS_STARTUP_IMPORT_BACKGROUND=1` to opt into the degraded background mode instead: the editor window opens while imports continue, assets become usable as they finish, entering Play still waits for the import to complete, and closing the editor cancels pending import work. Entering Play also waits for any pending C# script compilation to finish, instead of starting with a stale assembly.
+At startup, the editor first scans project asset sources and shows the checked/total count. Changed assets are then imported synchronously by default with progress shown before the editor and its scene become usable, so a scene never opens with not-yet-imported objects. Set `NLS_STARTUP_IMPORT_BACKGROUND=1` to opt into the degraded background mode instead: the editor window opens while imports continue, assets become usable as they finish, entering Play still waits for the import to complete, and closing the editor cancels pending import work. Entering Play also waits for any pending C# script compilation to finish, instead of starting with a stale assembly.
 
 Per-asset import failures never block startup. A failed source whose file and importer are unchanged is recorded as a negative-cache entry and is not retried until it changes; the Console reports it on every launch until then.
 

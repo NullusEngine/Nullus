@@ -51,6 +51,7 @@ public:
     };
 
     using Rows = std::unordered_map<std::string, Row>;
+    using ProgressCallback = std::function<void(size_t completedEntries, size_t totalEntries)>;
 
     /// @brief Reads the native modification timestamp.
     /// @param path Source or metadata file.
@@ -67,7 +68,12 @@ public:
     /// @brief Hashes disjoint directory entries without sharing an LMDB transaction with worker threads.
     /// @param cached Immutable rows for this refresh.
     /// @param entries Enumerated sources with writable hash slots.
-    void HashEntries(const Rows& cached, std::span<DirEntry> entries);
+    /// @param progress Optional callback after each entry is hashed.
+    /// @note The callback may run on the calling thread or a hashing worker thread and must not throw.
+    void HashEntries(
+        const Rows& cached,
+        std::span<DirEntry> entries,
+        const ProgressCallback& progress = {});
 
     /// @brief Reports actual content reads since opening the source catalog.
     /// @return Number of calculations, excluding timestamp hits.

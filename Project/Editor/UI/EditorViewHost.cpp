@@ -1106,6 +1106,14 @@ bool EditorViewHost::Dispatch(const UI::UIInputEvent& input)
 
 bool EditorViewHost::DispatchNativeDockArea(UI::DockArea& area, const UI::UIInputEvent& input)
 {
+    // A sibling HWND may already have updated the registry while this pane still has
+    // text queued before its focus loss. Its local focus is valid until that event.
+    if (input.device == UI::UIInputDevice::Text || input.device == UI::UIInputDevice::Ime)
+    {
+        m_lastKeyConsumed = false;
+        auto* selected = area.GetSelected();
+        return selected && selected->Dispatch(input);
+    }
     const bool continuation = input.type == UI::UIEventType::PointerUp || input.type == UI::UIEventType::PointerMove || input.type == UI::UIEventType::PointerCancel;
     const bool focusRequest = input.type == UI::UIEventType::PointerDown || input.type == UI::UIEventType::ContextMenu;
     const bool pointer = continuation || focusRequest || input.type == UI::UIEventType::Scroll;

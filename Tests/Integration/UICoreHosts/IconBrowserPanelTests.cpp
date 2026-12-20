@@ -283,6 +283,32 @@ TEST_F(IconBrowserPanelTests, ClosingAndRemovingPanelDropsOutputAndInput)
     EXPECT_FALSE(host.Dispatch(text));
 }
 
+TEST_F(IconBrowserPanelTests, NativeDockCommitPrecedingFocusLossStaysWithTheSendingPane)
+{
+    Draw();
+    ClickText("Search icons");
+    auto* area = host.FindDockContaining("Icon Browser");
+    ASSERT_NE(area, nullptr);
+
+    Input::InputSystem input;
+    const auto window = input.RegisterWindow(1, Input::IngressKind::Virtual, true);
+    Windowing::TextInputService text;
+    text.CommitText("中", window, input.AllocateActivitySequence(), 1.0);
+    ASSERT_TRUE(input.SynchronizeWindowFocus(window, false, Input::InputEventSource::Win32));
+    input.FinishEventPump();
+
+    // Another native child can process its focus gain before this child's queue drains.
+    auto& next = manager.CreatePanel<Console>("Console", true);
+    next.SetRect({580.0f, top, 210.0f, height});
+    manager.GetRegistry().SetFocused(next.GetIdentity());
+    ASSERT_EQ(manager.GetRegistry().GetFocused(), &next);
+    EditorCanvasInput adapter;
+    adapter.Dispatch(host, input, text.GetOperations(), window, {}, 1.0f, area, false);
+    EXPECT_EQ(manager.GetRegistry().GetFocused(), &next);
+    Draw();
+    EXPECT_NE(Run("中"), nullptr);
+}
+
 TEST_F(IconBrowserPanelTests, NativeDockCompositionPreviewsWithoutFilteringAndCommitsOnce)
 {
     Draw();

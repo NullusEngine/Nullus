@@ -44,7 +44,7 @@ endfunction()
 # IMGUI core parity tests. These link NLS_UI and exercise the Event/GUIState/GUIClip/GUIStyle surface
 # contract without a window, so a later GUIView host can depend on it without owning these tests.
 nls_test_sources(_sources Unit/UI/Core)
-add_executable(NullusIMGUICoreTests ${_sources})
+add_executable(NullusIMGUICoreTests ${_sources} "${CMAKE_SOURCE_DIR}/Tests/Support/NullusTestMain.cpp")
 target_compile_features(NullusIMGUICoreTests PRIVATE cxx_std_20)
 target_include_directories(NullusIMGUICoreTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Runtime
@@ -58,8 +58,11 @@ target_include_directories(NullusIMGUICoreTests PRIVATE
 # their temporary baked artifacts under the build tree.
 target_compile_definitions(NullusIMGUICoreTests PRIVATE
     NLS_ROOT_DIR="${CMAKE_SOURCE_DIR}"
-    NLS_BUILD_DIR="${CMAKE_BINARY_DIR}")
-target_link_libraries(NullusIMGUICoreTests PRIVATE NLS_UI GTest::gtest_main)
+    NLS_BUILD_DIR="${CMAKE_BINARY_DIR}"
+    $<$<BOOL:${NLS_ENABLE_TEST_HOOKS}>:NLS_ENABLE_TEST_HOOKS=1>)
+# Shares NullusTestMain with the other suites: it stops the worker threads before main returns, so
+# static destruction does not run while a pool thread can still lock a destroyed mutex.
+target_link_libraries(NullusIMGUICoreTests PRIVATE NLS_UI NLS_Engine NLS_Render GTest::gtest)
 set_target_properties(NullusIMGUICoreTests PROPERTIES FOLDER Tests/Integration/UICoreHosts RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/runtime")
 nls_copy_shared_runtime_to_target(NullusIMGUICoreTests)
 add_test(NAME NullusIMGUICoreTests COMMAND NullusIMGUICoreTests)

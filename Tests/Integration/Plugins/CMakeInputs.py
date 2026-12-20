@@ -14,6 +14,7 @@ work_parent.mkdir(parents=True, exist_ok=True)
 host_library, zstd_library, mode = sys.argv[5:8]
 base_library = sys.argv[8] if len(sys.argv) > 8 else ""
 generator = sys.argv[9] if len(sys.argv) > 9 else os.environ.get("CMAKE_GENERATOR", "")
+configuration = sys.argv[10] if len(sys.argv) > 10 and sys.argv[10] else "Debug"
 if generator:
     os.environ["CMAKE_GENERATOR"] = generator
 regeneration_target = "build.ninja" if generator.startswith("Ninja") else "ZERO_CHECK" if os.name == "nt" else "Game"
@@ -95,10 +96,10 @@ nls_attach_source_plugins(Game Game)
     assert (build / "approval-script.txt").read_text() == "trusted"
     registry = build / "Game.SourcePlugins.cpp"
     assert 'AddSourceFactory("FixtureSource"' in registry.read_text()
-    run([cmake, "--build", build, "--config", "Debug", "--target", "Game"])
+    run([cmake, "--build", build, "--config", configuration, "--target", "Game"])
     game = build / ("Game.exe" if os.name == "nt" else "Game")
-    if (build / "Debug" / game.name).is_file():
-        game = build / "Debug" / game.name
+    if (build / configuration / game.name).is_file():
+        game = build / configuration / game.name
     if mode == "Shared":
         libraries = [library for library in tool.parent.glob("*NullusPluginHostShared*")
                      if library.suffix.lower() in (".dll", ".so", ".dylib")]
@@ -109,11 +110,13 @@ nls_attach_source_plugins(Game Game)
     run([game, project])
     # Regeneration must reject stale package snapshots before compilation.
     lock = project / "Packages/packages-lock.json"; lock.write_text(lock.read_text() + "\n")
-    run([cmake, "--build", build, "--config", "Debug", "--target", "Game"], False)
+    run([cmake, "--build", build, "--config", configuration, "--target", "Game"], False)
     run([tool, project, "resolve"]); run([cmake, "-S", harness, "-B", build])
-    run([tool, project, "disable", data["id"]]); run([cmake, "--build", build, "--config", "Debug", "--target", regeneration_target])
+    run([tool, project, "disable", data["id"]])
+    run([cmake, "--build", build, "--config", configuration, "--target", regeneration_target])
     assert 'AddSourceFactory("FixtureSource"' not in registry.read_text()
-    run([tool, project, "enable", data["id"]]); run([cmake, "--build", build, "--config", "Debug", "--target", regeneration_target])
+    run([tool, project, "enable", data["id"]])
+    run([cmake, "--build", build, "--config", configuration, "--target", regeneration_target])
     assert 'AddSourceFactory("FixtureSource"' in registry.read_text()
     other_source = root / "OtherSource"; shutil.copytree(source, other_source)
     run([tool, project, "install-dir", other_source]); run([cmake, "-S", harness, "-B", build], False)
@@ -123,21 +126,21 @@ nls_attach_source_plugins(Game Game)
     (other_source / "build.py").write_text('from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text("changed")\n')
     run([tool, project, "install-dir", other_source])
     run([game, project], False)  # Previously compiled factory rejects the new input snapshot before any rebuild.
-    run([cmake, "--build", build, "--config", "Debug", "--target", regeneration_target], False)
+    run([cmake, "--build", build, "--config", configuration, "--target", regeneration_target], False)
     assert (build / "approval-script.txt").read_text() == "trusted"
     run([tool, project, "approve-build", data["id"]])
-    run([cmake, "--build", build, "--config", "Debug", "--target", regeneration_target])
+    run([cmake, "--build", build, "--config", configuration, "--target", regeneration_target])
     assert (build / "approval-script.txt").read_text() == "changed"
     if regeneration_target != "Game":
         run([game, project], False)  # Regeneration alone leaves the previous host executable in place.
-    run([cmake, "--build", build, "--config", "Debug", "--target", "Game"])
+    run([cmake, "--build", build, "--config", configuration, "--target", "Game"])
     run([game, project])
     # Update a build declaration without changing semantic version.
     (source / "CMakeLists.txt").write_text(declaration + "target_compile_definitions(FixtureSource PRIVATE UPDATED=1)\n")
     run([tool, project, "install-dir", source]); run([cmake, "-S", harness, "-B", build], False)
     run([tool, project, "approve-build", data["id"]]); run([cmake, "-S", harness, "-B", build])
     run([tool, project, "disable", data["id"]]); run([tool, project, "uninstall", data["id"]])
-    run([cmake, "--build", build, "--config", "Debug", "--target", regeneration_target])
+    run([cmake, "--build", build, "--config", configuration, "--target", regeneration_target])
     assert 'AddSourceFactory("FixtureSource"' not in registry.read_text()
     bad = root / "BadSDK"; bad.mkdir(); (bad / "bad.cpp").write_text("int bad() { return 0; }\n")
     (bad / "CMakeLists.txt").write_text(f'''cmake_minimum_required(VERSION 3.22)

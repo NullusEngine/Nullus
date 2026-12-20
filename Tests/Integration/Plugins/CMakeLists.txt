@@ -166,7 +166,8 @@ endif()
         add_test(NAME NullusPluginCMakeInputs${_mode}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeInputs.py"
                 "${NLS_PLUGIN_ROOT}" "$<TARGET_FILE:NullusPluginsTool${_mode}>" "${CMAKE_COMMAND}" "${CMAKE_CURRENT_BINARY_DIR}/cmake-tests"
-                "$<TARGET_LINKER_FILE:NullusPluginHost${_mode}>" "$<TARGET_LINKER_FILE:zstd>" "${_mode}" "${_base_link}" "${CMAKE_GENERATOR}")
+                "$<TARGET_LINKER_FILE:NullusPluginHost${_mode}>" "$<TARGET_LINKER_FILE:zstd>" "${_mode}" "${_base_link}"
+                "${CMAKE_GENERATOR}" "$<CONFIG>")
         set_tests_properties(NullusPluginCMakeInputs${_mode} PROPERTIES TIMEOUT 240)
     endif()
 endforeach()

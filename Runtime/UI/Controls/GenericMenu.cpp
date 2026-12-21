@@ -195,7 +195,7 @@ NLS::Maths::Rect GenericMenu::MeasurePopupBounds() const
             bounds.width = right - bounds.x;
             bounds.height = bottom - bounds.y;
             // A scrolling parent can move its child's anchor anywhere along the viewport.
-            if (parent.maxScroll > 0.0f)
+            if (parent.scrollRange.Maximum() > 0.0f)
             {
                 bounds.y = m_bounds.y;
                 bounds.height = m_bounds.height;
@@ -216,8 +216,8 @@ void GenericMenu::LayoutLevel(Level& level, const Level* parent) const
                                                   (std::min)((std::max)(kMinWidth, ContentWidth(*level.items) + m_padding * 2.0f),
                                                              (std::max)(1.0f, m_bounds.width));
     const float height = (std::min)(contentHeight, (std::max)(1.0f, heightLimit));
-    level.maxScroll = (std::max)(0.0f, contentHeight - height);
-    level.scroll = (std::clamp)(level.scroll, 0.0f, level.maxScroll);
+    level.scrollRange = {contentHeight, height};
+    level.scroll = level.scrollRange.Clamp(level.scroll);
 
     auto position = m_position;
     if (parent != nullptr)
@@ -312,13 +312,8 @@ void GenericMenu::EnsureHighlightVisible(Level& level)
     if (level.hover < 0 || static_cast<std::size_t>(level.hover) >= level.rects.size())
         return;
     const auto& rect = level.rects[static_cast<std::size_t>(level.hover)];
-    const float bodyTop = level.rect.y + m_padding;
-    const float bodyBottom = level.rect.y + level.rect.height - m_padding;
-    if (rect.y < bodyTop)
-        level.scroll = (std::max)(0.0f, level.scroll - (bodyTop - rect.y));
-    else if (rect.y + rect.height > bodyBottom)
-        level.scroll = (std::min)(level.maxScroll,
-            level.scroll + rect.y + rect.height - bodyBottom);
+    const float top = rect.y - level.rect.y + level.scroll - m_padding;
+    level.scroll = level.scrollRange.Reveal(level.scroll, top, top + rect.height + 2.0f * m_padding);
     LayoutAll();
 }
 
@@ -487,9 +482,9 @@ bool GenericMenu::Dispatch(const UIInputEvent& input)
         if (levelIndex == -2)
             return false;
         Level& level = levelIndex < 0 ? m_root : m_levels[static_cast<std::size_t>(levelIndex)];
-        if (level.maxScroll <= 0.0f)
+        if (level.scrollRange.Maximum() <= 0.0f)
             return true;
-        const float scroll = (std::clamp)(level.scroll - input.wheel * kScrollStep, 0.0f, level.maxScroll);
+        const float scroll = level.scrollRange.Advance(level.scroll, -input.wheel, kScrollStep);
         if (scroll != level.scroll)
         {
             CancelPendingSubmenu();

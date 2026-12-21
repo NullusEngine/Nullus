@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UI/Events/InputEventQueue.h"
+#include "UI/Layout/UIScrollRange.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
 #include "UI/UIDef.h"
 
@@ -119,7 +120,7 @@ private:
         NLS::Maths::Rect rect{};
         int hover = -1;
         float scroll = 0.0f;
-        float maxScroll = 0.0f;
+        UIScrollRange scrollRange{};
         bool opensLeft = false;
         std::size_t parentIndex = static_cast<std::size_t>(-1);
     };

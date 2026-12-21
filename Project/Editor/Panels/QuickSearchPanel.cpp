@@ -12,6 +12,7 @@
 #include <UI/Controls/ScrollView.h>
 #include <UI/Controls/TextField.h>
 #include <UI/Core/UIElement.h>
+#include <UI/Layout/UIScrollRange.h>
 
 #include <algorithm>
 #include <cctype>
@@ -374,7 +375,9 @@ std::unique_ptr<UI::UIElement> QuickSearchPanel::BuildContent(float width, float
         {
             const auto top = static_cast<float>(m_selectedIndex) * resultRowHeight;
             const auto bottom = top + resultRowHeight;
-            m_scrollOffset = (std::min)(top, (std::max)(m_scrollOffset, bottom - resultsHeight));
+            m_scrollOffset = UI::UIScrollRange{
+                resultRowHeight * static_cast<float>(m_results.size()), resultsHeight}
+                                 .Reveal(m_scrollOffset, top, bottom);
             m_revealSelection = false;
         }
         list->SetOffset({0.0f, m_scrollOffset});

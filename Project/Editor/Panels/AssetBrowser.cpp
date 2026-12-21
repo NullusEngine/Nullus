@@ -139,6 +139,7 @@
 #include "Rendering/Context/DriverAccess.h"
 #include "SceneSystem/SceneManager.h"
 #include <UI/Layout/UIScrollRange.h>
+#include <UI/Layout/UISelectionRange.h>
 #include <UI/Rendering/UiDrawDataSnapshot.h>
 #include <Rendering/RHI/Core/RHIRenderSurfaceConvention.h>
 #include "Rendering/Context/Driver.h"
@@ -10857,20 +10858,16 @@ void AssetBrowser::SelectProjectGridItem(const AssetBrowserItem& item, uint32_t 
     const auto target = ProjectBrowserSelectionTarget(item);
     if (extend && m_selectionAnchor && m_selectedProjectItem)
     {
-        const auto findRow = [&](const auto& identity)
+        const auto range = UI::FindSelectionRange(m_projectDisplayItems, *m_selectionAnchor, *m_selectedProjectItem, [](const auto& row, const auto& identity)
+                                                  { return AssetBrowserItemMatchesActionIdentity(row.item, identity); });
+        if (range)
         {
-            return std::find_if(m_projectDisplayItems.begin(), m_projectDisplayItems.end(), [&](const auto& row)
-                                { return AssetBrowserItemMatchesActionIdentity(row.item, identity); });
-        };
-        auto first = findRow(*m_selectionAnchor);
-        auto last = findRow(*m_selectedProjectItem);
-        if (first != m_projectDisplayItems.end() && last != m_projectDisplayItems.end())
-        {
-            if (last < first)
-                std::swap(first, last);
-            for (auto row = first; row <= last; ++row)
-                if (row->item.kind != AssetBrowserItemKind::Folder && !ProjectBrowserSelectionPathForItem(row->item).empty())
-                    selection.targets.push_back(ProjectBrowserSelectionTarget(row->item));
+            for (std::size_t index = range->first; index < range->end; ++index)
+            {
+                const auto& row = m_projectDisplayItems[index];
+                if (row.item.kind != AssetBrowserItemKind::Folder && !ProjectBrowserSelectionPathForItem(row.item).empty())
+                    selection.targets.push_back(ProjectBrowserSelectionTarget(row.item));
+            }
             selection.activeTarget = target;
             PublishBrowserSelection(std::move(selection));
             return;

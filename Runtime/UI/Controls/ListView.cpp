@@ -2,6 +2,7 @@
 
 #include "ListView.h"
 #include "UI/Layout/UIScrollRange.h"
+#include "UI/Layout/UISelectionRange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -158,14 +159,15 @@ void ListView::ApplyRangeSelection(uint32_t anchorIndex, uint32_t targetIndex)
     if (m_model == nullptr)
         return;
 
-    const uint32_t begin = std::min(anchorIndex, targetIndex);
-    const uint32_t end = std::max(anchorIndex, targetIndex);
+    const auto range = MakeSelectionRange(m_model->GetRowCount(), anchorIndex, targetIndex);
+    if (!range)
+        return;
 
     ListRow row{};
-    for (uint32_t index = begin; index <= end && index < m_model->GetRowCount(); ++index)
+    for (std::size_t index = range->first; index < range->end; ++index)
     {
         row = ListRow{};
-        m_model->GetRow(index, row);
+        m_model->GetRow(static_cast<uint32_t>(index), row);
         // A separator inside the range is not selected, but it does not break the range
         // either: the range is positional, and skipping a divider is less surprising
         // than refusing the whole gesture.

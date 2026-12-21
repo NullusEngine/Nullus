@@ -1,5 +1,7 @@
 #include "UI/Controls/CollectionControl.h"
 
+#include "UI/Layout/UISelectionRange.h"
+
 #include <algorithm>
 
 namespace NLS::UI
@@ -17,16 +19,15 @@ void SelectCollectionRow(
     if (index >= count)
         return;
 
-    if (range && !state.selection.empty())
+    const auto selectionRange = range && !state.selection.empty() ? MakeSelectionRange(count, state.anchor, index) : std::nullopt;
+    if (selectionRange)
     {
         // A range with no toggle modifier replaces rather than extends: a plain shift-click means "from the
         // anchor to here", not "and also everything that was already selected".
         if (!toggle)
             state.selection.clear();
 
-        const size_t first = (std::min)(state.anchor, index);
-        const size_t last = (std::max)(state.anchor, index);
-        for (size_t i = first; i <= last; ++i)
+        for (size_t i = selectionRange->first; i < selectionRange->end; ++i)
             state.selection.push_back(i);
     }
     else if (toggle)

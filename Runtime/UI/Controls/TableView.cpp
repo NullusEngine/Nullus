@@ -5,6 +5,7 @@
 #include "UI/Controls/Button.h"
 #include "UI/Controls/DisclosureArrow.h"
 #include "UI/Layout/UIScrollRange.h"
+#include "UI/Layout/UISelectionRange.h"
 
 #include <algorithm>
 #include <climits>
@@ -272,15 +273,15 @@ bool TableView::HandleKeyNavigation(const uint32_t keyCode, const uint32_t modif
     if (extend && m_selectionAnchorRow.has_value())
     {
         const uint32_t anchor = m_selectionAnchorRow.value();
-        const uint32_t first = (std::min)(anchor, next);
-        const uint32_t last = (std::max)(anchor, next);
+        const auto range = MakeSelectionRange(order.size(), anchor, next);
         std::vector<uint64_t> selection;
-        for (uint32_t index = first; index <= last; ++index)
-        {
-            TableRow selectedRow;
-            m_model->GetRow(order[index], selectedRow);
-            selection.push_back(selectedRow.rowId);
-        }
+        if (range)
+            for (std::size_t index = range->first; index < range->end; ++index)
+            {
+                TableRow selectedRow;
+                m_model->GetRow(order[index], selectedRow);
+                selection.push_back(selectedRow.rowId);
+            }
         SetSelectedRows(selection);
         return true;
     }

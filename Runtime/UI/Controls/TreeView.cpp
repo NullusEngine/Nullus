@@ -3,6 +3,7 @@
 #include "UI/Controls/DisclosureArrow.h"
 #include "UI/Documents/UIElementFactory.h"
 #include "UI/Layout/UIScrollRange.h"
+#include "UI/Layout/UISelectionRange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -298,11 +299,11 @@ bool TreeView::HandleKeyNavigation(const uint32_t keyCode, const uint32_t modifi
         if (extend && m_selectionAnchorRow.has_value())
         {
             const uint32_t anchor = m_selectionAnchorRow.value();
-            const uint32_t first = (std::min)(anchor, static_cast<uint32_t>(next));
-            const uint32_t last = (std::max)(anchor, static_cast<uint32_t>(next));
+            const auto range = MakeSelectionRange(m_rows.size(), anchor, static_cast<uint32_t>(next));
             std::vector<uint64_t> selection;
-            for (uint32_t row = first; row <= last; ++row)
-                selection.push_back(m_rows[row].nodeId);
+            if (range)
+                for (std::size_t row = range->first; row < range->end; ++row)
+                    selection.push_back(m_rows[row].nodeId);
             SetSelectedNodes(selection);
         }
         else

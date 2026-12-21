@@ -1,4 +1,5 @@
 #include "UI/Controls/ListView.h"
+#include "UI/Layout/UISelectionRange.h"
 
 #include <gtest/gtest.h>
 
@@ -23,6 +24,21 @@ namespace NLS::UI
 {
 namespace
 {
+TEST(UISelectionRangeTests, ResolvesValuesAndIndicesWithOneHalfOpenPolicy)
+{
+    const auto byIndex = MakeSelectionRange(5u, 4u, 2u);
+    ASSERT_TRUE(byIndex);
+    EXPECT_EQ(byIndex->first, 2u);
+    EXPECT_EQ(byIndex->end, 5u);
+
+    const std::vector<uint64_t> rows{10u, 20u, 30u, 40u};
+    const auto byValue = FindSelectionRange(rows, 40u, 20u);
+    ASSERT_TRUE(byValue);
+    EXPECT_EQ(byValue->first, 1u);
+    EXPECT_EQ(byValue->end, 4u);
+    EXPECT_FALSE(FindSelectionRange(rows, 40u, 99u));
+}
+
     // A model whose rows can include separators and disabled entries, so the tests can
     // cover the two cases that make navigation interesting.
     class FixedListModel final : public ListModel

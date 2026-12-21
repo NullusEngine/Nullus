@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Panels/HierarchySearch.h"
+#include <UI/Layout/UISelectionRange.h>
 
 #include <algorithm>
 #include <cctype>
@@ -106,13 +107,11 @@ struct HierarchyTreeState
     [[nodiscard]] std::vector<uint64_t> SelectRange(
         const std::vector<uint64_t>& visibleRows, const uint64_t anchor, const uint64_t clicked) const
     {
-        const auto first = std::find(visibleRows.begin(), visibleRows.end(), anchor);
-        const auto last = std::find(visibleRows.begin(), visibleRows.end(), clicked);
-        if (first == visibleRows.end() || last == visibleRows.end())
+        const auto range = NLS::UI::FindSelectionRange(visibleRows, anchor, clicked);
+        if (!range)
             return {clicked};
-        const auto begin = std::min(first, last);
-        const auto end = std::max(first, last);
-        return std::vector<uint64_t>(begin, end + 1);
+        return std::vector<uint64_t>(visibleRows.begin() + static_cast<std::ptrdiff_t>(range->first),
+                                     visibleRows.begin() + static_cast<std::ptrdiff_t>(range->end));
     }
 
     [[nodiscard]] std::vector<HierarchyVisibleRow> ProjectRows(

@@ -100,6 +100,9 @@ private:
         // ContainerWindow does: only the visibility changes, so opening a menu never pays for
         // CreateWindowEx + CreateSwapChainForHwnd again.
         bool open = false;
+        // A reused window still holds the previous opening's back buffers. It stays hidden until
+        // the new frame has been presented, so the old menu never flashes before the new one.
+        bool awaitingFirstPresent = false;
     };
 
     [[nodiscard]] Entry* Find(const NLS::UI::Panel& panel);

@@ -3126,7 +3126,7 @@ void SceneView::DrawSceneSelectionGesture(UI::Shape& shape, const Maths::Rect vi
     { CancelSceneSelectionGesture(true); return; }
     if (m_selectionGesture && GetEditorInputState(EditorInputAction::SceneCancel).pressed) return;
     const auto mouse = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(inputFrame.position);
-    if (m_selectionCapture.CanBegin(inputFrame.mousePressed[0]) && scene && HasViewportImageBounds() && IsMouseHoveringView(mouse) && !IsPointerOverSceneOverlay(mouse) && !GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated && !IsCameraControlActive() && !IsToolbarInteractionActive() && !ShouldSuppressScenePicking(m_gizmoInteraction) && !m_activeDraggedPrefabPayload)
+    if (m_selectionCapture.CanBegin(inputFrame.mousePressed[0]) && scene && HasViewportImageBounds() && IsMouseHoveringView(mouse) && !IsPointerOverSceneOverlay(mouse) && !GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated && !IsCameraControlActive() && !IsToolbarInteractionActive() && !ShouldSuppressScenePicking(m_gizmoInteraction) && !m_activeDraggedPrefabPayload && !m_popupCoversViewport)
     {
         CancelSceneSelectionGesture(false);
         SelectionGesture gesture;
@@ -3205,6 +3205,10 @@ void SceneView::DrawSceneSelectionGesture(UI::Shape& shape, const Maths::Rect vi
 bool SceneView::ShouldRequestPickingFrame() const
 {
     if (DoesShortcutSettingsWindowBlockSceneInput())
+        return false;
+    // A native popup above the viewport owns the pointer; picking under it would select the object
+    // the user is aiming at through the menu.
+    if (m_popupCoversViewport)
         return false;
 
     const bool pickingSuppressedByGizmo = ShouldSuppressScenePicking(m_gizmoInteraction);

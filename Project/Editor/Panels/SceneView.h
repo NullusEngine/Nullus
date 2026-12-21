@@ -131,6 +131,14 @@ namespace NLS::Editor
 		*/
 		virtual void Update(float p_deltaTime) override;
 		void UpdateCameraAfterUi(float deltaTime, bool uiConsumedPointer);
+        /**
+         * @brief Reports whether a popup surface (menu, dropdown host) covered the viewport this frame.
+         * @param covered True while a native popup owns the pointer above this panel.
+         * @note The popup window is a separate HWND, so the panel never receives its clicks; the
+         *       physical mouse position still lands inside the viewport and would otherwise start a
+         *       selection gesture or a picking readback underneath the menu.
+         */
+        void SetPopupCoversViewport(bool covered) { m_popupCoversViewport = covered; }
 		void EnsureRenderer() override;
         /**
          * @brief Warm the imported model cache while the pointer travels to the Scene View.
@@ -410,7 +418,7 @@ namespace NLS::Editor
         void SaveSceneOverlayLayout();
 		bool ShouldRequestPickingFrame() const;
 		void TryWriteValidationReadback();
-		void HandleViewportAssetDragDrop(const EditorAssetDragPayload* payload, bool delivered,
+		DragVisualMode HandleViewportAssetDragDrop(const EditorAssetDragPayload* payload, bool delivered,
 			std::optional<Maths::Vector2> localPointer = std::nullopt);
 		void UpdateActivePrefabDragInstance(const NLS::Editor::EditorAssetDragPayload& payload);
 		void TryRefreshActivePrefabDragHotCacheKey();
@@ -489,6 +497,9 @@ namespace NLS::Editor
         std::optional<SceneViewCameraSnapshot> m_cameraBeforeUiInput;
         float m_cameraFovBeforeUiInput = 0.0f;
         bool m_uiPointerConsumedForFrame = false;
+        // A native popup (menu, dropdown host) sits above this panel; its clicks never reach the
+        // panel, so a physical press inside the viewport must not start picking or a gesture.
+        bool m_popupCoversViewport = false;
         std::optional<uint64_t> m_lastCameraInputFrame;
         SceneViewMeshCache m_meshQueryCache;
         bool m_vertexSnapLatched = false;

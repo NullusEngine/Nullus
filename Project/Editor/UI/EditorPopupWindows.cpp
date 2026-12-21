@@ -231,9 +231,7 @@ void EditorPopupWindows::UpdateWindow(Entry& entry)
             entry.menuRegion = std::move(region);
     }
     if (entry.window->IsHidden())
-        entry.window->Show();
-    entry.window->Focus();
-    SetCapture(static_cast<HWND>(entry.window->GetNativeWindowHandle()));
+        entry.awaitingFirstPresent = true;
 #else
     (void)entry;
 #endif
@@ -415,6 +413,21 @@ void EditorPopupWindows::RenderFrames(NLS::Render::Driver& driver, const uint64_
         (void)NLS::Render::DriverUIAccess::PublishUiOnlyFrame(driver, entry->width, entry->height,
             nullptr, nullptr, false);
         (void)driver.ActivateSecondaryPlatformSwapchain(nullptr);
+        // Reveal the reused window only after this frame reached its swapchain. Showing it earlier
+        // displayed whatever the previous opening left in the back buffers, which read as the old
+        // menu flashing before the new one. Focus and pointer capture belong to the visible window,
+        // so they move here with the reveal.
+        if (entry->awaitingFirstPresent)
+        {
+            entry->awaitingFirstPresent = false;
+            if (entry->window != nullptr)
+            {
+                if (entry->window->IsHidden())
+                    entry->window->Show();
+                entry->window->Focus();
+                SetCapture(static_cast<HWND>(entry->window->GetNativeWindowHandle()));
+            }
+        }
     }
 #else
     (void)driver;

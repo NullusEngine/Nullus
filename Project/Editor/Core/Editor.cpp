@@ -4014,8 +4014,16 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         NLS_PROFILE_NAMED_SCOPE("SceneView::CameraInputAfterUi");
         const EditorCameraPerformanceStageScope stageScope(EditorCameraPerformanceStage::SceneViewUpdate);
         if (auto* sceneView = m_panelsManager.TryGetPanelAs<SceneView>("Scene View"))
-            sceneView->UpdateCameraAfterUi(deltaTime,
-                                           m_canvasInput.ConsumedPointerInput() || (m_nativeDockAreas != nullptr && m_nativeDockAreas->ConsumedPointerInput()));
+        {
+            // The popup lives in its own HWND, so its clicks never reach the panel; the physical
+            // pointer still lands inside the viewport, and without this the menu click would also
+            // pick and select the object behind it.
+            const bool popupOwnsPointer = m_popupWindows != nullptr && m_popupWindows->IsShowing();
+            sceneView->SetPopupCoversViewport(popupOwnsPointer);
+            const bool nativeConsumed = m_nativeDockAreas != nullptr && m_nativeDockAreas->ConsumedPointerInput();
+            const bool uiConsumedPointer = popupOwnsPointer || m_canvasInput.ConsumedPointerInput() || nativeConsumed;
+            sceneView->UpdateCameraAfterUi(deltaTime, uiConsumedPointer);
+        }
     }
     if (auto* icons = m_panelsManager.TryGetPanelAs<IconBrowser>("Icon Browser"))
         icons->SetRasterScale(scale.pixelsPerPoint);

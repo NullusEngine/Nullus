@@ -2350,7 +2350,7 @@ AssetBrowser::AssetBrowser
 			}
 			for (const auto& projectPath : changedProjectPaths)
 				ScheduleProjectAssetPreimportForPath(projectPath);
-			RebuildProjectAssetPresentationAfterWorkflow();
+			RequestRefresh();
 		});
 	}
 
@@ -6329,7 +6329,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                                 changed = MoveOrCopyProjectBrowserFileIntoFolder(source.projectRelativePath, targetAbsolute) || changed;
                         }
                         if (copyMode && changed)
-                            RebuildProjectAssetPresentationAfterWorkflow();
+                            RequestRefresh();
                     }
                     event.PreventDefault();
                     event.StopPropagation();
@@ -10681,7 +10681,7 @@ bool AssetBrowser::MoveOrCopyProjectBrowserFolderIntoFolder(
 
 	ScheduleProjectAssetPreimportForPath(
 		EditorAssetFolderFromAbsolutePath(m_projectAssetFolder, destination.string()));
-	RebuildProjectAssetPresentationAfterWorkflow();
+	RequestRefresh();
 	return true;
 }
 
@@ -10724,7 +10724,7 @@ bool AssetBrowser::MoveOrCopyProjectBrowserFileIntoFolder(
 		return false;
 
 	ScheduleProjectAssetPreimportForPath(EditorAssetPathFromAbsolutePath(m_projectAssetFolder, destination.string()));
-	RebuildProjectAssetPresentationAfterWorkflow();
+	RequestRefresh();
 	return true;
 }
 

@@ -2718,7 +2718,7 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
         {
             m_externalAssetDrag = false;
             m_dropTarget = {};
-            InvalidateBuild();
+            MarkContentDirty();
         }
         if (m_externalDragAutoExpanded)
         {
@@ -2734,6 +2734,7 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
     const auto target = GetExternalAssetDropTarget(localPosition);
     if (!m_externalAssetDrag)
     {
+        CloseContextMenu();
         m_expandedBeforeExternalDrag = m_treeState.expandedIds;
         m_externalDragAutoExpanded = false;
         m_externalDragHoverIdentity = 0u;
@@ -2787,7 +2788,8 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
         }
     }
 
-    InvalidateBuild();
+    // The release still needs the scene and object identities backing the displayed rows.
+    MarkContentDirty();
     const bool offerReplace = prefab && target.placement == DropPlacement::Upon && !m_dragReplaceMenuOpenedForDrag && IsHierarchyDragActionKeyDown();
     if (!delivered)
     {
@@ -2801,7 +2803,6 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
     m_externalDragHoverIdentity = 0u;
     m_externalDragAutoExpanded = false;
     m_expandedBeforeExternalDrag.clear();
-    InvalidateBuild();
     if (target.placement == DropPlacement::None || !NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         return DragVisualMode::Rejected;
 

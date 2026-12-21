@@ -1631,6 +1631,33 @@ TEST(RenderSceneCacheTests, MeshContentRevisionChangeInvalidatesRetainedPrimitiv
     EXPECT_EQ(changedSnapshot.primitiveRecords.front().modelBoundingSphere.radius, 4.0f);
 }
 
+TEST(RenderSceneCacheTests, TransientPreviewAdditionsShareOneFastAccessRevisionUntilQueried)
+{
+    NLS::Engine::Scene scene;
+    const auto initialRevision = scene.GetFastAccessComponentsRevision();
+    auto& cameraObject = scene.CreateEditorTransientGameObject("Camera");
+    auto* camera = cameraObject.AddComponent<NLS::Engine::CameraComponent>();
+    auto& first = scene.CreateEditorTransientGameObject("First");
+    first.AddComponent<NLS::Engine::MeshFilter>();
+    auto* renderer = first.AddComponent<NLS::Engine::MeshRenderer>();
+
+    ASSERT_NE(camera, nullptr);
+    EXPECT_EQ(scene.FindMainCamera(), camera);
+    EXPECT_EQ(scene.GetFastAccessComponentsRevision(), initialRevision + 1u);
+    const auto& components = scene.GetFastAccessComponents();
+    ASSERT_EQ(components.modelRenderers.size(), 1u);
+    EXPECT_EQ(components.modelRenderers.front(), renderer);
+
+    auto& second = scene.CreateEditorTransientGameObject("Second");
+    auto* next = second.AddComponent<NLS::Engine::MeshRenderer>();
+    EXPECT_EQ(scene.GetFastAccessComponentsRevision(), initialRevision + 2u);
+    ASSERT_EQ(components.modelRenderers.size(), 2u);
+    EXPECT_EQ(components.modelRenderers.back(), next);
+    ASSERT_TRUE(scene.DestroyGameObject(first));
+    ASSERT_EQ(scene.GetFastAccessComponents().modelRenderers.size(), 1u);
+    EXPECT_EQ(components.modelRenderers.front(), next);
+}
+
 TEST(RenderSceneCacheTests, DestroyedGameObjectInvalidatesFastAccessSoRenderSceneDropsPrimitive)
 {
     RenderableFixture fixture;

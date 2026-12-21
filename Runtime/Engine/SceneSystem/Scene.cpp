@@ -645,37 +645,43 @@ std::vector<std::reference_wrapper<Engine::GameObject>> Scene::FindGameObjectsBy
 
 Engine::CameraComponent* Scene::FindMainCamera() const
 {
-	for (auto* camera : m_fastAccessComponents.cameras)
-	{
-		if (!camera)
-			continue;
+    for (auto* camera : GetFastAccessComponents().cameras)
+    {
+        if (!camera)
+            continue;
 
-		auto* owner = camera->gameobject();
-		if (owner && owner->IsActive())
-		{
-			return camera;
-		}
-	}
+        auto* owner = camera->gameobject();
+        if (owner && owner->IsActive())
+        {
+            return camera;
+        }
+    }
 
-	for (auto* actor : m_gameobject)
-	{
-		if (actor && actor->IsActive())
-		{
-			if (auto* camera = actor->GetComponent<Engine::CameraComponent>())
-			{
-				return camera;
-			}
-		}
-	}
+    for (auto* actor : m_gameobject)
+    {
+        if (actor && actor->IsActive())
+        {
+            if (auto* camera = actor->GetComponent<Engine::CameraComponent>())
+            {
+                return camera;
+            }
+        }
+    }
 
-	return nullptr;
+    return nullptr;
 }
 
-void Scene::OnComponentAdded(Component* p_compononent)
+void Scene::OnComponentAdded(Component* component)
 {
-    RequestFastAccessComponentsRebuild();
+    // Preview objects arrive one component at a time. Rebuild once on the next
+    // query so creating a model does not rescan the scene for every component.
+    const auto* owner = component ? component->gameobject() : nullptr;
+    if (owner && owner->IsEditorTransient() && !m_isPlaying)
+        m_fastAccessComponentsValid = false;
+    else
+        RequestFastAccessComponentsRebuild();
     MarkRenderContentChanged();
-    ComponentAddedEvent.Invoke(p_compononent);
+    ComponentAddedEvent.Invoke(component);
 }
 
 void Scene::OnComponentRemoved(Component* p_compononent)

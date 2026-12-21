@@ -49,6 +49,19 @@ namespace NLS::Editor
     std::string assetIdentifier = {},
     std::string label = "Create Folder");
 
+/**
+ * @brief Stages an external directory for atomic publication as one undoable import.
+ * @param projectRoot Project containing the destination Assets directory.
+ * @param sourceDirectory External directory to copy without changing the original.
+ * @param destinationDirectory Vacant directory under the project Assets root.
+ * @return A prepared command, or null if the directory could not be staged safely.
+ * @note Performs recursive file I/O and should be prepared on a background worker.
+ */
+[[nodiscard]] UndoCommandPtr MakeImportDirectoryCommand(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& sourceDirectory,
+    const std::filesystem::path& destinationDirectory);
+
 // A regular source file and its optional .meta companion are one undo unit.
 // This deliberately excludes directories: directory moves/deletes also carry
 // project reference propagation that must be modelled as a transaction.

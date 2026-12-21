@@ -1249,21 +1249,19 @@ std::string SanitizeAssetBrowserName(std::string value)
 }
 
 std::filesystem::path BuildUniqueAssetPath(
-	const std::filesystem::path& folder,
-	const std::string& requestedName,
-	const std::string& extension)
+    const std::filesystem::path& folder,
+    const std::string& requestedName,
+    const std::string& extension)
 {
-	size_t suffix = 0u;
-	for (;;)
-	{
-		const auto name = suffix == 0u
-			? requestedName
-			: requestedName + " (" + std::to_string(suffix) + ")";
-		auto candidate = folder / (name + extension);
-		if (!NLS::Core::FilesystemQuery::Exists(candidate).value)
-			return candidate.lexically_normal();
-		++suffix;
-	}
+    size_t suffix = 0u;
+    for (;;)
+    {
+        const auto name = suffix == 0u ? requestedName : requestedName + " (" + std::to_string(suffix) + ")";
+        auto candidate = folder / (name + extension);
+        if (!NLS::Core::FilesystemQuery::Exists(candidate).value && !NLS::Core::FilesystemQuery::Exists(NLS::Core::GetAssetMetaPath(candidate)).value)
+            return candidate.lexically_normal();
+        ++suffix;
+    }
 }
 
 bool IsPathInsideOrEqual(
@@ -7451,61 +7449,67 @@ void AssetBrowser::ImportNewAssetsIntoFolder(const std::filesystem::path& destin
 }
 
 bool AssetBrowser::ImportExternalFilesIntoFolder(
-	const std::vector<std::filesystem::path>& sourcePaths,
-	const std::filesystem::path& destinationFolderInput)
+    const std::vector<std::filesystem::path>& sourcePaths,
+    const std::filesystem::path& destinationFolderInput)
 {
-	if (sourcePaths.empty())
-		return false;
+    if (sourcePaths.empty())
+        return false;
 
-	const auto destinationFolder = destinationFolderInput.lexically_normal();
-	const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
-	if (destinationFolder.empty() || projectRoot.empty() ||
-		!NLS::Core::FilesystemQuery::IsDirectory(destinationFolder).value)
-		return false;
+    const auto destinationFolder = destinationFolderInput.lexically_normal();
+    const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
+    if (destinationFolder.empty() || projectRoot.empty() || !NLS::Core::FilesystemQuery::IsDirectory(destinationFolder).value)
+        return false;
 
-	bool changed = false;
-	for (const auto& rawSource : sourcePaths)
-	{
-		auto source = rawSource.lexically_normal();
-		if (source.empty() || !NLS::Core::FilesystemQuery::Exists(source).value)
-			continue;
+    bool queued = false;
+    bool changed = false;
+    for (const auto& rawSource : sourcePaths)
+    {
+        auto source = rawSource.lexically_normal();
+        if (source.empty() || !NLS::Core::FilesystemQuery::Exists(source).value)
+            continue;
 
-		const bool isDirectory = NLS::Core::FilesystemQuery::IsDirectory(source).value;
-		const bool isFile = NLS::Core::FilesystemQuery::IsRegularFile(source).value;
-		if (!isDirectory && !isFile)
-			continue;
+        const bool isDirectory = NLS::Core::FilesystemQuery::IsDirectory(source).value;
+        const bool isFile = NLS::Core::FilesystemQuery::IsRegularFile(source).value;
+        if (!isDirectory && !isFile)
+            continue;
 
-		if (isDirectory)
-		{
-			NLS_LOG_WARNING(std::string("Folder import was rejected: ") +
-				kTransactionalReferenceSnapshotRequired);
-			continue;
-		}
-		const auto destination = BuildUniqueAssetPath(
-			destinationFolder,
-			source.stem().string(),
-			source.extension().string());
-		if (!ExecuteAssetBrowserUndoCommand(
-				NLS::Editor::MakeDuplicateCommand(
-					projectRoot,
-					source,
-					destination,
-					source.generic_string()),
-				"import"))
-			continue;
+        if (isDirectory)
+        {
+            if (source.filename().empty())
+                source = source.parent_path();
+            if (source.filename().empty() || IsPhysicalPathInsideEditorAssetRoot(source, projectRoot / "Assets"))
+                continue;
+            if (m_folderMoves.empty())
+                m_preparedMove = {};
+            m_folderMoves.push({source, destinationFolder, source.filename().string(), true});
+            queued = true;
+            continue;
+        }
+        const auto destination = BuildUniqueAssetPath(
+            destinationFolder,
+            source.stem().string(),
+            source.extension().string());
+        if (!ExecuteAssetBrowserUndoCommand(
+                NLS::Editor::MakeDuplicateCommand(
+                    projectRoot,
+                    source,
+                    destination,
+                    source.generic_string()),
+                "import"))
+            continue;
 
-		ScheduleProjectAssetPreimportForPath(EditorAssetPathFromAbsolutePath(m_projectAssetFolder, destination.string()));
-		changed = true;
-	}
+        ScheduleProjectAssetPreimportForPath(EditorAssetPathFromAbsolutePath(m_projectAssetFolder, destination.string()));
+        changed = true;
+    }
 
-	if (changed)
-		RebuildProjectAssetPresentationAfterWorkflow();
-	return changed;
+    if (changed)
+        RebuildProjectAssetPresentationAfterWorkflow();
+    return changed || queued;
 }
 
 bool AssetBrowser::PasteClipboardIntoCurrentFolder()
 {
-	std::vector<std::filesystem::path> paths = m_projectAssetClipboardPaths;
+    std::vector<std::filesystem::path> paths = m_projectAssetClipboardPaths;
 
 #ifdef _WIN32
 	if (paths.empty())
@@ -10673,12 +10677,18 @@ void AssetBrowser::PrepareFolderMove(const FolderMove& move)
 {
     try
     {
-        m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareMove", [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move]
-                                                       { return PrepareProjectRename(project, move.source, move.destination, move.identifier); });
+        m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareFolderOperation", [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move]
+                                                       {
+            if (move.importDirectory)
+            {
+                const auto target = BuildUniqueAssetPath(move.destination, move.identifier, "");
+                return MakeImportDirectoryCommand(project, move.source, target);
+            }
+            return PrepareProjectRename(project, move.source, move.destination, move.identifier); });
     }
     catch (const std::exception& error)
     {
-        NLS_LOG_WARNING("Failed to schedule asset move for " + move.identifier + ": " + error.what());
+        NLS_LOG_WARNING("Failed to schedule folder operation for " + move.identifier + ": " + error.what());
     }
 }
 
@@ -10692,7 +10702,7 @@ void AssetBrowser::PumpFolderMoves()
     {
         // Each command must see reference edits made by the preceding move.
         if (!m_moveTask.IsRunning())
-            m_moveTask = TryBeginEditorTask("Move Asset", move.identifier);
+            m_moveTask = TryBeginEditorTask(move.importDirectory ? "Import Folder" : "Move Asset", move.identifier);
         if (!m_preparedMove.valid())
             PrepareFolderMove(move);
         if (!m_preparedMove.valid())
@@ -10704,13 +10714,15 @@ void AssetBrowser::PumpFolderMoves()
         if (m_preparedMove.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return;
 
-        const bool moved = ExecuteAssetBrowserUndoCommand(m_preparedMove.get(), "move");
-        m_moveTask.Finish(moved ? EditorTaskState::Succeeded : EditorTaskState::Failed, move.identifier);
+        const bool applied = ExecuteAssetBrowserUndoCommand(m_preparedMove.get(), move.importDirectory ? "folder import" : "move");
+        m_moveTask.Finish(applied ? EditorTaskState::Succeeded : EditorTaskState::Failed, move.identifier);
+        if (applied && move.importDirectory)
+            RebuildProjectAssetPresentationAfterWorkflow();
     }
     catch (const std::exception& error)
     {
         m_moveTask.Finish(EditorTaskState::Failed, error.what());
-        NLS_LOG_WARNING("Asset move failed for " + move.identifier + ": " + error.what());
+        NLS_LOG_WARNING("Folder operation failed for " + move.identifier + ": " + error.what());
     }
     m_folderMoves.pop();
 }

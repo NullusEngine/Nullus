@@ -1,4 +1,5 @@
 #include "Undo/AssetFileUndo.h"
+#include "Assets/EditorAssetPath.h"
 #include "Core/Filesystem/FileSystem.h"
 #include "Undo/AssetUndoScope.h"
 #include "Undo/EditorUndoMutationContext.h"
@@ -1104,12 +1105,25 @@ private:
     NLS::Core::AssetId m_id;
 };
 
+struct StagedAssetDirectory
+{
+    std::filesystem::path path;
+    TreeSnapshot snapshot;
+
+    ~StagedAssetDirectory()
+    {
+        if (!path.empty())
+            (void)Core::GetFileSystem().Delete(path.string(), true);
+    }
+};
+
 class CreateAssetDirectoryCommand final : public IEditorUndoCommand
 {
 public:
-    CreateAssetDirectoryCommand(UndoCommandInfo info, std::filesystem::path directory)
+    CreateAssetDirectoryCommand(UndoCommandInfo info, std::filesystem::path directory, std::unique_ptr<StagedAssetDirectory> staged = {})
         : m_info(std::move(info))
         , m_directory(Normalize(directory))
+        , m_staged(std::move(staged))
     {
     }
 
@@ -1126,14 +1140,18 @@ public:
         {
             if (!HasExistingParentDirectory(m_directory))
                 return UndoValidationResult::Conflict("The target asset folder no longer exists.");
-            return !NLS::Core::FilesystemQuery::Exists(m_directory).value
-                ? UndoValidationResult::Ready()
-                : UndoValidationResult::Conflict("The created folder path is already occupied.");
+            if (m_staged && !Core::FilesystemQuery::IsDirectory(m_staged->path).value)
+                return UndoValidationResult::Conflict("The staged import is no longer available.");
+            return TreeDestinationIsVacant(m_directory) ? UndoValidationResult::Ready() : UndoValidationResult::Conflict("The created folder path is already occupied.");
         }
 
         std::error_code error;
         if (!NLS::Core::FilesystemQuery::IsDirectory(m_directory).value)
             return UndoValidationResult::Conflict("The created folder no longer exists.");
+        if (m_staged)
+        {
+            return TreeMatches(m_staged->snapshot, m_directory) ? UndoValidationResult::Ready() : UndoValidationResult::Conflict("The imported folder changed outside the Undo timeline.");
+        }
         const bool empty = std::filesystem::is_empty(m_directory, error);
         return !error && empty
             ? UndoValidationResult::Ready()
@@ -1147,6 +1165,16 @@ public:
         UndoCompletion) override
     {
         NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("creating or removing an asset folder");
+        if (m_staged)
+        {
+            const bool publish = direction == UndoDirection::Redo;
+            const auto& source = publish ? m_staged->path : m_directory;
+            const auto& destination = publish ? m_directory : m_staged->path;
+            std::string diagnostic;
+            if (!TreeDestinationIsVacant(destination) || !Core::GetFileSystem().AtomicMove(source.string(), destination.string(), &diagnostic))
+                return UndoStartResult::Failed("Could not move imported folder to " + destination.string() + ". " + diagnostic);
+            return UndoStartResult::Completed();
+        }
         std::error_code error;
         if (direction == UndoDirection::Redo)
         {
@@ -1181,6 +1209,7 @@ public:
 private:
     UndoCommandInfo m_info;
     std::filesystem::path m_directory;
+    std::unique_ptr<StagedAssetDirectory> m_staged;
 };
 
 class DuplicateAssetFileCommand final : public IEditorUndoCommand
@@ -1950,6 +1979,69 @@ UndoCommandPtr MakeCreateDirectoryCommand(
             std::move(assetIdentifier),
             0u),
         directory);
+}
+
+UndoCommandPtr MakeImportDirectoryCommand(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& sourceDirectory,
+    const std::filesystem::path& destinationDirectory)
+{
+    namespace fs = std::filesystem;
+    const auto source = Normalize(sourceDirectory);
+    const auto destination = Normalize(destinationDirectory);
+    const auto assets = Normalize(projectRoot / "Assets");
+    const auto stagingRoot = projectRoot / "Library" / "Editor" / "UndoTrash" / "imports";
+    std::error_code error;
+    if (projectRoot.empty() || source.empty() || !fs::is_directory(fs::symlink_status(source, error)) || !IsDescendantPath(assets, destination) || !IsPhysicalPathInsideEditorAssetRoot(destination, assets) || !HasExistingParentDirectory(destination) || !TreeDestinationIsVacant(destination) || IsPhysicalPathInsideEditorAssetRoot(source, assets) || IsPhysicalPathInsideEditorAssetRoot(stagingRoot, source) || !IsPhysicalPathInsideEditorAssetRoot(stagingRoot, projectRoot))
+        return {};
+
+    const auto stage = stagingRoot / Core::AssetId::New().ToString();
+    auto staged = std::make_unique<StagedAssetDirectory>();
+    if (!fs::create_directories(stage, error))
+        return {};
+    staged->path = stage;
+
+    std::vector<fs::path> files;
+    for (fs::recursive_directory_iterator it(source, error), end; it != end && !error; it.increment(error))
+    {
+        const auto status = it->symlink_status(error);
+        const auto& path = it->path();
+        if (error || !IsPhysicalPathInsideEditorAssetRoot(path, source))
+            return {};
+        const auto relative = path.lexically_relative(source);
+        if (fs::is_directory(status))
+        {
+            if (!fs::create_directory(stage / relative, error))
+                return {};
+            continue;
+        }
+        if (!fs::is_regular_file(status))
+            return {};
+        if (path.extension() != ".meta")
+            files.push_back(relative);
+    }
+    if (error)
+        return {};
+
+    for (const auto& relative : files)
+    {
+        const auto from = source / relative;
+        const auto to = stage / relative;
+        if (!Core::GetFileSystem().Copy(from.string(), to.string(), Core::CopyOverwritePolicy::kFail, nullptr))
+            return {};
+        auto meta = Core::AssetMeta::CreateForAsset(destination / relative);
+        if (auto previous = Core::AssetMeta::Load(Core::GetAssetMetaPath(from)))
+            meta.settings = std::move(previous->settings);
+        if (!meta.Save(Core::GetAssetMetaPath(to)))
+            return {};
+    }
+
+    auto snapshot = CaptureTreeSnapshot(stage, false);
+    if (!snapshot)
+        return {};
+    staged->snapshot = std::move(*snapshot);
+    auto info = BuildCreateOperationInfo("Import Folder", projectRoot, destination, destination.filename().string(), sizeof(CreateAssetDirectoryCommand));
+    return std::make_unique<CreateAssetDirectoryCommand>(std::move(info), destination, std::move(staged));
 }
 
 UndoCommandPtr MakeDuplicateCommand(

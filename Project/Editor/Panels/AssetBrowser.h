@@ -751,14 +751,15 @@ private:
     NLS::Editor::AssetBrowserPoint m_contextMenuAnchor;
     std::optional<NLS::Editor::AssetBrowserItem> m_pressedDragItem;
     std::vector<NLS::Editor::AssetBrowserItem> m_dragSourceItems;
-    /// @brief A queued move owns its paths independently of the displayed entries.
+    /// @brief A queued folder operation owns its paths independently of the displayed entries.
     struct FolderMove
     {
         std::filesystem::path source;
         std::filesystem::path destination;
         std::string identifier;
+        bool importDirectory = false;
     };
-    /// @brief Schedules the read-only part of the move independently of pointer capture.
+    /// @brief Prepares a move or stages an external import outside the UI thread.
     /// @param move Source and destination to validate and scan for references.
     void PrepareFolderMove(const FolderMove& move);
     std::queue<FolderMove> m_folderMoves;

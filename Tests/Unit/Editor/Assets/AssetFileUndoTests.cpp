@@ -58,6 +58,61 @@ std::string ReadText(const std::filesystem::path& path)
 }
 } // namespace
 
+TEST(AssetFileUndoTests, ExternalFolderImportPublishesOneTreeAndRestoresStableIdsWithoutOriginal)
+{
+    TemporaryAssetProject project;
+    const auto source = project.root / "External";
+    const auto destination = project.root / "Assets" / "Bistro";
+    std::filesystem::create_directories(source / "Textures" / "Empty");
+    const auto texture = std::filesystem::path("Textures") / "Surface.dds";
+    WriteText(source / "Scene.fbx", "Textures/Surface.dds");
+    WriteText(source / texture, "pixels");
+    auto original = NLS::Core::AssetMeta::CreateForAsset(source / texture);
+    original.settings["TEXTURE_FILTER_MODE"] = "point";
+    ASSERT_TRUE(original.Save(NLS::Core::GetAssetMetaPath(source / texture)));
+
+    auto command = MakeImportDirectoryCommand(project.root, source, destination);
+    EXPECT_FALSE(std::filesystem::exists(destination));
+    EditorUndoService undo;
+    ASSERT_TRUE(undo.Execute(std::move(command)).Succeeded());
+    EXPECT_EQ(ReadText(destination / "Scene.fbx"), "Textures/Surface.dds");
+    EXPECT_TRUE(std::filesystem::is_directory(destination / "Textures" / "Empty"));
+    EXPECT_TRUE(std::filesystem::exists(destination / "Scene.fbx.meta"));
+    EXPECT_FALSE(std::filesystem::exists(source / "Scene.fbx.meta"));
+    const auto metaPath = NLS::Core::GetAssetMetaPath(destination / texture);
+    const auto imported = NLS::Core::AssetMeta::Load(metaPath);
+    ASSERT_TRUE(imported);
+    EXPECT_NE(imported->id, original.id);
+    EXPECT_EQ(imported->settings, original.settings);
+    ASSERT_EQ(undo.RequestUndo().state, UndoRequestState::Completed);
+    EXPECT_FALSE(std::filesystem::exists(destination));
+    EXPECT_EQ(ReadText(source / texture), "pixels");
+    std::filesystem::rename(source, project.root / "Moved");
+    ASSERT_EQ(undo.RequestRedo().state, UndoRequestState::Completed);
+    EXPECT_EQ(NLS::Core::AssetMeta::Load(metaPath), imported);
+    EXPECT_EQ(ReadText(destination / texture), "pixels");
+    WriteText(destination / "User.txt", "keep");
+    EXPECT_NE(undo.RequestUndo().state, UndoRequestState::Completed);
+    EXPECT_EQ(ReadText(destination / "User.txt"), "keep");
+}
+
+TEST(AssetFileUndoTests, ExternalFolderImportRejectsOccupiedAndRecursiveDestinations)
+{
+    TemporaryAssetProject project;
+    const auto assets = project.root / "Assets";
+    const auto source = project.root / "External";
+    std::filesystem::create_directory(source);
+    WriteText(source / "Scene.fbx", "scene");
+    EXPECT_FALSE(MakeImportDirectoryCommand(project.root, project.root, assets / "nested"));
+    EXPECT_FALSE(MakeImportDirectoryCommand(project.root, source, project.root / "outside"));
+    auto command = MakeImportDirectoryCommand(project.root, source, assets / "Model");
+    std::filesystem::create_directory(assets / "Model");
+    WriteText(assets / "Model" / "User.txt", "keep");
+    EditorUndoService undo;
+    EXPECT_FALSE(undo.Execute(std::move(command)).Succeeded());
+    EXPECT_EQ(ReadText(assets / "Model" / "User.txt"), "keep");
+}
+
 TEST(AssetFileUndoTests, CreateFileRoundTripsPayloadAndStableMeta)
 {
     TemporaryAssetProject project;

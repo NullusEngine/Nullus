@@ -1926,14 +1926,12 @@ bool RenderScene::SynchronizeProxyPrimitives(
 			if (freeStableIndex != m_freeStableObjectIndices.end())
 				m_freeStableObjectIndices.erase(freeStableIndex);
 
-			primitive = {};
-			primitive.proxyHandle = proxyHandle;
-			primitive.handle = {
-				m_sceneId,
-				static_cast<uint32_t>(primitiveIndex),
-				proxyHandle.generation
-			};
-			primitive.occupied = true;
+            // Proxy generations are local to the source scene. This slot survives scene switches.
+            const auto generation = IncrementPrimitiveGeneration(primitive.handle.generation);
+            primitive = {};
+            primitive.proxyHandle = proxyHandle;
+            primitive.handle = {m_sceneId, proxyHandle.index, generation};
+            primitive.occupied = true;
 			primitive.tombstoned = false;
 			primitive.stableObjectIndex = proxyHandle.index <
 				NLS::Render::GetMaxObjectDataCount()

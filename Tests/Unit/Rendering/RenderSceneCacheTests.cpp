@@ -1501,6 +1501,43 @@ TEST(RenderSceneCacheTests, MutableTransformAccessUpdatesPrimitiveWorldMatrixWit
     EXPECT_EQ(renderScene.GatherVisibleCommands({}).opaques.size(), 1u);
 }
 
+TEST(RenderSceneCacheTests, SceneSwitchInvalidatesObjectDataWhenProxySlotsAndTransformRevisionsMatch)
+{
+    RenderableFixture edit;
+    edit.meshRenderer->gameobject()->GetTransform()->SetLocalPosition({2.0f, 0.0f, 0.0f});
+    NLS::Engine::Scene play;
+    auto& actor = play.CreateGameObject("Play Actor");
+    actor.AddComponent<NLS::Engine::MeshFilter>()->SetMesh(edit.mesh);
+    actor.AddComponent<NLS::Engine::MeshRenderer>()->FillWithMaterial(edit.material);
+    actor.GetTransform()->SetLocalPosition({-3.0f, 0.0f, 0.0f});
+
+    NLS::Engine::RenderScene renderScene;
+    NLS::Engine::RenderSceneSyncOptions options;
+    options.defaultMaterial = &edit.material;
+    const auto capture = [&](NLS::Engine::Scene& scene, NLS::Engine::EngineDrawableDescriptor& descriptor)
+    {
+        NLS::Tests::SynchronizeSceneForTest(renderScene, scene, options);
+        const auto visible = renderScene.GatherVisibleCommands({});
+        if (visible.opaques.size() != 1u || !visible.opaques.front().second.TryGetDescriptor(descriptor))
+            return false;
+        return descriptor.HasCompleteTrustedSingleObjectDataRevision();
+    };
+
+    NLS::Engine::EngineDrawableDescriptor before;
+    NLS::Engine::EngineDrawableDescriptor during;
+    NLS::Engine::EngineDrawableDescriptor after;
+    ASSERT_TRUE(capture(edit.scene, before));
+    ASSERT_TRUE(capture(play, during));
+    ASSERT_EQ(before.objectIndex, during.objectIndex);
+    ASSERT_EQ(before.transformRevision, during.transformRevision);
+    ASSERT_FALSE(NLS::Maths::Matrix4::AreEquals(before.modelMatrix, during.modelMatrix));
+    EXPECT_NE(before.stableSceneIdentity, during.stableSceneIdentity);
+
+    ASSERT_TRUE(capture(edit.scene, after));
+    EXPECT_NE(during.stableSceneIdentity, after.stableSceneIdentity);
+    EXPECT_TRUE(NLS::Maths::Matrix4::AreEquals(before.modelMatrix, after.modelMatrix));
+}
+
 TEST(RenderSceneCacheTests, ParentMotionAdvancesChildTrustedTransformRevisionWithoutCommandRebuild)
 {
     RenderableFixture fixture;

@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
-#include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -122,14 +122,15 @@ struct ReferenceFileSnapshot
 
 [[nodiscard]] std::optional<std::string> ReadContents(const std::filesystem::path& path)
 {
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = input.tellg();
+    if (size < 0 || size > (std::numeric_limits<std::streamsize>::max)())
         return std::nullopt;
 
-    std::string contents {
-        std::istreambuf_iterator<char>(input),
-        std::istreambuf_iterator<char>()};
-    return input.good() || input.eof() ? std::optional<std::string>(std::move(contents)) : std::nullopt;
+    std::string contents(static_cast<size_t>(size), '\0');
+    if (!input.seekg(0) || !input.read(contents.data(), size) || input.peek() != std::char_traits<char>::eof() || input.bad())
+        return std::nullopt;
+    return contents;
 }
 
 [[nodiscard]] bool WriteContentsAtomically(
@@ -204,7 +205,28 @@ struct ReferenceFileSnapshot
     return snapshot.directory ? root / file.relativePath : root;
 }
 
-[[nodiscard]] std::optional<TreeSnapshot> CaptureTreeSnapshot(const std::filesystem::path& root)
+[[nodiscard]] std::optional<TreeFileSnapshot> CaptureTreeFile(const std::filesystem::path& path, const bool captureContents)
+{
+    TreeFileSnapshot file;
+    if (captureContents)
+    {
+        auto contents = ReadContents(path);
+        if (!contents)
+            return std::nullopt;
+        file.contents = std::move(*contents);
+        file.fingerprint = MakeFingerprint(file.contents);
+    }
+    else
+    {
+        const auto fingerprint = ReadFingerprint(path);
+        if (!fingerprint)
+            return std::nullopt;
+        file.fingerprint = *fingerprint;
+    }
+    return file;
+}
+
+[[nodiscard]] std::optional<TreeSnapshot> CaptureTreeSnapshot(const std::filesystem::path& root, const bool captureContents)
 {
     TreeSnapshot snapshot;
     std::error_code error;
@@ -213,18 +235,18 @@ struct ReferenceFileSnapshot
     if (!snapshot.directory && (!NLS::Core::FilesystemQuery::IsRegularFile(root).value))
         return std::nullopt;
 
-    const auto appendFile = [&snapshot, &root](const std::filesystem::path& path) -> bool
+    const auto appendFile = [&snapshot, &root, captureContents](const std::filesystem::path& path) -> bool
     {
-        const auto contents = ReadContents(path);
-        if (!contents.has_value())
+        auto file = CaptureTreeFile(path, captureContents);
+        if (!file)
             return false;
-        TreeFileSnapshot file;
-        file.relativePath = snapshot.directory ? path.lexically_relative(root) : std::filesystem::path {};
-        if (file.relativePath.empty() && snapshot.directory)
-            return false;
-        file.contents = *contents;
-        file.fingerprint = MakeFingerprint(file.contents);
-        snapshot.files.push_back(std::move(file));
+        if (snapshot.directory)
+        {
+            file->relativePath = path.lexically_relative(root);
+            if (file->relativePath.empty())
+                return false;
+        }
+        snapshot.files.push_back(std::move(*file));
         return true;
     };
 
@@ -261,10 +283,9 @@ struct ReferenceFileSnapshot
     {
         if (error || !NLS::Core::FilesystemQuery::IsRegularFile(metaPath).value)
             return std::nullopt;
-        const auto contents = ReadContents(metaPath);
-        if (!contents.has_value())
+        snapshot.rootMeta = CaptureTreeFile(metaPath, captureContents);
+        if (!snapshot.rootMeta)
             return std::nullopt;
-        snapshot.rootMeta = TreeFileSnapshot {{}, *contents, MakeFingerprint(*contents)};
     }
     else if (error)
     {
@@ -283,7 +304,7 @@ struct ReferenceFileSnapshot
     const TreeSnapshot& expected,
     const std::filesystem::path& root)
 {
-    const auto current = CaptureTreeSnapshot(root);
+    const auto current = CaptureTreeSnapshot(root, false);
     if (!current.has_value() || current->directory != expected.directory ||
         current->directories != expected.directories || current->files.size() != expected.files.size() ||
         current->rootMeta.has_value() != expected.rootMeta.has_value())
@@ -353,12 +374,11 @@ struct ReferenceFileSnapshot
     aliases.push_back("/" + assetsRelative);
     aliases.push_back("Assets/" + assetsRelative);
     aliases.push_back(assetsRelative);
-    std::sort(aliases.begin(), aliases.end());
-    aliases.erase(std::unique(aliases.begin(), aliases.end()), aliases.end());
+    // Source and destination aliases are paired by path convention, regardless of lexical order.
     return aliases;
 }
 
-[[nodiscard]] std::string RewriteReferenceTokens(
+[[nodiscard]] std::optional<std::string> RewriteReferenceTokens(
     const std::string_view contents,
     const std::map<std::string, std::string, std::less<>>& replacements)
 {
@@ -375,7 +395,7 @@ struct ReferenceFileSnapshot
         if (close == std::string_view::npos)
             break;
 
-        const auto found = replacements.find(std::string(contents.substr(open + 1u, close - open - 1u)));
+        const auto found = replacements.find(contents.substr(open + 1u, close - open - 1u));
         // Scan independently from the next source span to copy. An unmatched
         // token still belongs in that span when a later token is replaced.
         scanCursor = close + 1u;
@@ -390,7 +410,7 @@ struct ReferenceFileSnapshot
     }
 
     if (!changed)
-        return std::string(contents);
+        return std::nullopt;
     rewritten.append(contents.substr(copiedCursor));
     return rewritten;
 }
@@ -476,11 +496,11 @@ struct ReferenceFileSnapshot
         if (deleting && IsPathInTree(tree, source, beforePath))
             continue;
 
-        const auto beforeContents = ReadContents(beforePath);
+        auto beforeContents = ReadContents(beforePath);
         if (!beforeContents.has_value())
             return std::nullopt;
-        const auto afterContents = RewriteReferenceTokens(*beforeContents, *replacements);
-        if (afterContents == *beforeContents)
+        auto afterContents = RewriteReferenceTokens(*beforeContents, *replacements);
+        if (!afterContents)
             continue;
 
         ReferenceFileSnapshot snapshot;
@@ -488,8 +508,8 @@ struct ReferenceFileSnapshot
         snapshot.afterPath = IsPathInTree(tree, source, beforePath)
             ? TranslateTreePath(tree, source, destination, beforePath)
             : beforePath;
-        snapshot.beforeContents = *beforeContents;
-        snapshot.afterContents = std::move(afterContents);
+        snapshot.beforeContents = std::move(*beforeContents);
+        snapshot.afterContents = std::move(*afterContents);
         snapshot.beforeFingerprint = MakeFingerprint(snapshot.beforeContents);
         snapshot.afterFingerprint = MakeFingerprint(snapshot.afterContents);
         snapshots.push_back(std::move(snapshot));
@@ -1701,7 +1721,7 @@ void AddMutationAffected(UndoCommandInfo& info, const std::filesystem::path& pat
     size_t estimatedBytes = 0u;
     for (const auto& file : beforeTree.files)
     {
-        estimatedBytes += file.contents.size();
+        estimatedBytes += static_cast<size_t>(file.fingerprint.size);
         const auto beforePath = SnapshotFilePath(beforeTree, source, file);
         AddMutationAffected(info, beforePath);
         if (beforePath.extension() == ".meta")
@@ -1717,11 +1737,11 @@ void AddMutationAffected(UndoCommandInfo& info, const std::filesystem::path& pat
             fileAssetId);
     }
     for (const auto& file : afterTree.files)
-        estimatedBytes += file.contents.size();
+        estimatedBytes += static_cast<size_t>(file.fingerprint.size);
     if (beforeTree.rootMeta.has_value())
-        estimatedBytes += beforeTree.rootMeta->contents.size();
+        estimatedBytes += static_cast<size_t>(beforeTree.rootMeta->fingerprint.size);
     if (afterTree.rootMeta.has_value())
-        estimatedBytes += afterTree.rootMeta->contents.size();
+        estimatedBytes += static_cast<size_t>(afterTree.rootMeta->fingerprint.size);
     for (const auto& reference : references)
     {
         estimatedBytes += reference.beforeContents.size() + reference.afterContents.size();
@@ -1806,7 +1826,7 @@ UndoCommandPtr MakeProjectAssetMutationCommand(
         return {};
     }
 
-    const auto beforeTree = CaptureTreeSnapshot(source);
+    const auto beforeTree = CaptureTreeSnapshot(source, deleting);
     if (!beforeTree.has_value())
         return {};
     if (!deleting)

@@ -207,6 +207,7 @@ struct AssetDatabaseRefreshSchedulingDecision
 {
     bool startRefresh = false;
     bool queueRefreshAfterInFlight = false;
+    bool retainPublishedPresentation = false;
 };
 
 enum class AssetBrowserAsyncRefreshStatus
@@ -1461,11 +1462,19 @@ bool CanMovePhysicalProjectAssetFolderIntoFolder(
     const std::filesystem::path& sourceFolder,
     const std::filesystem::path& targetFolder);
 
-bool CanMoveProjectBrowserResourcePathIntoFolder(
+/**
+ * @brief Checks whether an entry can be dropped into another project folder.
+ * @param assetsRoot Absolute project Assets directory.
+ * @param item Dragged entry.
+ * @param targetFolder Absolute destination directory.
+ * @param copy Whether to create a copy.
+ * @return True if the drop is valid and will not overwrite an existing asset.
+ */
+[[nodiscard]] bool CanDropProjectBrowserItemIntoFolder(
     const std::filesystem::path& assetsRoot,
-    const std::string& sourceResourcePath,
+    const AssetBrowserItem& item,
     const std::filesystem::path& targetFolder,
-    bool sourceIsFolder);
+    bool copy);
 
 std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     const AssetBrowserItem& item,

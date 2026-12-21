@@ -21,6 +21,8 @@
 #include <vector>
 
 #include <Core/AssetFileWatcher.h>
+#include "Core/EditorTaskProgressService.h"
+#include "Undo/EditorUndoService.h"
 #include <UI/Panels/Panel.h>
 #include <Rendering/Resources/Loaders/TextureLoader.h>
 #include <Rendering/RHI/RHITypes.h>
@@ -222,7 +224,7 @@ public:
     void SetAssetDragStarter(AssetDragStarter starter) { m_assetDragStarter = std::move(starter); }
 
     /// @brief Reports the file operation previewed by the browser's own folder drag.
-    /// @return Copy or move for an active target, otherwise no local operation.
+    /// @return Copy or move for a valid target, rejected for an invalid target, or none when idle.
     [[nodiscard]] DragVisualMode GetFolderDragMode() const;
     // Reveals an asset in the browser (select and ping): switches to its folder, selects it and
     // flashes a highlight. `projectRelativePath` is "Assets/...".
@@ -543,12 +545,11 @@ private:
     [[nodiscard]] std::vector<UI::GenericMenuItem> BuildCreateMenuItems(
         const std::string& targetProjectRelativeFolder,
         const std::filesystem::path& targetAbsoluteFolder);
-    bool MoveOrCopyProjectBrowserFolderIntoFolder(
-        const std::string& receivedProjectRelativeFolder,
-        const std::filesystem::path& targetAbsoluteFolder);
-    bool MoveOrCopyProjectBrowserFileIntoFolder(
-        const std::string& receivedResourcePath,
-        const std::filesystem::path& targetAbsoluteFolder);
+    /// @brief Updates the shared hover and release destination for a browser drag.
+    /// @param event Pointer sample in panel coordinates.
+    void UpdateFolderDragTarget(const UI::UIEvent& event);
+    /// @brief Applies completed file commands and starts the next reference scan.
+    void PumpFolderMoves();
     bool CopyProjectBrowserItemToFolder(
         const NLS::Editor::AssetBrowserItem& item,
         const std::filesystem::path& targetAbsoluteFolder);
@@ -744,6 +745,16 @@ private:
     NLS::Editor::AssetBrowserPoint m_contextMenuAnchor;
     std::optional<NLS::Editor::AssetBrowserItem> m_pressedDragItem;
     std::vector<NLS::Editor::AssetBrowserItem> m_dragSourceItems;
+    /// @brief A queued move owns its paths independently of the displayed entries.
+    struct FolderMove
+    {
+        std::filesystem::path source;
+        std::filesystem::path destination;
+        std::string identifier;
+    };
+    std::queue<FolderMove> m_folderMoves;
+    std::future<UndoCommandPtr> m_preparedMove;
+    EditorTaskHandle m_moveTask;
     std::string m_dropTargetFolderPath;
     std::string m_dropTargetHoverPath;
     double m_dropTargetHoverSince = 0.0;

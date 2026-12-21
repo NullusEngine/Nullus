@@ -1852,6 +1852,7 @@ AssetDatabaseRefreshSchedulingDecision PlanAssetDatabaseRefreshScheduling(
     if (projectRootEmpty || (!refreshRequested && databaseReady))
         return decision;
 
+    decision.retainPublishedPresentation = databaseReady;
     if (refreshInFlightForSameRoot)
     {
         decision.queueRefreshAfterInFlight = refreshRequested;
@@ -3180,29 +3181,31 @@ bool CanMovePhysicalProjectAssetFolderIntoFolder(
         !IsPathInsideEditorAssetRoot(normalizedTarget, normalizedSource);
 }
 
-bool CanMoveProjectBrowserResourcePathIntoFolder(
+bool CanDropProjectBrowserItemIntoFolder(
     const std::filesystem::path& assetsRoot,
-    const std::string& sourceResourcePath,
+    const AssetBrowserItem& item,
     const std::filesystem::path& targetFolder,
-    const bool sourceIsFolder)
+    const bool copy)
 {
-    if (sourceResourcePath.empty() || sourceResourcePath.front() == ':')
+    if (item.kind == AssetBrowserItemKind::GeneratedSubAsset || item.generatedReadOnly)
+        return false;
+    const auto source = AbsolutePathForProjectRelative(assetsRoot, item.projectRelativePath);
+    if (source.empty() || source.filename().empty() || source.parent_path() == targetFolder.lexically_normal())
         return false;
 
-    const auto normalizedResourcePath = NormalizeAssetBrowserProjectRelativePath(sourceResourcePath);
-    if (normalizedResourcePath != "Assets" &&
-        normalizedResourcePath.compare(0u, 7u, "Assets/") != 0)
-    {
-        return false;
-    }
-
-    const auto source = AbsolutePathForProjectRelative(assetsRoot, normalizedResourcePath);
-    if (source.empty())
+    const bool folder = item.kind == AssetBrowserItemKind::Folder;
+    const bool valid = folder ? CanMovePhysicalProjectAssetFolderIntoFolder(assetsRoot, source, targetFolder) : CanMovePhysicalProjectAssetFileIntoFolder(assetsRoot, source, targetFolder);
+    if (!valid)
         return false;
 
-    return sourceIsFolder
-        ? CanMovePhysicalProjectAssetFolderIntoFolder(assetsRoot, source, targetFolder)
-        : CanMovePhysicalProjectAssetFileIntoFolder(assetsRoot, source, targetFolder);
+    std::error_code error;
+    if (std::filesystem::equivalent(source.parent_path(), targetFolder, error) || error)
+        return false;
+    if (copy)
+        return !folder || (std::filesystem::is_empty(source, error) && !error);
+
+    const auto destination = targetFolder / source.filename();
+    return !std::filesystem::exists(destination, error) && !error && !std::filesystem::exists(Core::GetAssetMetaPath(destination), error) && !error;
 }
 
 std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(

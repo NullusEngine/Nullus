@@ -450,6 +450,27 @@ TEST(AssetBrowserPresentationTests, SearchRootsDedupeByPathSegment)
     EXPECT_EQ(roots[1], "Assets/Art2");
 }
 
+TEST(AssetBrowserPresentationTests, FolderDropRejectsTheSourceDirectoryAndOccupiedDestinations)
+{
+    const auto root = std::filesystem::temp_directory_path() / ("nullus_folder_drop_" + NLS::Guid::New().ToString());
+    const auto assets = root / "Assets";
+    const auto prefabs = assets / "Prefabs";
+    std::filesystem::create_directories(prefabs);
+    AssetBrowserItem item;
+    item.projectRelativePath = "Assets/Prefabs/Cube 3.prefab";
+    item.absolutePath = root / item.projectRelativePath;
+    std::ofstream(item.absolutePath) << "cube";
+
+    EXPECT_FALSE(CanDropProjectBrowserItemIntoFolder(assets, item, prefabs, false));
+    EXPECT_FALSE(CanDropProjectBrowserItemIntoFolder(assets, item, prefabs / ".", true));
+    EXPECT_TRUE(CanDropProjectBrowserItemIntoFolder(assets, item, assets, false));
+    std::ofstream(assets / "Cube 3.prefab.meta") << "existing";
+    EXPECT_FALSE(CanDropProjectBrowserItemIntoFolder(assets, item, assets, false));
+    std::ofstream(assets / "Cube 3.prefab") << "existing";
+    EXPECT_TRUE(CanDropProjectBrowserItemIntoFolder(assets, item, assets, true));
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetBrowserPresentationTests, NaturalLessOrdersDigitRunsNumerically)
 {
     EXPECT_TRUE(AssetBrowserNaturalLess("Hero2", "Hero10"));
@@ -537,6 +558,23 @@ TEST(AssetBrowserPresentationTests, SearchActivityIgnoresScopeAlone)
     options.searchQuery.clear();
     options.labels = {"hero"};
     EXPECT_TRUE(AssetBrowserSearchQueryIsActive(options));
+}
+
+TEST(AssetBrowserPresentationTests, AssetMutationKeepsPublishedTilesUntilReplacementIsReady)
+{
+    using namespace NLS::Editor;
+    const auto mutation = BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::AssetDatabaseMutation);
+    const auto start = PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, true, false);
+    EXPECT_TRUE(start.startRefresh);
+    EXPECT_TRUE(start.retainPublishedPresentation);
+    const auto queued = PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, true, true);
+    EXPECT_TRUE(queued.queueRefreshAfterInFlight);
+    EXPECT_TRUE(queued.retainPublishedPresentation);
+    EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, false).retainPublishedPresentation);
+    EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(true, mutation.refreshAssetDatabase, true, false).retainPublishedPresentation);
+    const auto ready = BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::AssetDatabaseReady);
+    EXPECT_TRUE(ready.rebuildCurrentFolderItems);
+    EXPECT_FALSE(ready.clearCurrentFolderItemsBeforeAsyncRefresh);
 }
 
 TEST(AssetBrowserPresentationTests, InitialFolderUsesPublishedAssetsAndMutationsStillRequestARescan)

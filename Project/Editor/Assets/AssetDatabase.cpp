@@ -1137,12 +1137,6 @@ bool RefreshKnownSourceAssets(State& dbState, std::span<const std::filesystem::p
         return false;
     }
 
-    {
-        std::lock_guard manifestLock(dbState.manifestMutex);
-        dbState.importedAssets = std::make_shared<ImportedSources>();
-        PublishCurrentStateLocked(dbState);
-    }
-    LogTargetedRefreshTiming("cache reset", refreshBegin);
     const auto flushBegin = std::chrono::steady_clock::now();
     if (!FlushPublications(dbState))
         return false;
@@ -3344,6 +3338,13 @@ bool RefreshSourceDatabase(
         refreshed.SelectRefreshedPaths(*dbState.sources, paths);
     {
         std::lock_guard manifestLock(dbState.manifestMutex);
+        // Invalidate the old locations only when the replacement catalog is ready.
+        for (const auto& path : paths)
+        {
+            const auto* previous = dbState.sources->FindByPath(path);
+            if (previous && PublishedSources(dbState).contains(previous->id))
+                MutablePublishedSources(dbState).erase(previous->id);
+        }
         dbState.sources = std::make_shared<const NLS::Core::SourceAssetDBRefreshResult>(std::move(refreshed));
         RebuildPathIndexes(dbState);
         PublishCurrentStateLocked(dbState);

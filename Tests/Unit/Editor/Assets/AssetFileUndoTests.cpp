@@ -627,7 +627,36 @@ TEST(AssetFileUndoTests, ProjectMutationPreservesUnmatchedReferenceDelimitersBet
     EXPECT_EQ(ReadText(material), after);
 }
 
-TEST(AssetFileUndoTests, MovingPrefabToAssetsRootPreservesPathConventionsAndUndo)
+TEST(AssetFileUndoTests, PrefabMovePreservesIdentityAndLeavesUnrelatedFilesUntouched)
+{
+    TemporaryAssetProject project;
+    const auto assets = project.root / "Assets";
+    const auto source = assets / "Prefabs" / "Cube.prefab";
+    const auto destination = assets / source.filename();
+    std::filesystem::create_directories(source.parent_path());
+    WriteText(source, "cube");
+    EXPECT_FALSE(MakeRenameCommand(project.root, source, destination));
+    const auto meta = NLS::Core::AssetMeta::CreateForAsset(source);
+    ASSERT_TRUE(meta.Save(NLS::Core::GetAssetMetaPath(source)));
+    const auto scene = assets / "Main.scene";
+    const auto contents = meta.id.ToString() + " >Assets/Prefabs/Cube.prefab<";
+    WriteText(scene, contents);
+
+    EditorUndoService undo;
+    ASSERT_TRUE(undo.Execute(MakeRenameCommand(project.root, source, destination)).Succeeded());
+    EXPECT_EQ(ReadText(scene), contents);
+    EXPECT_FALSE(std::filesystem::exists(source));
+    EXPECT_FALSE(std::filesystem::exists(NLS::Core::GetAssetMetaPath(source)));
+    EXPECT_EQ(NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(destination)), meta);
+    WriteText(scene, "unrelated external edit");
+    ASSERT_EQ(undo.RequestUndo().state, UndoRequestState::Completed);
+    EXPECT_EQ(NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(source)), meta);
+    ASSERT_EQ(undo.RequestRedo().state, UndoRequestState::Completed);
+    EXPECT_EQ(ReadText(scene), "unrelated external edit");
+    EXPECT_EQ(ReadText(destination), "cube");
+}
+
+TEST(AssetFileUndoTests, ExplicitReferenceMutationPreservesPathConventionsAndUndo)
 {
     TemporaryAssetProject project;
     const auto assets = project.root / "Assets";

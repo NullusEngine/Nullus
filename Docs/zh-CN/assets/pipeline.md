@@ -73,7 +73,7 @@ Asset Browser 提供：
 - 对象引用选择器；
 - 在 Asset View 面板中打开预览。
 
-例如，将 `Assets/Prefabs/Cube 3.prefab` 拖到左侧文件夹树的 `Assets` 行，文件会移动到 `Assets/Cube 3.prefab`。悬停到有效文件夹时，编辑器会在后台开始扫描引用。松开鼠标且校验通过后，文件才会移动。拖回文件所在的目录时，光标显示禁止图标，按住 `Ctrl` 也不能放置。
+例如，将 `Assets/Prefabs/Cube 3.prefab` 拖到左侧文件夹树的 `Assets` 行，文件会移动到 `Assets/Cube 3.prefab`。悬停时检查目标目录。松开鼠标后，Prefab 和 `.meta` 一起移动，资产 ID 和预览保持不变。按 ID 保存的引用仍然有效，普通字符串中写死的路径不会跟随移动。拖回文件所在的目录时，光标显示禁止图标，按住 `Ctrl` 也不能放置。
 
 将场景对象拖到文件夹创建 Prefab，或移动已有 Prefab 时，文件操作一旦成功，网格就会立即更新。后台导入期间，其他资产的缩略图保持可见。
 

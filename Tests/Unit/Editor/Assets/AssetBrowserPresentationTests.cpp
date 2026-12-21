@@ -609,6 +609,9 @@ TEST(AssetBrowserPresentationTests, PrefabTileSurvivesPublicationButNotReplaceme
     item.artifactType = NLS::Core::ArtifactType::Prefab;
     item.subAssetKey = "prefab:Cube";
     EXPECT_EQ(BuildAssetBrowserThumbnailItemKey(item, 96u), before);
+    item.projectRelativePath = "Assets/Cube.prefab";
+    item.sourceAssetPath = item.projectRelativePath;
+    EXPECT_EQ(BuildAssetBrowserThumbnailItemKey(item, 96u), before);
     item.assetId = NLS::Core::AssetId::New();
     EXPECT_NE(BuildAssetBrowserThumbnailItemKey(item, 96u), before);
 }

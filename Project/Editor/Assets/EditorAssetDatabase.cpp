@@ -1,5 +1,6 @@
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/AssetImporterFacade.h"
+#include "Assets/AssetPath.h"
 #include "Assets/AssetTypeRegistry.h"
 #include "Assets/SerializedFile.h"
 #include "Cook/CookTypes.h"
@@ -470,6 +471,94 @@ bool ManifestMatchesChangedPaths(
             return DependencyMatchesChangedPaths(databaseRoots, ownerAssetPath, dependency, changedPaths);
         });
 }
+
+std::vector<std::filesystem::path> ChangedPrefabSources(
+    std::span<const EditorAssetRoot> roots,
+    const AssetPreimportRequest& request)
+{
+    if (request.reason != AssetPreimportReason::AssetCopiedOrMoved || request.forceRebuildAll || request.changedPaths.empty())
+        return {};
+
+    const std::vector<EditorAssetRoot> mounts(roots.begin(), roots.end());
+    std::vector<std::filesystem::path> paths;
+    for (auto path : request.changedPaths)
+    {
+        if (NLS::Core::IsMetaFilePath(path))
+            path.replace_extension();
+        if (NLS::Core::InferAssetType(path) != NLS::Core::AssetType::Prefab)
+            return {};
+        const auto absolute = ResolveEditorAssetPath(mounts, path.generic_string());
+        if (absolute.empty())
+            return {};
+        if (std::find(paths.begin(), paths.end(), absolute) == paths.end())
+            paths.push_back(absolute);
+    }
+    return paths;
+}
+
+AssetPreimportPlan PlanChangedPrefabs(
+    const AssetPreimportScheduler& scheduler,
+    std::span<const EditorAssetRoot> roots,
+    AssetPreimportRequest request,
+    std::span<const std::filesystem::path> paths)
+{
+    const auto state = AssetDatabase::GetPublishedState(roots);
+    if (!state || !state->sources)
+        return {};
+
+    request.candidateAssetPaths.clear();
+    for (const auto& path : paths)
+    {
+        const auto* record = state->sources->FindByPath(path);
+        if (record)
+            request.candidateAssetPaths.push_back(AssetDatabase::GUIDToAssetPath(*state, record->id.ToString()));
+    }
+    if (state->importedAssets)
+    {
+        for (const auto& [id, source] : *state->importedAssets)
+        {
+            if (source.manifest.dependencies.empty())
+                continue;
+            const auto owner = AssetDatabase::GUIDToAssetPath(*state, id.ToString());
+            if (!owner.empty() && ManifestMatchesChangedPaths(roots, owner, source.manifest, request.changedPaths))
+                request.candidateAssetPaths.push_back(owner);
+        }
+    }
+    if (request.candidateAssetPaths.empty())
+        return {};
+    return scheduler.BuildPlan(roots, request);
+}
+
+bool ImportCurrentPlan(
+    std::span<const EditorAssetRoot> databaseRoots,
+    ImportProgressTracker& progressTracker,
+    const AssetPreimportRequest& request,
+    const AssetPreimportPlan& plan)
+{
+    const bool forcePreimport = ShouldForcePreimport(request.reason) || request.forceRebuildAll;
+    // A startup plan can contain a current manifest whose artifact is corrupt.
+    // Rebuild planned entries so the compiler cannot reuse that broken blob.
+    const bool rebuildPlannedAssets = forcePreimport || request.reason == AssetPreimportReason::EditorStartup;
+    std::vector<std::string> pendingAssetPaths;
+    pendingAssetPaths.reserve(plan.assetPaths.size());
+    for (const auto& assetPath : plan.assetPaths)
+    {
+        if (request.reason == AssetPreimportReason::FileWatcherChanged && AssetImporterFacade::IsReimportInProgress(assetPath))
+        {
+            continue;
+        }
+        if (forcePreimport && !request.forceRebuildAll)
+        {
+            const bool manifestCurrent = NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(assetPath, false, databaseRoots);
+            if (IsWarmPreimportableAsset(databaseRoots, assetPath, manifestCurrent))
+                continue;
+        }
+        pendingAssetPaths.push_back(assetPath);
+    }
+
+    return NLS::Editor::AssetDatabase::ImportAssetsFromCurrentDatabase(
+        pendingAssetPaths, progressTracker, rebuildPlannedAssets, std::max<size_t>(pendingAssetPaths.size(), 1u), databaseRoots);
+}
 }
 
 AssetPreimportPlan AssetPreimportScheduler::BuildPlan(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots) const
@@ -563,10 +652,12 @@ bool AssetPreimportScheduler::Run(
     auto attemptRequest = request;
     for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
+        const auto paths = ChangedPrefabSources(databaseRoots, attemptRequest);
+        const bool refreshed = paths.empty() ? AssetDatabase::Refresh(databaseRoots) : AssetDatabase::RefreshKnownSourceAssets(paths, databaseRoots);
+        if (!refreshed)
             return false;
-        const auto plan = BuildPlan(databaseRoots, attemptRequest);
-        if (RunAlreadyPlanned(databaseRoots, progressTracker, attemptRequest, plan))
+        const auto plan = paths.empty() ? BuildPlan(databaseRoots, attemptRequest) : PlanChangedPrefabs(*this, databaseRoots, attemptRequest, paths);
+        if (ImportCurrentPlan(databaseRoots, progressTracker, attemptRequest, plan))
             return true;
 
         bool retryable = false;
@@ -594,33 +685,9 @@ bool AssetPreimportScheduler::RunAlreadyPlanned(
     const AssetPreimportRequest& request,
     const AssetPreimportPlan& plan)
 {
-    const bool forcePreimport = ShouldForcePreimport(request.reason) || request.forceRebuildAll;
-    // A startup plan can contain a current manifest whose artifact is corrupt.
-    // Rebuild planned entries so the compiler cannot reuse that broken blob.
-    const bool rebuildPlannedAssets = forcePreimport || request.reason == AssetPreimportReason::EditorStartup;
-    if (forcePreimport && !NLS::Editor::AssetDatabase::Refresh(databaseRoots))
+    if ((ShouldForcePreimport(request.reason) || request.forceRebuildAll) && !AssetDatabase::Refresh(databaseRoots))
         return false;
-
-    std::vector<std::string> pendingAssetPaths;
-    pendingAssetPaths.reserve(plan.assetPaths.size());
-    for (const auto& assetPath : plan.assetPaths)
-    {
-        if (request.reason == AssetPreimportReason::FileWatcherChanged &&
-            AssetImporterFacade::IsReimportInProgress(assetPath))
-        {
-            continue;
-        }
-        if (forcePreimport && !request.forceRebuildAll)
-        {
-            const bool manifestCurrent = NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(assetPath, false, databaseRoots);
-            if (IsWarmPreimportableAsset(databaseRoots, assetPath, manifestCurrent))
-                continue;
-        }
-        pendingAssetPaths.push_back(assetPath);
-    }
-
-    return NLS::Editor::AssetDatabase::ImportAssetsFromCurrentDatabase(
-        pendingAssetPaths, progressTracker, rebuildPlannedAssets, std::max<size_t>(pendingAssetPaths.size(), 1u), databaseRoots);
+    return ImportCurrentPlan(databaseRoots, progressTracker, request, plan);
 }
 
 bool AssetPreimportScheduler::ShouldRunForReason(const AssetPreimportReason reason) const

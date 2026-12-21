@@ -1985,6 +1985,53 @@ TEST(EditorAssetDatabaseTests, FileWatcherPreimportPlansModelWhenExternalDepende
     EXPECT_FALSE(error) << root << ": " << error.message();
 }
 
+TEST(EditorAssetDatabaseTests, PrefabMoveRefreshesOnlyBothPathsAndRetainsTheOtherPreview)
+{
+    using namespace NLS::Editor;
+    const auto root = MakeEditorAssetTestRoot();
+    const auto roots = MakeProjectEditorAssetRoots(root);
+    for (const auto* name : {"Cube", "Lamp"})
+    {
+        const auto path = std::string("Assets/Prefabs/") + name + ".prefab";
+        NLS::Engine::GameObject object(name, "Prefab");
+        const auto created = PrefabEditorWorkflow().CreatePrefabFromSelection({&object, {}, NLS::Core::AssetId::New(), path});
+        ASSERT_EQ(created.status, PrefabEditorOperationStatus::Committed);
+        WriteText(root / path, created.prefabSourceText);
+    }
+
+    AssetPreimportScheduler scheduler;
+    ImportProgressTracker tracker;
+    ASSERT_TRUE(scheduler.Run(roots, tracker, AssetPreimportReason::EditorStartup)) << JoinDiagnosticSummaries(AssetDatabase::GetDiagnostics(roots));
+    const auto before = AssetDatabase::GetPublishedState(roots);
+    const auto lamp = AssetDatabase::LoadMainAssetAtPath(*before, "Assets/Prefabs/Lamp.prefab");
+    ASSERT_TRUE(lamp);
+    const std::string from = "Assets/Prefabs/Cube.prefab";
+    const std::string to = "Assets/Cube.prefab";
+    const auto guid = AssetDatabase::AssetPathToGUID(*before, from);
+    ASSERT_FALSE(guid.empty());
+    std::filesystem::rename(root / from, root / to);
+    std::filesystem::rename(NLS::Core::GetAssetMetaPath(root / from), NLS::Core::GetAssetMetaPath(root / to));
+    WriteText(root / "Assets" / "Unrelated.txt", "not part of the move");
+
+    ResetAssetDatabaseFullSourceRefreshCountForTesting();
+    ResetAssetDatabaseLastKnownSourceRefreshAssetCountForTesting();
+    ASSERT_TRUE(scheduler.Run(roots, tracker, {AssetPreimportReason::AssetCopiedOrMoved, {from, to, to + ".meta"}}))
+        << JoinDiagnosticSummaries(AssetDatabase::GetDiagnostics(roots));
+    EXPECT_EQ(GetAssetDatabaseFullSourceRefreshCountForTesting(), 0u);
+    EXPECT_EQ(GetAssetDatabaseLastKnownSourceRefreshAssetCountForTesting(), 2u);
+    EXPECT_FALSE(std::filesystem::exists(root / "Assets" / "Unrelated.txt.meta"));
+    const auto after = AssetDatabase::GetPublishedState(roots);
+    EXPECT_EQ(AssetDatabase::GUIDToAssetPath(*after, guid), to);
+    EXPECT_TRUE(AssetDatabase::AssetPathToGUID(*after, from).empty());
+    EXPECT_EQ(AssetDatabase::GUIDToAssetPath(*before, guid), from);
+    const auto retained = AssetDatabase::LoadMainAssetAtPath(*after, "Assets/Prefabs/Lamp.prefab");
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->assetId, lamp->assetId);
+    EXPECT_EQ(retained->artifactPath, lamp->artifactPath);
+    EXPECT_TRUE(AssetDatabase::LoadMainAssetAtPath(*after, to));
+    std::filesystem::remove_all(root);
+}
+
 TEST(EditorAssetDatabaseTests, PreimportedPrefabArtifactIsWarmAfterDatabaseRefresh)
 {
     using namespace NLS::Editor;

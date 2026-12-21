@@ -2017,18 +2017,16 @@ std::string BuildAssetBrowserThumbnailItemKey(
     const uint32_t requestedSize)
 {
     (void)requestedSize;
+    if (item.kind == AssetBrowserItemKind::SourceAsset && item.type == AssetBrowserItemType::Prefab && item.assetId.IsValid())
+        return "prefab:" + item.assetId.ToString();
     auto appendIdentity = [&item](std::string& key)
     {
         key += "#kind=";
         AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.kind));
         key += "|type=";
         AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.type));
-        // A source Prefab has the same tile before and after its artifact is published.
-        if (item.kind != AssetBrowserItemKind::SourceAsset || item.type != AssetBrowserItemType::Prefab)
-        {
-            key += "|artifact=";
-            AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.artifactType));
-        }
+        key += "|artifact=";
+        AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.artifactType));
         if (item.assetId.IsValid())
         {
             key += "|asset=";

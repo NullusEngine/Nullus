@@ -2087,6 +2087,14 @@ UndoCommandPtr MakeRenameCommand(
         return {};
     }
 
+    if (Utils::PathParser::GetFileType(source.string()) == Utils::PathParser::EFileType::PREFAB)
+    {
+        const auto meta = Core::AssetMeta::Load(Core::GetAssetMetaPath(source));
+        if (!meta || !meta->id.IsValid())
+            return {};
+        assetIdentifier = meta->id.ToString();
+    }
+
     const auto bundle = BuildBundle(source);
     if (!bundle.has_value())
         return {};

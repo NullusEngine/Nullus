@@ -4020,11 +4020,8 @@ void AssetBrowser::UpdateFolderDragTarget(const UI::UIEvent& event)
     m_dragPosition = {event.position.x, event.position.y};
     const bool copy = (event.modifiers & UI::UIInputModifierControl) != 0u;
     auto folder = ResolveAssetBrowserDropFolderPath(event.position.x, event.position.y);
-    const bool sameTarget = copy == m_dragCopyMode && folder == m_dropTargetFolderPath;
-    if (event.type == UI::UIEventType::PointerMove && sameTarget)
+    if (event.type == UI::UIEventType::PointerMove && copy == m_dragCopyMode && folder == m_dropTargetFolderPath)
         return;
-    if (!sameTarget && m_folderMoves.empty())
-        m_preparedMove = {};
 
     m_dragCopyMode = copy;
     m_dropTargetFolderPath.clear();
@@ -4037,12 +4034,6 @@ void AssetBrowser::UpdateFolderDragTarget(const UI::UIEvent& event)
             return;
     }
     m_dropTargetFolderPath = std::move(folder);
-    const auto& source = m_dragSourceItems.front();
-    if (!copy && source.type == AssetBrowserItemType::Prefab && !m_preparedMove.valid())
-    {
-        const auto path = source.absolutePath.lexically_normal();
-        PrepareFolderMove({path, target / path.filename(), source.projectRelativePath});
-    }
 }
 
 DragVisualMode AssetBrowser::GetFolderDragMode() const
@@ -6271,8 +6262,6 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 }
                 if (item.kind == AssetBrowserItemKind::GeneratedSubAsset)
                     return;
-                if (m_folderMoves.empty())
-                    m_preparedMove = {};
                 m_pressedDragItem = item;
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
@@ -6336,7 +6325,13 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                                 continue;
                             }
                             const auto path = source.absolutePath.lexically_normal();
-                            m_folderMoves.push({path, target / path.filename(), source.projectRelativePath});
+                            const auto destination = target / path.filename();
+                            if (source.kind == AssetBrowserItemKind::SourceAsset && source.type == AssetBrowserItemType::Prefab)
+                            {
+                                RenameProjectFileThroughUndo(path, destination, source.projectRelativePath);
+                                continue;
+                            }
+                            m_folderMoves.push({path, destination, source.projectRelativePath});
                         }
                     }
                     event.PreventDefault();
@@ -6394,8 +6389,6 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         }
                     }
                 }
-                if (m_folderMoves.empty())
-                    m_preparedMove = {};
                 m_pressedDragItem.reset();
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
@@ -6403,8 +6396,6 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_dragCopyMode = false; });
             card.AddEventListener(UI::UIEventType::PointerCancel, [this](UI::UIEvent&)
                                   {
-                if (m_folderMoves.empty())
-                    m_preparedMove = {};
                 m_pressedDragItem.reset();
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
@@ -7302,6 +7293,8 @@ static UndoCommandPtr PrepareProjectRename(const std::filesystem::path& projectR
                                            std::string identifier)
 {
     const bool folder = Core::FilesystemQuery::IsDirectory(source).value;
+    if (!folder && Utils::PathParser::GetFileType(source.string()) == Utils::PathParser::EFileType::PREFAB)
+        return MakeRenameCommand(projectRoot, source, destination, std::move(identifier));
     if (folder || RequiresTransactionalReferenceSnapshot(source))
         return MakeProjectAssetMutationCommand(projectRoot, source, destination, std::move(identifier), folder ? "Move Asset Folder" : "Rename Asset");
     return MakeRenameCommand(projectRoot, source, destination, std::move(identifier));
@@ -7470,8 +7463,6 @@ bool AssetBrowser::ImportExternalFilesIntoFolder(
                 source = source.parent_path();
             if (source.filename().empty() || IsPhysicalPathInsideEditorAssetRoot(source, projectRoot / "Assets"))
                 continue;
-            if (m_folderMoves.empty())
-                m_preparedMove = {};
             m_folderMoves.push({source, destinationFolder, source.filename().string(), true});
             queued = true;
             continue;

@@ -145,7 +145,14 @@ void TextField::OnDefaultAction(UIEvent& event)
 {
     if (event.type == UIEventType::FocusLost)
     {
-        ClearPendingComposition();
+        // Input events have already published accepted edits. Blurring only closes the session.
+        FinishEdit(!m_options.control.disabled && !m_options.control.readOnly);
+        return;
+    }
+    if (event.type == UIEventType::PointerCancel)
+    {
+        m_pointerSelecting = false;
+        m_selectAllOnPointerUp = false;
         return;
     }
     if (m_options.control.disabled || m_options.control.readOnly)
@@ -381,7 +388,7 @@ void TextField::OnPaint(UiPaintContext& context) const
     // What is shown is the buffer, or the mask, or the placeholder when empty. GetDisplayText owns that decision --
     // a host that re-derived masking itself would get the password rule subtly different from the field's.
     const std::string shown = GetDisplayText();
-    if (m_editing && !HasPendingComposition() && HasSelection())
+    if (IsFocused() && m_editing && !HasPendingComposition() && HasSelection())
     {
         const auto info = GetCaretInfo();
         const float fontPixels = static_cast<float>(GetFontPixelSize());
@@ -591,12 +598,20 @@ ControlResult TextField::Cancel()
 ControlResult TextField::FinishEdit(bool commit)
 {
     ControlResult result{};
+    m_pointerSelecting = false;
+    m_selectAllOnPointerUp = false;
+    m_caretRect = {};
+    ClearPendingComposition();
+    if (m_editor.HasSelection())
+    {
+        m_editor.ClearSelection();
+        Touch();
+    }
     if (!m_editing)
         return result;
 
     m_editing = false;
     m_implicitEditing = false;
-    m_keyboard.CancelComposition();
     m_editor.ClearUndo();
 
     if (commit || m_options.commitMode == ETextFieldCommitMode::Continuous)
@@ -615,7 +630,6 @@ ControlResult TextField::FinishEdit(bool commit)
     // mode, and reverting to text the user never saw would be a surprise.
     m_editor.SetText(m_valueAtEditStart);
     m_editor.SetCaret(static_cast<uint32_t>(m_editor.GetText().size()));
-    m_editor.ClearSelection();
     result.canceled = true;
     result.active = false;
     Touch();

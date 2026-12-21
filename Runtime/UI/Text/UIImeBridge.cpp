@@ -4,9 +4,10 @@
 #include "UI/Panels/DockWindow.h"
 #include "UI/Panels/Panel.h"
 #include "UI/Panels/PanelView.h"
-#include "UI/Panels/UiViewScale.h"
 #include <Windowing/Inputs/PlatformInputBackend.h>
 #include <Windowing/Window.h>
+
+#include <cmath>
 
 namespace NLS::UI
 {
@@ -24,19 +25,27 @@ void UIImeBridge::Clear() const
     m_backend.ClearTextInputRect(m_id, &m_window);
 }
 
+bool UIImeBridge::SyncRect(Windowing::PlatformInputBackend& backend,
+                           const UIImeRectMapping& mapping,
+                           const std::optional<Maths::Rect> caret)
+{
+    const auto* state = backend.GetInputSystem().GetWindowState(mapping.window);
+    const bool validScale = std::isfinite(mapping.screenPerPoint.x) && std::isfinite(mapping.screenPerPoint.y) && mapping.screenPerPoint.x > 0.0f && mapping.screenPerPoint.y > 0.0f;
+    if (!state || !state->focused || !caret || !validScale || caret->width <= 0.0f || caret->height <= 0.0f)
+        return backend.ClearTextInputRect(mapping.window, mapping.owner);
+
+    const Maths::Vector2 screenPosition{
+        mapping.screenOrigin.x + caret->x * mapping.screenPerPoint.x,
+        mapping.screenOrigin.y + caret->y * mapping.screenPerPoint.y};
+    return backend.SetTextInputRect(mapping.window, screenPosition, caret->height * mapping.screenPerPoint.y, mapping.owner, mapping.ownerToken);
+}
+
 void UIImeBridge::Sync(const Panel& panel, Maths::Vector2 offset) const
 {
-    const auto* state = m_backend.GetInputSystem().GetWindowState(m_id);
     auto caret = panel.GetTextInputRect();
-    if (!state || !state->focused || caret.width <= 0.0f || caret.height <= 0.0f)
-    {
-        Clear();
-        return;
-    }
     caret.x += offset.x;
     caret.y += offset.y;
-    const auto screen = UiViewScale{m_clientPerPoint}.ToClient(caret, m_window.GetClientOriginOnScreen());
-    m_backend.SetTextInputRect(m_id, {screen.x, screen.y}, screen.height, &m_window);
+    SyncRect(m_backend, {m_id, m_window.GetClientOriginOnScreen(), {m_clientPerPoint, m_clientPerPoint}, &m_window, 0u}, caret);
 }
 
 void UIImeBridge::Sync(const DockArea& area, Maths::Vector2 origin) const

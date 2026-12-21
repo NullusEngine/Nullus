@@ -112,9 +112,9 @@ void FloatField::SyncText()
 
 void FloatField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 
 // IntegerField
@@ -170,9 +170,9 @@ void IntegerField::SyncText()
 
 void IntegerField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 
 // DoubleField
@@ -228,9 +228,9 @@ void DoubleField::SyncText()
 
 void DoubleField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 
 // LongField
@@ -286,9 +286,9 @@ void LongField::SyncText()
 
 void LongField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 
 // UnsignedIntegerField
@@ -344,9 +344,9 @@ void UnsignedIntegerField::SyncText()
 
 void UnsignedIntegerField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 
 // UnsignedLongField
@@ -402,8 +402,8 @@ void UnsignedLongField::SyncText()
 
 void UnsignedLongField::OnDefaultAction(UIEvent& event)
 {
+    TextField::OnDefaultAction(event);
     if (event.type == UIEventType::FocusLost)
         SyncText();
-    TextField::OnDefaultAction(event);
 }
 }

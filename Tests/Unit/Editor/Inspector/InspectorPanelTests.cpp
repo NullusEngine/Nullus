@@ -834,6 +834,40 @@ TEST_F(InspectorPanelTests, RetainsUnchangedFieldsAndReflectsExternalTransformEd
     ASSERT_NE(input, nullptr);
     EXPECT_EQ(input->GetEditBuffer(), "12.5");
 }
+TEST_F(InspectorPanelTests, SwitchingTransformFieldsLeavesOnlyTheCurrentNumberSelected)
+{
+    panel.SetStyleSheet(GetEditorNSSTheme());
+    panel.SetFocused(true);
+    UI::UIDrawSnapshot snapshot;
+    ASSERT_TRUE(panel.BuildFrameAt(480, 500, 1u, snapshot));
+    uint64_t frame = 1u;
+    for (const auto* axis : {"X", "Y", "Z", "X"})
+    {
+        const auto suffix = std::string(".localPosition/") + axis + "/editor";
+        auto* input = Find(*panel.GetVisualPanel()->GetRoot(), "", suffix);
+        ASSERT_NE(input, nullptr);
+        const auto point = Centre(*input);
+        Pointer(UI::UIEventType::PointerDown, point);
+        Pointer(UI::UIEventType::PointerUp, point);
+        ASSERT_TRUE(panel.BuildFrameAt(480, 500, ++frame, snapshot));
+        for (const auto* other : {"X", "Y", "Z"})
+        {
+            const auto name = std::string(".localPosition/") + other + "/editor";
+            const auto* field = dynamic_cast<UI::TextField*>(Find(*panel.GetVisualPanel()->GetRoot(), "", name));
+            ASSERT_NE(field, nullptr);
+            EXPECT_EQ(field->IsFocused(), name == suffix) << name;
+            EXPECT_EQ(field->HasSelection(), name == suffix) << name;
+            EXPECT_EQ(field->IsEditing(), name == suffix) << name;
+        }
+    }
+    panel.SetFocused(false);
+    ASSERT_TRUE(panel.BuildFrameAt(480, 500, ++frame, snapshot));
+    const auto* field = dynamic_cast<UI::TextField*>(Find(*panel.GetVisualPanel()->GetRoot(), "", ".localPosition/X/editor"));
+    ASSERT_NE(field, nullptr);
+    EXPECT_FALSE(field->HasSelection());
+    EXPECT_FALSE(field->IsEditing());
+}
+
 TEST_F(InspectorPanelTests, FixedLabelsStayUnfocusedWhileAxisDragAndTextEditingRemainAvailable)
 {
     panel.SetStyleSheet(GetEditorNSSTheme());
@@ -1059,14 +1093,17 @@ TEST_F(InspectorPanelTests, MixedAxesShowSharedNumbersAndScrubbingPreservesOther
     EXPECT_TRUE(y->IsMixed());
     auto* xCaption = x->FindByName(x->GetName() + "/axis");
     ASSERT_NE(xCaption, nullptr);
-    Send(*xCaption, UI::UIEventType::PointerDown);
+    UI::UIInputRouter router;
+    router.SetRoot(root.get());
+    auto point = Centre(*xCaption);
+    ASSERT_TRUE(router.DispatchPointer(UI::UIEventType::PointerDown, point));
+    ASSERT_TRUE(router.WantsPointerWrap());
     root = Build();
-    auto* movedCaption = dynamic_cast<UI::PropertyField*>(Find(*root, "", ".localPosition/X"));
-    ASSERT_NE(movedCaption, nullptr);
-    auto* caption = movedCaption->FindByName(movedCaption->GetName() + "/axis");
-    ASSERT_NE(caption, nullptr);
-    Send(*caption, UI::UIEventType::PointerMove, 110.0f);
-    Send(*caption, UI::UIEventType::PointerUp, 110.0f);
+    router.SetRoot(root.get());
+    point.x += 100.0f;
+    ASSERT_TRUE(router.DispatchPointer(UI::UIEventType::PointerMove, point));
+    ASSERT_TRUE(router.DispatchPointer(UI::UIEventType::PointerUp, point));
+    EXPECT_FALSE(router.WantsPointerWrap());
     const auto a = first.GetTransform()->GetLocalPosition();
     const auto b = second.GetTransform()->GetLocalPosition();
     EXPECT_GT(a.x, 1.0f);
@@ -1080,9 +1117,6 @@ TEST_F(InspectorPanelTests, MixedAxesShowSharedNumbersAndScrubbingPreservesOther
 
 TEST_F(InspectorPanelTests, NumericScrubKeepsFollowingThePointerOutsideThePanel)
 {
-    // The scrub used to run through a transparent full-panel overlay, so the drag died the moment
-    // the pointer left the panel: the overlay was no longer hit, and nothing else owned the
-    // gesture. Capture keeps the moves coming from anywhere, which is what makes the drag unbounded.
     panel.SetStyleSheet(GetEditorNSSTheme());
     UI::UIDrawSnapshot snapshot;
     ASSERT_TRUE(panel.BuildFrameAt(480, 500, 1u, snapshot));
@@ -1095,6 +1129,7 @@ TEST_F(InspectorPanelTests, NumericScrubKeepsFollowingThePointerOutsideThePanel)
     const auto start = Centre(*caption);
     Pointer(UI::UIEventType::PointerDown, start);
     EXPECT_TRUE(panel.HasPointerCapture());
+    EXPECT_TRUE(panel.WantsPointerWrap());
     // The pointer keeps the scrub shape while the capture owns it, wherever the pointer goes.
     EXPECT_EQ(panel.GetCursorAt(start), UI::UICursor::NumericDrag);
 
@@ -1111,6 +1146,45 @@ TEST_F(InspectorPanelTests, NumericScrubKeepsFollowingThePointerOutsideThePanel)
     EXPECT_GT(first.GetTransform()->GetLocalPosition().x, afterOutsideMove);
 
     Pointer(UI::UIEventType::PointerUp, outside);
+    EXPECT_FALSE(panel.HasPointerCapture());
+    EXPECT_FALSE(panel.WantsPointerWrap());
+}
+
+TEST_F(InspectorPanelTests, AxisDragIgnoresCursorWarpsAndContinuesInBothDirections)
+{
+    panel.SetStyleSheet(GetEditorNSSTheme());
+    UI::UIDrawSnapshot snapshot;
+    ASSERT_TRUE(panel.BuildFrameAt(480, 500, 1u, snapshot));
+    auto* caption = Find(*panel.GetVisualPanel()->GetRoot(), "", ".localPosition/Z/axis");
+    ASSERT_NE(caption, nullptr);
+    auto point = Centre(*caption);
+    Pointer(UI::UIEventType::PointerDown, point);
+    ASSERT_TRUE(panel.WantsPointerWrap());
+    point.x += 20.0f;
+    Pointer(UI::UIEventType::PointerMove, point);
+    const auto position = [&]
+    { return first.GetTransform()->GetLocalPosition().z; };
+    const float step = position();
+    ASSERT_GT(step, 0.0f);
+    ASSERT_TRUE(panel.BuildFrameAt(480, 500, 2u, snapshot));
+
+    UI::UIInputEvent warp;
+    warp.type = UI::UIEventType::PointerMove;
+    warp.device = UI::UIInputDevice::Mouse;
+    warp.pointerWarp = true;
+    warp.position = {4.0f, point.y};
+    ASSERT_TRUE(panel.DispatchAt(warp));
+    EXPECT_FLOAT_EQ(position(), step);
+    Pointer(UI::UIEventType::PointerMove, {24.0f, point.y});
+    EXPECT_FLOAT_EQ(position(), 2.0f * step);
+
+    warp.position.x = 476.0f;
+    ASSERT_TRUE(panel.DispatchAt(warp));
+    EXPECT_FLOAT_EQ(position(), 2.0f * step);
+    Pointer(UI::UIEventType::PointerMove, {456.0f, point.y});
+    EXPECT_FLOAT_EQ(position(), step);
+    panel.CancelInputAt();
+    EXPECT_FALSE(panel.WantsPointerWrap());
     EXPECT_FALSE(panel.HasPointerCapture());
 }
 

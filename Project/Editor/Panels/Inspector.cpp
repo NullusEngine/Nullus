@@ -752,11 +752,11 @@ void Inspector::PrepareContent()
         ObserveContent(m_serialized->GetContentRevision(), version.dataGeneration, version.schemaGeneration, version.structureGeneration);
     }
 
-    ObserveContent(m_openPrefabOverrides, m_openComponentMenu, m_openPropertyMenuPath, m_externalAssetHoverPath, m_componentPicker.IsOpen(), m_staticPopup.has_value(), m_arrayElementMenu.has_value(), m_numericDrag.has_value(), m_arrayDrag.has_value(), m_componentDrag.has_value(), m_colorPicker.has_value(), m_gradientPicker.has_value(), m_objectPicker.has_value());
+    ObserveContent(m_openPrefabOverrides, m_openComponentMenu, m_openPropertyMenuPath, m_externalAssetHoverPath, m_componentPicker.IsOpen(), m_staticPopup.has_value(), m_arrayElementMenu.has_value(), m_numericDrag.IsDragging(), m_arrayDrag.has_value(), m_componentDrag.has_value(), m_colorPicker.has_value(), m_gradientPicker.has_value(), m_objectPicker.has_value());
     if (m_staticPopup)
         ObserveContent(StaticHistoryCursor(), m_staticPopup->mask, m_staticPopup->enabled);
     if (m_arraySelection)
-        ObserveContent(m_arraySelection->arrayPath, m_arraySelection->indices);
+        ObserveContent(m_arraySelection->arrayPath, m_arraySelection->rows.selection);
     if (m_arrayDrag)
         ObserveContent(m_arrayDrag->dragging, m_arrayDrag->currentY);
     if (m_componentDrag)
@@ -814,7 +814,7 @@ void Inspector::SetEmbeddedTargets(InspectorTargetSet targets, std::string searc
         m_targets = std::move(targets);
         m_openPropertyMenuPath.clear();
         m_propertyMenu.Clear();
-        m_numericDrag.reset();
+        m_numericDrag.Reset();
         m_scrollOffsetY = 0.0f;
         m_serialized.reset();
         m_collapsed.clear();
@@ -842,7 +842,7 @@ void Inspector::UpdateTargets()
         m_componentPicker.ClearTarget();
         m_openPropertyMenuPath.clear();
         m_propertyMenu.Clear();
-        m_numericDrag.reset();
+        m_numericDrag.Reset();
         m_serialized.reset();
         m_colorPicker.reset();
         m_gradientPicker.reset();
@@ -898,7 +898,7 @@ void Inspector::SetInspectorMode(const SerializedInspectorMode mode)
     m_arrayElementMenu.reset();
     m_arrayElementMenuBuilt = false;
     m_componentDrag.reset();
-    m_numericDrag.reset();
+    m_numericDrag.Reset();
     m_collapsed.clear();
     m_error.clear();
     m_scrollOffsetY = 0.0f;
@@ -1342,10 +1342,8 @@ bool Inspector::AppendDefaultComponentBody(UI::UIElement& content, const Propert
                 const size_t arraySize = array ? array.GetMinArraySize() : 0u;
                 const auto* arrayProjection = FindProjectedProperty(properties, arrayPath);
                 const PropertyNode arrayNode = arrayProjection ? *arrayProjection : node;
-                auto& header = AddFoldoutRow(content, "component-array-element/" + displayPath,
-                    node.displayName, open, x, y, foldoutWidth,
-                    [this, arrayPath, elementIndex, displayPath, open](UI::UIEvent& event)
-                    {
+                auto& header = AddFoldoutRow(content, "component-array-element/" + displayPath, node.displayName, open, x, y, foldoutWidth, [this, arrayPath, elementIndex, displayPath, arraySize, open](UI::UIEvent& event)
+                                             {
                         if (m_suppressArrayClick)
                         {
                             m_suppressArrayClick = false;
@@ -1356,13 +1354,12 @@ bool Inspector::AppendDefaultComponentBody(UI::UIElement& content, const Propert
                         const bool range = (event.modifiers & UI::UIInputModifierShift) != 0u;
                         if (additive || range)
                         {
-                            SelectArrayElement(arrayPath, elementIndex, additive, range);
+                            SelectArrayElement(arrayPath, elementIndex, arraySize, additive, range);
                             return;
                         }
-                        SelectArrayElement(arrayPath, elementIndex, false, false);
+                        SelectArrayElement(arrayPath, elementIndex, arraySize, false, false);
                         if (open) m_collapsed.insert(displayPath);
-                        else m_collapsed.erase(displayPath);
-                    });
+                        else m_collapsed.erase(displayPath); });
                 if (IsArrayElementSelected(arrayPath, elementIndex))
                     header.AddClass("editor-array-element--selected");
                 header.AddEventListener(UI::UIEventType::ContextMenu,
@@ -1370,10 +1367,10 @@ bool Inspector::AppendDefaultComponentBody(UI::UIElement& content, const Propert
                         canReorder = canReorderArrayElements](UI::UIEvent& event)
                     {
                         if (!IsArrayElementSelected(arrayPath, elementIndex))
-                            SelectArrayElement(arrayPath, elementIndex, false, false);
+                            SelectArrayElement(arrayPath, elementIndex, arraySize, false, false);
                         std::vector<size_t> indices;
                         if (m_arraySelection && m_arraySelection->arrayPath == arrayPath)
-                            indices = m_arraySelection->indices;
+                            indices = m_arraySelection->rows.selection;
                         if (std::find(indices.begin(), indices.end(), elementIndex) == indices.end())
                             indices.assign(1u, elementIndex);
                         const auto apply = [applyArrayMutation, arrayPath, arrayNode](
@@ -1940,7 +1937,7 @@ void Inspector::BindPropertyActions(UI::UIElement& label, UI::UIElement& field, 
 {
     const auto open = [this, node, value, commit](UI::UIEvent& event)
     {
-        m_numericDrag.reset();
+        m_numericDrag.Reset();
         m_openComponentMenu.clear();
         m_propertyMenu.Clear();
         m_openPropertyMenuPath = node.path.ToString();
@@ -1988,59 +1985,20 @@ void Inspector::BindPropertyActions(UI::UIElement& label, UI::UIElement& field, 
     label.AddEventListener(UI::UIEventType::ContextMenu, open);
     field.AddEventListener(UI::UIEventType::ContextMenu, open);
     label.SetTooltip(node.metadata.tooltip.empty() ? label.GetText() : node.metadata.tooltip);
-    const auto bindScrub = [this, &node](UI::UIElement& handle, const UI::NumericValue& numeric, PropertyValueCommit apply)
+    const auto bindScrub = [this, &node](UI::UIElement& handle, const UI::NumericValue& numeric, UI::NumericFieldDragger::ValueChanged apply)
     {
-        handle.SetInteractive(true);
-        handle.SetFocusable(false);
+        UI::NumericFieldOptions options;
+        std::string error;
+        if (!NumericPropertyValue::NumericOptions(node, numeric, options, error))
+            return;
         handle.AddClass("inspector-numeric-scrub");
-        // The gesture captures the pointer rather than relying on a full-panel overlay. Hit testing
-        // resolves nothing once the pointer leaves the panel, so an overlay would silently stop
-        // receiving moves at the panel's edge; a captured pointer keeps delivering them, and the
-        // release, wherever it happens. The session lives on the panel because the handle is rebuilt
-        // every frame; the router rebinds the capture to the rebuilt handle by identity.
-        handle.AddEventListener(UI::UIEventType::PointerDown, [this, node, numeric, apply](UI::UIEvent& event)
-                                {
-            if (m_numericDrag || event.target != event.currentTarget)
-                return;
-            UI::NumericFieldOptions options;
-            std::string error;
-            if (!NumericPropertyValue::NumericOptions(node, numeric, options, error))
-                return;
-            NumericDragSession session;
-            if (!session.field.Synchronize(numeric, options, false))
-                return;
-            session.field.BeginDrag();
-            session.commit = apply;
-            session.lastX = event.position.x;
-            m_numericDrag = std::move(session);
-            event.requestPointerCapture = true;
-            event.StopPropagation(); });
-        handle.AddEventListener(UI::UIEventType::PointerMove, [this](UI::UIEvent& event)
-                                {
-            if (!m_numericDrag)
-                return;
-            const float delta = event.position.x - m_numericDrag->lastX;
-            m_numericDrag->lastX = event.position.x;
-            const bool fine = (event.modifiers & UI::UIInputModifierShift) != 0u;
-            const auto edit = m_numericDrag->field.Drag(delta, fine);
-            if (edit.changed)
-                m_numericDrag->commit(NumericPropertyValue::WriteNumeric(edit.value), ~0ull);
-            event.StopPropagation(); });
-        const auto endDrag = [this](UI::UIEvent& event)
-        {
-            if (!m_numericDrag)
-                return;
-            (void)m_numericDrag->field.EndDrag();
-            m_numericDrag.reset();
-            event.StopPropagation();
-        };
-        handle.AddEventListener(UI::UIEventType::PointerUp, endDrag);
-        handle.AddEventListener(UI::UIEventType::PointerCancel, endDrag);
+        m_numericDrag.Bind(handle, numeric, options, std::move(apply));
     };
     if (commit && NumericPropertyValue::SupportsNumeric(node.kind))
     {
         if (const auto scalar = NumericPropertyValue::ReadNumeric(value))
-            bindScrub(label, *scalar, commit);
+            bindScrub(label, *scalar, [commit](const UI::NumericValue& next)
+                      { commit(NumericPropertyValue::WriteNumeric(next), ~0ull); });
     }
     if (!NumericPropertyValue::SupportsVector(node.kind))
         return;
@@ -2076,13 +2034,10 @@ void Inspector::BindPropertyActions(UI::UIElement& label, UI::UIElement& field, 
         // The caption inside the field is the scrub handle: a press on the letter starts the
         // drag, while a press on the number reaches the editor underneath it.
         if (auto* caption = axis->GetAxisCaption())
-            bindScrub(*caption, axes->values[i], [commit, value, initial = *axes, i](meta::Variant next, uint64_t)
+            bindScrub(*caption, axes->values[i], [commit, value, initial = *axes, i](const UI::NumericValue& next)
                       {
             auto replacement = initial;
-            const auto number = NumericPropertyValue::ReadNumeric(next);
-            if (!number)
-                return;
-            replacement.values[i] = *number;
+            replacement.values[i] = next;
             const auto mask = 1ull << i;
             if (auto edited = NumericPropertyValue::WriteVector(value, replacement, mask))
                 commit(std::move(*edited), mask); });
@@ -2634,7 +2589,7 @@ void Inspector::OpenObjectPicker(std::string propertyPath, const Maths::Vector2 
     m_objectPicker = std::move(session);
     m_colorPicker.reset();
     m_gradientPicker.reset();
-    m_numericDrag.reset();
+    m_numericDrag.Reset();
     m_arrayDrag.reset();
 }
 
@@ -3096,7 +3051,7 @@ void Inspector::BeginArrayDrag(const std::string& arrayPath, const PropertyNode&
     if (IsArrayElementSelected(arrayPath, index) && m_arraySelection &&
         m_arraySelection->arrayPath == arrayPath)
     {
-        session.sourceIndices = m_arraySelection->indices;
+        session.sourceIndices = m_arraySelection->rows.selection;
     }
     else
     {
@@ -3178,11 +3133,11 @@ void Inspector::UpdateArraySelectionAfterMove(const std::string& arrayPath,
         sourceIndices.begin(), sourceIndices.end(),
         [insert](const size_t source) { return source < insert; }));
     const size_t destinationStart = insert - beforeInsert;
-    m_arraySelection->indices.clear();
-    m_arraySelection->indices.reserve(sourceIndices.size());
+    m_arraySelection->rows.selection.clear();
+    m_arraySelection->rows.selection.reserve(sourceIndices.size());
     for (size_t index = 0u; index < sourceIndices.size(); ++index)
-        m_arraySelection->indices.push_back(destinationStart + index);
-    m_arraySelection->anchor = destinationStart;
+        m_arraySelection->rows.selection.push_back(destinationStart + index);
+    m_arraySelection->rows.anchor = destinationStart;
     MarkContentDirty();
 }
 
@@ -3190,50 +3145,17 @@ bool Inspector::IsArrayElementSelected(const std::string& arrayPath, const size_
 {
     if (!m_arraySelection || m_arraySelection->arrayPath != arrayPath)
         return false;
-    return std::find(m_arraySelection->indices.begin(), m_arraySelection->indices.end(), index) !=
-        m_arraySelection->indices.end();
+    return std::find(m_arraySelection->rows.selection.begin(), m_arraySelection->rows.selection.end(), index) != m_arraySelection->rows.selection.end();
 }
 
-void Inspector::SelectArrayElement(const std::string& arrayPath, const size_t index,
-    const bool additive, const bool range)
+void Inspector::SelectArrayElement(const std::string& arrayPath, const size_t index, const size_t count,
+                                   const bool additive, const bool range)
 {
+    if (index >= count)
+        return;
     if (!m_arraySelection || m_arraySelection->arrayPath != arrayPath)
-    {
-        m_arraySelection = ArraySelectionState{arrayPath, {index}, index};
-        MarkContentDirty();
-        return;
-    }
-
-    auto& selection = *m_arraySelection;
-    if (range)
-    {
-        const size_t first = (std::min)(selection.anchor, index);
-        const size_t last = (std::max)(selection.anchor, index);
-        selection.indices.clear();
-        selection.indices.reserve(last - first + 1u);
-        for (size_t current = first; current <= last; ++current)
-            selection.indices.push_back(current);
-        MarkContentDirty();
-        return;
-    }
-
-    if (additive)
-    {
-        const auto found = std::find(selection.indices.begin(), selection.indices.end(), index);
-        if (found != selection.indices.end())
-            selection.indices.erase(found);
-        else
-        {
-            selection.indices.push_back(index);
-            std::sort(selection.indices.begin(), selection.indices.end());
-        }
-        selection.anchor = index;
-        MarkContentDirty();
-        return;
-    }
-
-    selection.indices.assign(1u, index);
-    selection.anchor = index;
+        m_arraySelection = ArraySelectionState{arrayPath};
+    UI::SelectCollectionRow(m_arraySelection->rows, index, count, additive && !range, range);
     MarkContentDirty();
 }
 
@@ -3241,14 +3163,15 @@ void Inspector::PruneArraySelection(const std::string& arrayPath, const size_t s
 {
     if (!m_arraySelection || m_arraySelection->arrayPath != arrayPath)
         return;
-    const auto removed = std::erase_if(m_arraySelection->indices,
-        [size](const size_t index) { return index >= size; });
+    const auto removed = std::erase_if(m_arraySelection->rows.selection,
+                                       [size](const size_t index)
+                                       { return index >= size; });
     if (removed == 0u)
         return;
-    if (m_arraySelection->indices.empty())
+    if (m_arraySelection->rows.selection.empty())
         m_arraySelection.reset();
     else
-        m_arraySelection->anchor = (std::min)(m_arraySelection->anchor, m_arraySelection->indices.back());
+        m_arraySelection->rows.anchor = (std::min)(m_arraySelection->rows.anchor, m_arraySelection->rows.selection.back());
     MarkContentDirty();
 }
 
@@ -4572,9 +4495,8 @@ std::unique_ptr<UI::UIElement> Inspector::BuildContent(float width, float height
                 const auto commonSize = arrayCursor ? arrayCursor.GetMinArraySize() : 0u;
                 const auto* arrayProjection = FindProjectedProperty(properties, arrayPath);
                 const PropertyNode arrayNode = arrayProjection ? *arrayProjection : node;
-                auto& header = AddFoldoutRow(*content, "group/" + id, node.displayName, open,
-                    x, y, foldoutWidth, [this, arrayPath, elementIndex, id, open](UI::UIEvent& event)
-                    {
+                auto& header = AddFoldoutRow(*content, "group/" + id, node.displayName, open, x, y, foldoutWidth, [this, arrayPath, elementIndex, id, commonSize, open](UI::UIEvent& event)
+                                             {
                         if (m_suppressArrayClick)
                         {
                             m_suppressArrayClick = false;
@@ -4585,13 +4507,12 @@ std::unique_ptr<UI::UIElement> Inspector::BuildContent(float width, float height
                         const bool range = (event.modifiers & UI::UIInputModifierShift) != 0u;
                         if (additive || range)
                         {
-                            SelectArrayElement(arrayPath, elementIndex, additive, range);
+                            SelectArrayElement(arrayPath, elementIndex, commonSize, additive, range);
                             return;
                         }
-                        SelectArrayElement(arrayPath, elementIndex, false, false);
+                        SelectArrayElement(arrayPath, elementIndex, commonSize, false, false);
                         if (open) m_collapsed.insert(id);
-                        else m_collapsed.erase(id);
-                    });
+                        else m_collapsed.erase(id); });
                 if (IsArrayElementSelected(arrayPath, elementIndex))
                     header.AddClass("editor-array-element--selected");
                 header.AddEventListener(UI::UIEventType::ContextMenu,
@@ -4599,10 +4520,10 @@ std::unique_ptr<UI::UIElement> Inspector::BuildContent(float width, float height
                         canReorder = canReorderArrayElements](UI::UIEvent& event)
                     {
                         if (!IsArrayElementSelected(arrayPath, elementIndex))
-                            SelectArrayElement(arrayPath, elementIndex, false, false);
+                            SelectArrayElement(arrayPath, elementIndex, commonSize, false, false);
                         std::vector<size_t> indices;
                         if (m_arraySelection && m_arraySelection->arrayPath == arrayPath)
-                            indices = m_arraySelection->indices;
+                            indices = m_arraySelection->rows.selection;
                         if (std::find(indices.begin(), indices.end(), elementIndex) == indices.end())
                             indices.assign(1u, elementIndex);
                         const auto apply = [applyArrayMutation, arrayPath, arrayNode](

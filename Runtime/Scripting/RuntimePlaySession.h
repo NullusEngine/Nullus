@@ -57,7 +57,8 @@ private:
     std::unique_ptr<Engine::RuntimeWorld> m_ecs;
     std::unique_ptr<ECS::WorldBinding> m_ecsScriptBinding;
     void PumpInput();
-    void ClearTextInputFocus();
+    /** @brief Releases text positioning and native pointer capture owned by this session. */
+    void ReleaseWindowInput();
     Input::InputSystem* m_inputSystem = nullptr;
     Windowing::PlatformInputBackend* m_textBackend = nullptr;
     std::weak_ptr<const void> m_textBackendLifetime;

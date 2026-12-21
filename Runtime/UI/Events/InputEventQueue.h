@@ -38,6 +38,8 @@ namespace NLS::UI
         NLS::Maths::Vector2 viewportSize {};
         uint32_t replaceBeforeBytes = 0, replaceAfterBytes = 0;
         uint32_t clickCount = 1u;
+        // Rebase absolute coordinates without counting the cursor jump as physical motion.
+        bool pointerWarp = false;
     };
 
     class NLS_UI_API InputEventQueue final

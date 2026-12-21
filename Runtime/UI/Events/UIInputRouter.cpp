@@ -157,7 +157,7 @@ namespace NLS::UI
         const auto type = input.type;
         const auto position = input.position;
         const auto pointerId = input.pointerId;
-        const auto delta = input.delta;
+        auto delta = input.delta;
         const auto timestamp = input.timestamp;
         const auto modifiers = input.modifiers;
         const auto device = input.device;
@@ -165,7 +165,16 @@ namespace NLS::UI
         UIElement* target = nullptr;
         const auto capture = m_pointerCapture.find(pointerId);
         if (capture != m_pointerCapture.end())
+        {
             target = capture->second.element;
+            if (type == UIEventType::PointerMove && capture->second.wrapPointer)
+            {
+                auto& previous = capture->second.position;
+                if (!input.pointerWarp && delta == NLS::Maths::Vector2::Zero)
+                    delta = position - previous;
+                previous = position;
+            }
+        }
         if (!target)
             target = HitTest(position);
 
@@ -249,7 +258,7 @@ namespace NLS::UI
             {
                 event.clickCount = pressed->second.clickCount;
                 // A captured control can move during a rebuild while the pointer stays still.
-                if (capture != m_pointerCapture.end() && pressed->second.pressPosition != position)
+                if (capture != m_pointerCapture.end() && pressed->second.position != position)
                     releasedOver = HitTest(position);
             }
         }
@@ -265,8 +274,11 @@ namespace NLS::UI
             auto& pressed = m_pointerDownTargets[pointerId];
             pressed.Bind(target);
             pressed.clickCount = event.clickCount;
-            pressed.pressPosition = position;
-            if (event.requestPointerCapture) CapturePointer(pointerId, *target);
+            pressed.position = position;
+            if (event.requestPointerCapture || event.requestPointerWrap)
+            {
+                CapturePointer(pointerId, *target, position, event.requestPointerWrap);
+            }
             target->SetPressed(true);
             Focus(AcceptsFocus(*target) ? target : nullptr);
         }
@@ -575,9 +587,19 @@ namespace NLS::UI
             m_cursorChangedCallback(cursor);
     }
 
-    void UIInputRouter::CapturePointer(const uint32_t pointerId, UIElement& element)
+    bool UIInputRouter::WantsPointerWrap() const
     {
-        m_pointerCapture[pointerId].Bind(&element);
+        const auto capture = m_pointerCapture.find(0u);
+        return capture != m_pointerCapture.end() && capture->second.wrapPointer;
+    }
+
+    void UIInputRouter::CapturePointer(const uint32_t pointerId, UIElement& element,
+                                       const NLS::Maths::Vector2 position, const bool wrap)
+    {
+        auto& captured = m_pointerCapture[pointerId];
+        captured.Bind(&element);
+        captured.position = position;
+        captured.wrapPointer = wrap;
     }
 
     void UIInputRouter::ReleasePointer(const uint32_t pointerId)

@@ -1,6 +1,7 @@
 #include "UIRuntimeService.h"
 
 #include "Components/UICanvasComponent.h"
+#include "UI/Controls/TextField.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
 
 #include <algorithm>
@@ -102,19 +103,34 @@ namespace NLS::Engine
             (canvas->GetInputRouter().HasPointerCapture() || canvas->GetInputRouter().GetHoveredElement())) return true;
         return false;
     }
+    bool UIRuntimeService::WantsPointerWrap() const
+    {
+        return std::any_of(m_canvases.begin(), m_canvases.end(), [this](const auto* canvas)
+                           { return canvas && canvas->IsRenderable() && canvas->GetTargetDisplay() == m_inputDisplay && canvas->GetInputRouter().WantsPointerWrap(); });
+    }
+
+    const NLS::UI::TextField* UIRuntimeService::GetFocusedTextField() const
+    {
+        for (auto* canvas : m_canvases)
+        {
+            if (!canvas || !canvas->IsRenderable() || canvas->GetTargetDisplay() != m_inputDisplay)
+                continue;
+            if (const auto* field = dynamic_cast<const NLS::UI::TextField*>(canvas->GetInputRouter().GetFocusedElement()))
+                return field;
+        }
+        return nullptr;
+    }
+
     std::optional<Rect> UIRuntimeService::GetTextInputRect() const
     {
-        for (auto* canvas : m_canvases) if (canvas && canvas->IsRenderable() && canvas->GetTargetDisplay() == m_inputDisplay)
-            if (auto* focused = canvas->GetInputRouter().GetFocusedElement(); focused && focused->GetElementType() == UIElementType::TextField)
-                return focused->GetLayoutRect();
+        if (const auto* field = GetFocusedTextField())
+            return field->GetCaretRect();
         return {};
     }
+
     uint64_t UIRuntimeService::GetTextInputOwnerToken() const
     {
-        for (auto* canvas : m_canvases) if (canvas && canvas->IsRenderable() && canvas->GetTargetDisplay() == m_inputDisplay)
-            if (auto* focused = canvas->GetInputRouter().GetFocusedElement(); focused && focused->GetElementType() == UIElementType::TextField)
-                return reinterpret_cast<uintptr_t>(focused);
-        return 0;
+        return reinterpret_cast<uintptr_t>(GetFocusedTextField());
     }
 
     uint32_t UIRuntimeService::DispatchInputQueue(InputEventQueue& queue)

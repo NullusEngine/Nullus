@@ -21,6 +21,10 @@ namespace NLS::UI
         [[nodiscard]] UIElement* GetFocusedElement() const { return m_focused.element; }
         [[nodiscard]] bool HasPointerCapture() const { return !m_pointerCapture.empty(); }
         [[nodiscard]] bool HasPointerCapture(uint32_t pointerId) const { return m_pointerCapture.contains(pointerId); }
+        /** @brief Reports whether the captured mouse needs unbounded movement.
+         * @return True while the capturing gesture requests cursor wrapping.
+         */
+        [[nodiscard]] bool WantsPointerWrap() const;
         // The element currently owning the pointer, or null. A host resolves the pointer's shape
         // from this rather than from the hovered element: while a control owns the pointer the
         // pointer may be anywhere, and the owning control is what the gesture is doing.
@@ -69,7 +73,13 @@ namespace NLS::UI
         bool DispatchTextInput(std::string text, uint64_t timestamp = 0u);
         bool Navigate(UIFocusDirection direction, uint64_t timestamp = 0u);
 
-        void CapturePointer(uint32_t pointerId, UIElement& element);
+        /** @brief Routes subsequent pointer events to one control until release.
+         * @param pointerId Pointer being captured.
+         * @param element Control that owns this gesture.
+         * @param position Initial position for relative motion.
+         * @param wrap Requests continuous motion across window edges.
+         */
+        void CapturePointer(uint32_t pointerId, UIElement& element, NLS::Maths::Vector2 position = {}, bool wrap = false);
         void ReleasePointer(uint32_t pointerId);
         void Focus(UIElement* element);
         void ClearFocus() { Focus(nullptr); }
@@ -102,7 +112,8 @@ namespace NLS::UI
             UIElement* element = nullptr;
             uint64_t identity = 0u;
             uint32_t clickCount = 1u;
-            NLS::Maths::Vector2 pressPosition{};
+            NLS::Maths::Vector2 position{};
+            bool wrapPointer = false;
             UIElementType type{};
             std::string name;
 

@@ -6,6 +6,11 @@
 #include <functional>
 #include <optional>
 
+namespace NLS::Windowing
+{
+class PlatformInputBackend;
+}
+
 namespace NLS::UI
 {
 /** @brief Converts client pixels or screen samples to the receiving UI surface. */
@@ -47,6 +52,23 @@ public:
      * @return UI event, or no value for an unsupported or synthetic reset sample.
      */
     [[nodiscard]] std::optional<UIInputEvent> Translate(const Input::InputEvent& raw, bool pointer, const UIWindowMapping& mapping);
+
+    /**
+     * @brief Counts a pointer press with the platform double-click policy.
+     * @param timestamp Physical event timestamp in seconds.
+     * @param position Pointer position in the receiving surface.
+     * @param button Physical button index.
+     * @return Consecutive press count from one to three.
+     */
+    uint32_t CountPointerPress(double timestamp, Maths::Vector2 position, uint32_t button);
+
+    /**
+     * @brief Keeps native cursor wrapping in sync with the current UI capture.
+     * @param backend Window input backend receiving the pointer events.
+     * @param owner Stable owner for this surface, distinct from other capture users.
+     * @param requested Whether a captured field needs unbounded movement this frame.
+     */
+    static void SyncPointerWrap(Windowing::PlatformInputBackend& backend, const void* owner, bool requested);
 
     /** @brief Starts a new input session without replaying the prior session.
      * @param through Last sequence already accounted for.

@@ -8,7 +8,8 @@
 #include "Panels/ComponentSearchPanel.h"
 #include "Serialization/SerializedProperty.h"
 #include <UI/Controls/GenericMenu.h>
-#include <UI/Controls/NumericField.h>
+#include <UI/Controls/CollectionControl.h>
+#include <UI/Controls/NumericFieldDragger.h>
 #include <UI/Panels/Panel.h>
 #include <Math/Color.h>
 #include <Math/Vector2.h>
@@ -140,7 +141,7 @@ private:
     // Array rows select elements and expose element commands from the row's context menu.
     // Selection is keyed by the array path so moving between arrays starts a fresh set.
     [[nodiscard]] bool IsArrayElementSelected(const std::string& arrayPath, size_t index) const;
-    void SelectArrayElement(const std::string& arrayPath, size_t index, bool additive, bool range);
+    void SelectArrayElement(const std::string& arrayPath, size_t index, size_t count, bool additive, bool range);
     void PruneArraySelection(const std::string& arrayPath, size_t size);
     // The context menu is retained by the panel; the mutation applier is captured from the append
     // pass so the menu keeps working across per-frame rebuilds.
@@ -235,15 +236,6 @@ private:
         std::vector<Entry> assetEntries;
         std::vector<Entry> sceneEntries;
     };
-    // A numeric scrub in the reference style started by pressing the property label. The field lives in the
-    // panel rather than on the label so the value survives the label being rebuilt each frame;
-    // a full-panel transparent layer receives the moves until the pointer is released.
-    struct NumericDragSession
-    {
-        UI::NumericField field;
-        PropertyValueCommit commit;
-        float lastX = 0.0f;
-    };
     // Array elements are reordered by dragging their header row. Rows are captured in panel
     // coordinates while the content is built so the drag can resolve an insertion index without
     // hit-testing the rebuilt tree.
@@ -269,8 +261,7 @@ private:
     struct ArraySelectionState
     {
         std::string arrayPath;
-        std::vector<size_t> indices;
-        size_t anchor = 0u;
+        UI::CollectionState rows;
     };
     struct ArrayElementMenuSession
     {
@@ -340,7 +331,7 @@ private:
         bool enabled = false;
     };
     std::optional<StaticPopup> m_staticPopup;
-    std::optional<NumericDragSession> m_numericDrag;
+    UI::NumericFieldDragger m_numericDrag;
     std::optional<ArrayDragSession> m_arrayDrag;
     std::vector<ArrayElementRow> m_arrayRows;
     std::optional<ArraySelectionState> m_arraySelection;

@@ -70,7 +70,7 @@ PointerOutcome PointerRouter::OnPointerUp(UIElement& root, const Maths::Vector2 
     if (const auto pressed = router.m_pointerDownTargets.find(pointerId); pressed != router.m_pointerDownTargets.end())
     {
         gesture.pressed = pressed->second.element;
-        const auto travel = position - pressed->second.pressPosition;
+        const auto travel = position - pressed->second.position;
         gesture.dragged = travel.x * travel.x + travel.y * travel.y > m_dragThreshold * m_dragThreshold;
     }
 

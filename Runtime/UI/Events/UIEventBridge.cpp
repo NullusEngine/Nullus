@@ -171,6 +171,7 @@ UIEvent DispatchTargetEvent(UIElement& target, const UIEventType type, const UIE
     event.defaultPrevented = false;
     event.propagationStopped = false;
     event.requestPointerCapture = false;
+    event.requestPointerWrap = false;
     target.InvokeEventListeners(event, true);
     target.InvokeEventListeners(event, false);
     return event;

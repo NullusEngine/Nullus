@@ -1,4 +1,5 @@
 #include <UI/Controls/Button.h>
+#include <UI/Controls/NumericFieldDragger.h>
 #include <UI/Controls/ScrollView.h>
 #include <UI/Events/UIInputRouter.h>
 #include <UI/Events/UIWindowInput.h>
@@ -60,6 +61,103 @@ TEST(UIWindowInputTests, DoubleClickReachesReleaseAndClickAndResetsOnTargetChang
         ASSERT_TRUE(fields.router.Dispatch(*up));
     }
     EXPECT_EQ(counts, (std::vector<uint32_t>{1, 1, 2, 2, 1, 1}));
+}
+
+TEST(UIWindowInputTests, CustomCanvasUsesTheSharedNativeClickPolicy)
+{
+    UI::UIWindowInput stream;
+    EXPECT_EQ(stream.CountPointerPress(1.0, {10.0f, 10.0f}, 0u), 1u);
+    EXPECT_EQ(stream.CountPointerPress(1.1, {11.0f, 10.0f}, 0u), 2u);
+    EXPECT_EQ(stream.CountPointerPress(1.2, {30.0f, 10.0f}, 0u), 1u);
+}
+
+TEST(UIWindowInputTests, PointerDeltaCarriesRelativeMotionAfterThePointerReachesAnEdge)
+{
+    UI::UIWindowInput stream;
+    Input::InputEvent raw;
+    raw.type = Input::InputEventType::PointerMove;
+    raw.x = 100.0;
+    raw.y = 20.0;
+    auto position = stream.Translate(raw, true, {{1.0f, 1.0f}, {}, {}});
+    ASSERT_TRUE(position);
+    EXPECT_EQ(position->delta, Maths::Vector2::Zero);
+
+    raw.type = Input::InputEventType::PointerDelta;
+    raw.x = 250.0;
+    raw.y = -4.0;
+    const auto relative = stream.Translate(raw, true, {{0.5f, 0.5f}, {}, {}});
+    ASSERT_TRUE(relative);
+    EXPECT_EQ(relative->type, UI::UIEventType::PointerMove);
+    EXPECT_FLOAT_EQ(relative->position.x, 100.0f);
+    EXPECT_FLOAT_EQ(relative->position.y, 20.0f);
+    EXPECT_FLOAT_EQ(relative->delta.x, 125.0f);
+    EXPECT_FLOAT_EQ(relative->delta.y, -2.0f);
+}
+
+TEST(UIWindowInputTests, NumericDragCountsRawMotionOnceAndRebasesNativeCursorJumps)
+{
+    UI::NumericFieldDragger drag;
+    UI::UIElement handle(UI::UIElementType::Text, "axis");
+    std::vector<int32_t> changes;
+    drag.Bind(handle, int32_t{3}, {}, [&](const UI::NumericValue& value)
+              { changes.push_back(std::get<int32_t>(value)); });
+    handle.LayoutWith({100.0f, 24.0f});
+    UI::UIInputRouter router;
+    router.SetRoot(&handle);
+    UI::UIWindowInput stream;
+    const auto send = [&](Input::InputEventType type, double x, Input::InputEventFlags flags = Input::InputEventFlags::None)
+    {
+        Input::InputEvent sample;
+        sample.type = type;
+        sample.flags = flags;
+        sample.x = x;
+        sample.y = type == Input::InputEventType::PointerDelta ? 0.0 : 12.0;
+        auto event = stream.Translate(sample, true, {{0.5f, 0.5f}});
+        ASSERT_TRUE(event);
+        ASSERT_TRUE(router.Dispatch(*event));
+    };
+    using Type = Input::InputEventType;
+    using Flags = Input::InputEventFlags;
+    send(Type::ButtonDown, 40.0, Flags::ScreenPosition);
+    ASSERT_TRUE(router.WantsPointerWrap());
+    send(Type::PointerDelta, 20.0);
+    send(Type::PointerMove, 60.0, Flags::PointerWarp);
+    send(Type::PointerMove, 198.0, Flags::Resynchronize);
+    send(Type::PointerMove, 4.0, Flags::PointerWarp);
+    send(Type::PointerMove, 24.0);
+    send(Type::PointerDelta, -6.0);
+    Input::InputEvent reset;
+    reset.type = Type::PointerDelta;
+    reset.flags = Flags::Resynchronize;
+    reset.x = 400.0;
+    EXPECT_FALSE(stream.Translate(reset, true, {}));
+    send(Type::ButtonUp, 24.0, Flags::ScreenPosition);
+    EXPECT_EQ(changes, (std::vector<int32_t>{13, 23, 20}));
+    EXPECT_FALSE(router.WantsPointerWrap());
+    EXPECT_FALSE(drag.IsDragging());
+}
+
+TEST(UIWindowInputTests, DisabledNumericHandleCannotStartADragAndShiftReducesTheStep)
+{
+    UI::NumericFieldDragger drag;
+    UI::UIElement handle(UI::UIElementType::Text, "axis");
+    int32_t value = 1;
+    drag.Bind(handle, value, {}, [&](const UI::NumericValue& next)
+              { value = std::get<int32_t>(next); });
+    handle.LayoutWith({100.0f, 24.0f});
+    UI::UIInputRouter router;
+    router.SetRoot(&handle);
+    handle.SetEnabled(false);
+    router.DispatchPointer(UI::UIEventType::PointerDown, {5.0f, 8.0f});
+    EXPECT_FALSE(router.WantsPointerWrap());
+    EXPECT_FALSE(drag.IsDragging());
+    handle.SetEnabled(true);
+    ASSERT_TRUE(router.DispatchPointer(UI::UIEventType::PointerDown, {5.0f, 8.0f}));
+    ASSERT_TRUE(router.DispatchPointer(UI::UIEventType::PointerMove, {25.0f, 8.0f}, 0u, {}, 0u, UI::UIInputModifierShift));
+    EXPECT_EQ(value, 3);
+    router.CancelInput();
+    EXPECT_FALSE(drag.IsDragging());
+    EXPECT_FALSE(router.WantsPointerWrap());
 }
 
 TEST(UIWindowInputTests, ShiftTabAndTabMoveFocusAcrossControls)

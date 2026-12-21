@@ -5,6 +5,7 @@
 #include "Platform/Windowing/Inputs/WindowKeyToUiKey.h"
 #include "Platform/Windowing/Inputs/PointerClickTracker.h"
 #include "UI/Controls/TextField.h"
+#include "UI/Events/UIWindowInput.h"
 #include "UI/Panels/DockArea.h"
 #include "UI/Panels/Panel.h"
 #include "UI/Panels/PanelView.h"
@@ -62,6 +63,40 @@ protected:
         return point;
     }
 };
+
+TEST_F(ImePositionTests, WrappingCaptureBelongsOnlyToTheRequestingSurface)
+{
+    // Keep the test window hidden so polling never moves the desktop cursor.
+    ASSERT_FALSE(window.IsFocused());
+    ASSERT_TRUE(input.SynchronizeWindowFocus(backend.GetMainWindowId(), true, Input::InputEventSource::Win32));
+    UI::UIWindowInput::SyncPointerWrap(backend, this, true);
+    EXPECT_TRUE(backend.OwnsPointerCapture(this));
+    EXPECT_TRUE(window.IsInfiniteCursorWrapEnabled());
+    UI::UIWindowInput::SyncPointerWrap(backend, &window, false);
+    EXPECT_TRUE(backend.OwnsPointerCapture(this));
+    UI::UIWindowInput::SyncPointerWrap(backend, this, false);
+    EXPECT_FALSE(backend.OwnsPointerCapture(this));
+    EXPECT_FALSE(window.IsInfiniteCursorWrapEnabled());
+}
+
+TEST_F(ImePositionTests, PlaySurfaceMapsBothCaretAxesAndClearsOnFocusLoss)
+{
+    const auto id = backend.GetMainWindowId();
+    ASSERT_TRUE(input.SynchronizeWindowFocus(id, true, Input::InputEventSource::Win32));
+    const auto origin = ScreenCaret(20, 15);
+    const UI::UIImeRectMapping mapping{
+        id, {static_cast<float>(origin.x), static_cast<float>(origin.y)}, {1.5f, 2.0f}, this, 42u};
+    ASSERT_TRUE(UI::UIImeBridge::SyncRect(backend, mapping, Maths::Rect{10.0f, 12.0f, 1.0f, 11.0f}));
+    IMECHARPOSITION query{};
+    query.dwSize = sizeof(query);
+    const auto position = reinterpret_cast<LPARAM>(&query);
+    ASSERT_EQ(SendMessageW(hwnd, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, position), TRUE);
+    EXPECT_EQ(query.pt.x, origin.x + 15);
+    EXPECT_EQ(query.pt.y, origin.y + 24);
+    EXPECT_EQ(query.cLineHeight, 22u);
+    UI::UIImeBridge::SyncRect(backend, mapping, std::nullopt);
+    EXPECT_FALSE(backend.HandleNativeInputMessage(WM_IME_REQUEST, IMR_QUERYCHARPOSITION, position));
+}
 
 TEST_F(ImePositionTests, SecondaryWindowOwnsImeMessagesAndCommitsCharactersOnce)
 {

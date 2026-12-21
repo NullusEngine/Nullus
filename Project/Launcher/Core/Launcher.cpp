@@ -41,6 +41,7 @@
 #include <UI/Text/TextLayoutEngine.h>
 #include <UI/Text/UIFontAtlas.h>
 #include <UI/Text/UIImeBridge.h>
+#include <UI/Events/UIWindowInput.h>
 #include <UI/Text/UITextMeasure.h>
 
 #include <Engine/Settings/ProjectLaunchOptions.h>
@@ -2696,10 +2697,11 @@ void Launcher::RenderFrame(const bool dispatchInput)
         size.x > 0.0f && size.y > 0.0f)
     {
         const auto& input = m_inputManager->GetInputSystem();
-        const auto& backend = m_inputManager->GetPlatformBackend();
+        auto& backend = m_inputManager->GetPlatformBackend();
         const auto clientOrigin = m_window->GetClientOriginOnScreen();
         auto initialPointer = m_inputManager->GetMousePosition();
         inputUpdate = m_canvasInput.Dispatch(*m_view, input, backend.GetTextInput().GetOperations(), backend.GetMainWindowId(), clientOrigin, initialPointer, scale);
+        UI::UIWindowInput::SyncPointerWrap(backend, &m_canvasInput, m_mainPanel && m_mainPanel->WantsPointerWrap());
     }
 
     const auto now = std::chrono::steady_clock::now();

@@ -4,6 +4,7 @@
 #include "UI/EditorUiScale.h"
 #include "UI/EditorViewHost.h"
 
+#include <UI/Controls/NumericFieldDragger.h>
 #include <UI/Core/UIElement.h>
 #include <UI/Panels/Panel.h>
 #include <UI/Panels/DockLayoutPersistence.h>
@@ -44,7 +45,8 @@ public:
         auto style = field->GetStyle();
         style.cursor = UI::UICursor::NumericDrag;
         field->SetStyle(style);
-        field->SetInteractive(true);
+        drag.Bind(*field, value, {}, [this](const UI::NumericValue& next)
+                  { value = std::get<int32_t>(next); });
         auto editor = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "value");
         layout.offsetMin.x = width - 100.0f;
         layout.size.x = 100.0f;
@@ -55,6 +57,9 @@ public:
         field->AddChild(std::move(editor));
         return field;
     }
+
+    UI::NumericFieldDragger drag;
+    int32_t value = 0;
 };
 
 class QuietPanel final : public UI::Panel
@@ -354,6 +359,42 @@ TEST(EditorViewHostLayoutTests, UnfocusedNativePaneRestoresStationaryCursorWitho
     host.UpdatePointerHover({810, 200});
     host.UpdatePointerHover({1100, 200});
     EXPECT_EQ(reported, UI::UICursor::Default);
+}
+
+TEST(EditorViewHostLayoutTests, CapturedAxisKeepsItsCursorAndDeltaOverSplittersAndOtherNativePanes)
+{
+    PanelsManager manager;
+    manager.CreatePanel<QuietPanel>("Left");
+    auto& panel = manager.CreatePanel<CursorPanel>("Coordinates");
+    manager.SetWorkspaceLayout("S\tH\t0.5\nL\t0\tLeft\nL\t0\tCoordinates\n");
+    EditorViewHost host;
+    host.SetNativeDockAreasEnabled(true);
+    UI::UICursor cursor = UI::UICursor::Default;
+    host.Sync(manager, {1000, 600}, 1u, [&](const auto next)
+              { cursor = next; });
+    auto* area = host.FindDockContaining("Coordinates");
+    ASSERT_NE(area, nullptr);
+    UI::UIDrawSnapshot snapshot;
+    ASSERT_TRUE(area->BuildFrame(snapshot, 1u));
+    constexpr uint32_t mouse = 0u;
+    ASSERT_TRUE(host.DispatchNativeDockArea(*area, PointerEvent(UI::UIEventType::PointerDown, {810, 200}, mouse)));
+    ASSERT_EQ(manager.GetRegistry().GetPointerCapture(), &panel);
+    ASSERT_TRUE(panel.WantsPointerWrap());
+    host.UpdatePointerHover({500, 200});
+    EXPECT_EQ(cursor, UI::UICursor::NumericDrag);
+    host.UpdatePointerHover({150, 200});
+    EXPECT_EQ(cursor, UI::UICursor::NumericDrag);
+    ASSERT_TRUE(host.DispatchNativeDockArea(*area, PointerEvent(UI::UIEventType::PointerMove, {150, 200}, mouse)));
+    EXPECT_EQ(panel.value, -660);
+    auto jump = PointerEvent(UI::UIEventType::PointerMove, {996, 200}, mouse);
+    jump.pointerWarp = true;
+    ASSERT_TRUE(host.DispatchNativeDockArea(*area, jump));
+    ASSERT_TRUE(host.DispatchNativeDockArea(*area, PointerEvent(UI::UIEventType::PointerMove, {986, 200}, mouse)));
+    EXPECT_EQ(panel.value, -670);
+    ASSERT_TRUE(host.DispatchNativeDockArea(*area, PointerEvent(UI::UIEventType::PointerUp, {986, 200}, mouse)));
+    EXPECT_EQ(manager.GetRegistry().GetPointerCapture(), nullptr);
+    host.UpdatePointerHover({986, 200});
+    EXPECT_EQ(cursor, UI::UICursor::Text);
 }
 
 TEST(EditorViewHostLayoutTests, QueuedPointerMovesDoNotFlashIntermediateCursorsOverAnAxis)

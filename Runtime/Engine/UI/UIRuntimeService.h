@@ -10,6 +10,11 @@
 #include <array>
 #include <optional>
 
+namespace NLS::UI
+{
+class TextField;
+}
+
 namespace NLS::Engine
 {
     class UICanvasComponent;
@@ -23,7 +28,6 @@ namespace NLS::Engine
     // does not resolve across the namespace boundary.
     using NLS::UI::InputEventQueue;
     using NLS::Maths::Rect;
-    using NLS::UI::UIElementType;
     using NLS::UI::UIInputEvent;
     using NLS::Maths::Vector2;
 
@@ -58,6 +62,10 @@ namespace NLS::Engine
         void CancelInput(bool clearFocus = true);
         bool WantsKeyboardInput() const;
         bool WantsPointerInput() const;
+        /** @brief Checks captured fields on the current input display.
+         * @return Whether a canvas requests continuous pointer movement.
+         */
+        [[nodiscard]] bool WantsPointerWrap() const;
         std::optional<Rect> GetTextInputRect() const;
         uint64_t GetTextInputOwnerToken() const;
         void SetInputDisplay(uint32_t display);
@@ -79,6 +87,11 @@ namespace NLS::Engine
         [[nodiscard]] const std::vector<UICanvasComponent*>& GetCanvases() const { return m_canvases; }
 
     private:
+        /** @brief Finds the text input target on the active display.
+         * @return The focused field, or null when no field has focus.
+         */
+        [[nodiscard]] const NLS::UI::TextField* GetFocusedTextField() const;
+
         std::vector<UICanvasComponent*> m_canvases;
         std::shared_ptr<const NLS::UI::UIDrawSnapshot> m_latestSnapshot;
         struct Output { Vector2 size{};float dpi=1;bool configured=false; };

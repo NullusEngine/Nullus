@@ -15,6 +15,7 @@
 #include <chrono>
 #include <Core/ServiceLocator.h>
 #include <UI/Events/UITextInput.h>
+#include <UI/Text/UIImeBridge.h>
 #include <Windowing/Inputs/PlatformInputBackend.h>
 #include <Windowing/Inputs/WindowKeyToUiKey.h>
 
@@ -49,14 +50,18 @@ RuntimePlaySession::RuntimePlaySession() = default;
 
 RuntimePlaySession::~RuntimePlaySession()
 {
-    ClearTextInputFocus();
+    ReleaseWindowInput();
     if (m_inputDomain && Core::ServiceLocator::Contains<Input::InputDomain>() && &Core::ServiceLocator::Get<Input::InputDomain>() == m_inputDomain.get())
         Core::ServiceLocator::Remove<Input::InputDomain>();
 }
-void RuntimePlaySession::ClearTextInputFocus()
+void RuntimePlaySession::ReleaseWindowInput()
 {
-    if (m_textBackend && !m_textBackendLifetime.expired() && m_textInputWindow)
-        m_textBackend->ClearTextInputRect(m_textInputWindow, this);
+    if (m_textBackend && !m_textBackendLifetime.expired())
+    {
+        UI::UIWindowInput::SyncPointerWrap(*m_textBackend, this, false);
+        if (m_textInputWindow)
+            m_textBackend->ClearTextInputRect(m_textInputWindow, this);
+    }
     m_textInputWindow = {};
 }
 void RuntimePlaySession::ConfigureInput(Input::InputSystem& system, Windowing::PlatformInputBackend* textBackend)
@@ -324,15 +329,23 @@ void RuntimePlaySession::TickFrame(float unscaledDeltaTime, bool singleStep)
         m_ui.DispatchInputQueue(events);
         textInput.DispatchThrough(~uint64_t{0}, input->focused, dispatchText);
         if (m_textBackend && !m_textBackendLifetime.expired() && input->pointerScale.x > 0 && input->pointerScale.y > 0)
-            if (const auto rect = m_ui.GetTextInputRect())
-            {
-                const auto window = m_textBackend->GetFocusedWindow();
-                m_textInputWindow = window ? window : m_textBackend->GetMainWindowId();
-                m_textBackend->SetTextInputRect(m_textInputWindow,
-                    {input->pointerOrigin.x + rect->x / input->pointerScale.x, input->pointerOrigin.y + (rect->y + rect->height) / input->pointerScale.y},
-                    rect->height / input->pointerScale.y, this, m_ui.GetTextInputOwnerToken());
-            }
-            else ClearTextInputFocus();
+        {
+            UI::UIWindowInput::SyncPointerWrap(*m_textBackend, this, input->focused && m_ui.WantsPointerWrap());
+            const auto focused = m_textBackend->GetFocusedWindow();
+            const auto window = focused ? focused : m_textBackend->GetMainWindowId();
+            if (m_textInputWindow && m_textInputWindow != window)
+                m_textBackend->ClearTextInputRect(m_textInputWindow, this);
+            m_textInputWindow = window;
+            const UI::UIImeRectMapping mapping{
+                m_textInputWindow,
+                input->pointerOrigin,
+                {1.0f / input->pointerScale.x, 1.0f / input->pointerScale.y},
+                this,
+                m_ui.GetTextInputOwnerToken()};
+            UI::UIImeBridge::SyncRect(*m_textBackend, mapping, m_ui.GetTextInputRect());
+        }
+        else
+            ReleaseWindowInput();
     }
     if (m_uiGamepad && m_inputSystem)
     {
@@ -464,7 +477,7 @@ void RuntimePlaySession::ConfigureUI(uint32_t width,uint32_t height,float dpi,ui
 }
 void RuntimePlaySession::PrepareToStop()
 {
-    ClearTextInputFocus();
+    ReleaseWindowInput();
     if(!IsActive())return;
     if (m_inputDomain)
     {
@@ -540,7 +553,8 @@ void RuntimePlaySession::DispatchContacts(Engine::Scene& scene,
 }
 void RuntimePlaySession::SetPaused(bool paused)
 {
-    if (paused) ClearTextInputFocus();
+    if (paused)
+        ReleaseWindowInput();
     if(m_paused==paused)return;
     if (m_stepInputActive && m_inputDomain) m_inputDomain->Cancel(Input::CancelReason::Pause);
     m_stepInputActive = false;
@@ -560,7 +574,8 @@ void RuntimePlaySession::SetPaused(bool paused)
 }
 void RuntimePlaySession::NotifyFocus(bool focused)
 {
-    if (!focused) ClearTextInputFocus();
+    if (!focused)
+        ReleaseWindowInput();
     if (!focused && m_uiGamepad) m_uiGamepad->Cancel(Input::CancelReason::FocusLost);
     if (m_inputDomain) m_inputDomain->SetSuspended(!focused || (m_paused && !m_stepInputActive), Input::CancelReason::FocusLost);
     const auto* frame = ScriptEngineApi::GetGameInputFrame();

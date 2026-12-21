@@ -104,6 +104,7 @@ namespace NLS::UI
         bool propagationStopped = false;
         bool requestPointerCapture = false;
         uint32_t clickCount = 1u;
+        bool requestPointerWrap = false;
 
         void StopPropagation()
         {

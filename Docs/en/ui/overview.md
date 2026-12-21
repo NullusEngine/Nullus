@@ -199,13 +199,15 @@ Use `tabindex` on focusable elements to set the Tab and Shift+Tab order. Positiv
 
 Events build a parent path before dispatch, and elements manage subscriptions through `UIEventListenerHandle`.
 
-`TextField` moves Left/Right by one UTF-8 character; without Shift, an existing selection collapses to the corresponding edge. Shift extends the selection. Hosts pass `clickCount` on pointer-down events: two selects a word and three selects the logical line. A wide character selects as one character rather than an entire unspaced CJK run. Launcher counts these presses using the system double-click timing and distance settings.
+`TextField` moves Left/Right by one UTF-8 character; without Shift, an existing selection collapses to the corresponding edge. Shift extends the selection. Hosts pass `clickCount` on pointer-down events: two selects a word and three selects the logical line. A wide character selects as one character rather than an entire unspaced CJK run. Window hosts count these presses using the system double-click timing and distance settings.
 
-Caret movement and selection changes repaint in the next retained frame, including when the text and command count stay unchanged. Presentation signatures include the command stream's geometry, so caret movement does not wait for the next blink.
+Clicking into a text field selects its value. Clicking again places the caret. Moving focus to another field ends the edit and clears the previous selection. Caret movement and selection changes repaint in the next retained frame.
+
+In the Inspector, click the number beside X, Y or Z to type a value. Drag the axis letter horizontally to adjust just that component. The pointer wraps at the window edge so you can keep dragging. Hold Shift for finer changes and release the mouse button to stop.
 
 On Windows, click the project search field in Launcher or the search field in the Editor's Icon Browser. With a Chinese Pinyin IME active, type `zhong`. The field previews the composition while the current search results stay in place. Select `中` to apply the search once, or cancel the composition to retain the previous query.
 
-Windowed controls in Launcher and Editor receive pointer, keyboard and text events through `UIWindowInput`. Tab and Shift+Tab move focus in either direction. A press, its release and the resulting click carry the same click count. On Windows the count uses the system double-click time and distance. Scroll handlers receive the modifier keys held when the wheel moved.
+Windowed controls in Launcher, Editor and Game receive pointer, keyboard and text events through `UIWindowInput`. Tab and Shift+Tab move focus in either direction. A press, its release and the resulting click carry the same click count. On Windows the count uses the system double-click time and distance. Scroll handlers receive the modifier keys held when the wheel moved.
 
 In a focused text field, use Ctrl+A to select all, Ctrl+C, Ctrl+X and Ctrl+V to copy, cut and paste, and Ctrl+Z to undo the last edit. Ctrl+Backspace and Ctrl+Delete remove a word. Text typed, pasted or committed by an IME follows the same character filter and UTF-8 byte limit. Each accepted replacement counts as one undo step. Committing or cancelling the edit ends its undo history. Masked fields block copying and cutting. Launcher, Editor and Game use `UIClipboardSystem::BindWindow` to connect the host clipboard on Windows.
 
@@ -217,7 +219,7 @@ Set focus with `FocusManager::SetFocus` and move in tab order with `FocusNext` a
 
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
-After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.
+After painting a panel, Launcher, Editor and Game use the shared `UIImeBridge` positioning path. It reads the focused field's caret, applies the surface mapping and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked, floating and Play surfaces. The position stays stable while the caret blinks and clears when the field loses focus.
 
 ## Animation
 

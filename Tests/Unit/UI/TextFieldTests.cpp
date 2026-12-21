@@ -105,6 +105,57 @@ TEST(TextFieldTests, BeginEditWithSelectAllPutsTheCaretBeforeTheValue)
     EXPECT_EQ(field.GetCaretInfo().selectionEndByte, 5u);
 }
 
+TEST(TextFieldTests, FocusLossClearsThePreviousFieldSelection)
+{
+    UIElement root{UIElementType::Panel, "root"};
+    auto first = std::make_unique<TextField>("first");
+    auto second = std::make_unique<TextField>("second");
+    first->Synchronize("first", MakeOptions());
+    second->Synchronize("second", MakeOptions());
+    auto* firstRaw = first.get();
+    auto* secondRaw = second.get();
+    root.AddChild(std::move(first));
+    root.AddChild(std::move(second));
+
+    UIInputRouter router;
+    router.SetRoot(&root);
+    firstRaw->BeginEdit(true);
+    router.Focus(firstRaw);
+    ASSERT_TRUE(firstRaw->HasSelection());
+
+    router.Focus(secondRaw);
+    EXPECT_FALSE(firstRaw->HasSelection());
+    EXPECT_FALSE(firstRaw->IsEditing());
+    EXPECT_EQ(router.GetFocusedElement(), secondRaw);
+    firstRaw->Synchronize("updated", MakeOptions());
+    EXPECT_EQ(firstRaw->GetEditBuffer(), "updated");
+}
+
+TEST(TextFieldTests, LeavingAFieldKeepsCommittedInputAndDiscardsTheCompositionPreview)
+{
+    TextField field("query");
+    field.Synchronize("old", MakeOptions());
+    UIInputRouter router;
+    router.SetRoot(&field);
+    router.Focus(&field);
+    field.BeginEdit(true);
+    int changes = 0;
+    field.AddEventListener(UIEventType::ValueChanged, [&](UIEvent&)
+                           { ++changes; });
+    UIInputEvent event;
+    event.type = UIEventType::ImeCompositionCommit;
+    event.text = "中";
+    ASSERT_TRUE(router.Dispatch(event));
+    field.SetPendingComposition("wen");
+    ASSERT_TRUE(field.HasPendingComposition());
+    router.ClearFocus();
+    EXPECT_EQ(field.GetText(), "中");
+    EXPECT_EQ(field.GetDisplayText(), "中");
+    EXPECT_FALSE(field.HasPendingComposition());
+    EXPECT_FALSE(field.IsEditing());
+    EXPECT_EQ(changes, 1);
+}
+
 TEST(TextFieldTests, TypingOverASelectionReplacesIt)
 {
     TextField field;

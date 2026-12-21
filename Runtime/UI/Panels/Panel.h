@@ -172,6 +172,10 @@ public:
     [[nodiscard]] UIElement* GetHoveredElement() const;
     [[nodiscard]] bool HasPointerCapture() const;
     [[nodiscard]] bool HasPointerCapture(uint32_t pointerId) const;
+    /** @brief Reports whether this panel needs continuous mouse motion across window edges.
+     * @return True for an open panel with a wrapping pointer capture.
+     */
+    [[nodiscard]] bool WantsPointerWrap() const;
     [[nodiscard]] bool HasActivePointerInteraction() const;
     [[nodiscard]] bool HasActivePointerInteraction(uint32_t pointerId) const;
     void SetHovered(bool hovered);
@@ -414,6 +418,11 @@ public:
     [[nodiscard]] const Panel* Find(std::string_view identity) const;
 
     [[nodiscard]] Panel* GetFocused();
+    /** @brief Locates the panel that owns the current pointer gesture.
+     * @param pointerId Pointer to look up, defaulting to the mouse.
+     * @return The open panel holding capture, or null if none does.
+     */
+    [[nodiscard]] Panel* GetPointerCapture(uint32_t pointerId = 0u) const;
     void SetFocused(std::string_view identity);
     // Clears focus without assigning it. The host calls this when focus leaves the panels entirely, for
     // example when a modal opens.

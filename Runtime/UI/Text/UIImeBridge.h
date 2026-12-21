@@ -3,7 +3,11 @@
 #include "UI/UIDef.h"
 
 #include <Input/InputTypes.h>
+#include <Math/Rect.h>
 #include <Math/Vector2.h>
+
+#include <cstdint>
+#include <optional>
 
 namespace NLS::Windowing
 {
@@ -17,6 +21,16 @@ class DockArea;
 class DockWindow;
 class Panel;
 
+/** @brief Publishes one logical caret through the native text-input backend. */
+struct UIImeRectMapping
+{
+    Input::WindowId window;
+    Maths::Vector2 screenOrigin{};
+    Maths::Vector2 screenPerPoint{1.0f, 1.0f};
+    const void* owner = nullptr;
+    uint64_t ownerToken = 0u;
+};
+
 /** @brief Publishes the focused field's painted caret for a single native surface. */
 class NLS_UI_API UIImeBridge final
 {
@@ -28,6 +42,16 @@ public:
      * @param clientPerPoint Native client units per logical layout point.
      */
     UIImeBridge(Windowing::PlatformInputBackend& backend, const Windowing::Window& window, float clientPerPoint);
+
+    /**
+     * @brief Publishes a caret rectangle using a host-independent coordinate conversion.
+     * @param backend Shared platform text-input backend.
+     * @param mapping Native window and logical-to-screen mapping.
+     * @param caret Focused field caret in logical layout points, or empty to clear it.
+     * @return Whether the backend accepted the update or clear request.
+     */
+    static bool SyncRect(Windowing::PlatformInputBackend& backend, const UIImeRectMapping& mapping,
+                         std::optional<Maths::Rect> caret);
 
     /**
      * @brief Updates or clears placement for a standalone panel.

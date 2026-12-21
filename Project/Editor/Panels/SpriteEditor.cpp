@@ -20,6 +20,7 @@
 #include <UI/Controls/Shape.h>
 #include <UI/Controls/TextField.h>
 #include <UI/Core/IdentityScope.h>
+#include <UI/Events/UIWindowInput.h>
 #include <UI/Rendering/UiDrawDataSnapshot.h>
 
 #include <algorithm>
@@ -77,8 +78,7 @@ struct SpriteEditor::State
     Maths::Vector2 pan{}, startPixel{};
     UI::UiTextureId previewId{};
     uint64_t lastInputFrame = 0;
-    double lastPressTime = -1.0;
-    Maths::Vector2 lastPress{};
+    UI::UIWindowInput clickInput;
     bool showGridSettings = false, showAutomaticSettings = false;
     bool dropHover = false;
     Maths::Rect dropZoneRect{};
@@ -272,6 +272,8 @@ struct SpriteEditor::State
         };
         const bool shift = input.keys[static_cast<size_t>(Windowing::EKey::KEY_LEFT_SHIFT)] ||
             input.keys[static_cast<size_t>(Windowing::EKey::KEY_RIGHT_SHIFT)];
+        if (!input.focused || !focused)
+            clickInput.Reset(input.sourceInputFrame);
         if (!input.focused || !focused || keyPressed(Windowing::EKey::KEY_ESCAPE)) CancelGesture();
         if (!document.Width() || !document.Height() || available.x <= 0 || available.y <= 0) return;
         if (newInput && hovered && input.mouse[2]) pan += input.delta;
@@ -294,14 +296,19 @@ struct SpriteEditor::State
         auto overlay = std::make_unique<UI::Shape>("sprite-outlines");
         Place(*overlay, 0, 0, available.x, available.y);
         auto& shape = *overlay;
-        bool doubleClick = false;
+        uint32_t clickCount = 1u;
         if (clicked && hovered)
         {
-            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            doubleClick = now - lastPressTime < 0.35 && std::hypot(pointer.x - lastPress.x, pointer.y - lastPress.y) < 6;
-            lastPressTime = now;
-            lastPress = pointer;
+            for (auto iterator = input.orderedEvents.rbegin(); iterator != input.orderedEvents.rend(); ++iterator)
+            {
+                if (iterator->type == Input::InputEventType::ButtonDown && iterator->control == 0u)
+                {
+                    clickCount = clickInput.CountPointerPress(iterator->timestamp, pointer, 0u);
+                    break;
+                }
+            }
         }
+        const bool doubleClick = clickCount >= 2u;
         const auto point=[&](Maths::Vector2 p){return Maths::Vector2{std::clamp((p.x-imageOrigin.x)/scale,0.f,float(document.Width())),
             std::clamp((p.y-imageOrigin.y)/scale,0.f,float(document.Height()))};};
         const auto mouse=point(pointer);

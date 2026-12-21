@@ -17,6 +17,7 @@ struct Panel::ContentSurface
     VisualPanel panel;
     UIInputRouter input;
     PanelStylePool::Storage spareStyles;
+    bool pendingFocusLoss = false;
 };
 
 Panel::Panel(PanelSpec spec)
@@ -143,6 +144,8 @@ void Panel::SetFocused(const bool focused)
         return;
 
     m_focused = focused;
+    if (m_surface)
+        m_surface->pendingFocusLoss = !focused;
     MarkContentDirty();
     OnFocusChanged(focused);
 }
@@ -168,6 +171,11 @@ Maths::Rect Panel::GetTextInputRect() const
 bool Panel::HasPointerCapture() const
 {
     return IsOpened() && m_surface && m_surface->input.HasPointerCapture();
+}
+
+bool Panel::WantsPointerWrap() const
+{
+    return IsOpened() && m_surface && m_surface->input.WantsPointerWrap();
 }
 
 bool Panel::HasPointerCapture(const uint32_t pointerId) const
@@ -288,6 +296,10 @@ bool Panel::BuildLocalFrame(float width, float height, uint64_t frameId, UIDrawS
     if (!IsOpened() || width <= 0.0f || height <= 0.0f)
         return false;
 
+    // A sibling window can gain focus before this window drains its earlier IME commits.
+    if (m_surface && std::exchange(m_surface->pendingFocusLoss, false))
+        m_surface->input.ClearFocus();
+
     const auto revision = SynchronizeContent();
     auto* root = m_surface ? m_surface->panel.GetRoot() : nullptr;
     const bool sameSize = m_builtContentWidth == width && m_builtContentHeight == height;
@@ -388,6 +400,14 @@ Panel* PanelRegistry::GetFocused()
         return nullptr;
     auto* panel = Find(m_focusedIdentity);
     return panel && panel->IsOpened() && panel->IsFocused() ? panel : nullptr;
+}
+
+Panel* PanelRegistry::GetPointerCapture(const uint32_t pointerId) const
+{
+    for (const auto& panel : m_panels)
+        if (panel->HasPointerCapture(pointerId))
+            return panel.get();
+    return nullptr;
 }
 
 void PanelRegistry::SetFocused(const std::string_view identity)

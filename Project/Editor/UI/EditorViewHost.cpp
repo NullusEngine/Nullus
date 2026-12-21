@@ -1161,8 +1161,9 @@ void EditorViewHost::UpdatePointerHover(const Maths::Vector2 position, const boo
     if (!updateCursor)
         return;
 
+    auto* panel = m_panels->GetRegistry().GetPointerCapture();
     auto* owner = FindDragWindow();
-    if (!owner)
+    if (!owner && !panel)
         owner = hovered;
 
     // A fast jump may leave a window without a final pointer event. Release it before the new owner claims the cursor.
@@ -1181,21 +1182,8 @@ void EditorViewHost::UpdatePointerHover(const Maths::Vector2 position, const boo
 
     // Unfocused native panes can receive WM_SETCURSOR without a routed pointer move.
     Maths::Vector2 local{};
-    auto* panel = FindPanelContentAt(position, local);
-    // A panel that owns the pointer keeps the pointer's shape even while the pointer is outside it:
-    // a scrub that reverts to an arrow past the panel's edge reads as the drag having ended.
-    if (panel == nullptr)
-    {
-        for (const auto& candidate : m_panels->GetRegistry().GetPanels())
-        {
-            if (candidate != nullptr && candidate->HasPointerCapture())
-            {
-                panel = candidate.get();
-                local = position;
-                break;
-            }
-        }
-    }
+    if (!panel)
+        panel = FindPanelContentAt(position, local);
     const auto cursor = panel ? panel->GetCursorAt(local) : UI::UICursor::Default;
     if (cursor != UI::UICursor::Default || m_panelCursorActive)
         m_cursorChanged(cursor);

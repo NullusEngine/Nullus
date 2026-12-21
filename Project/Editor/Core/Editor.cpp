@@ -2,6 +2,7 @@
 #include <filesystem>
 #include "UI/EditorUiScale.h"
 #include "UI/Text/UIImeBridge.h"
+#include "UI/Events/UIWindowInput.h"
 #include "Icons/IconPainter.h"
 #include "Core/Filesystem/FileSystem.h"
 #include "Core/Filesystem/FileSystemQuery.h"
@@ -3964,6 +3965,9 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
             dragHost.CancelTabDrag();
             needsCapture = false;
         }
+        auto& registry = m_panelsManager.GetRegistry();
+        const auto* captured = registry.GetPointerCapture();
+        UI::UIWindowInput::SyncPointerWrap(inputBackend, &registry, !needsCapture && captured && captured->WantsPointerWrap());
         if (needsCapture != inputBackend.OwnsPointerCapture(&m_canvasInput))
             (void)inputBackend.SetPointerCapture(needsCapture, &m_canvasInput, Windowing::PlatformInputBackend::CursorWrapPolicy::Never);
     }

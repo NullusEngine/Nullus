@@ -9,6 +9,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace NLS::UI
 {
@@ -39,8 +40,35 @@ namespace NLS::UI
         void MoveCaretToEnd(bool extendSelection = false);
 
         bool InsertText(std::string_view text);
-        bool Backspace();
-        bool DeleteForward();
+        /** @brief Deletes the selection or preceding text.
+         * @param byWord Extend deletion to the previous word boundary.
+         * @return Whether the buffer changed.
+         */
+        bool Backspace(bool byWord = false);
+        /** @brief Deletes the selection or following text.
+         * @param byWord Extend deletion to the next word boundary.
+         * @return Whether the buffer changed.
+         */
+        bool DeleteForward(bool byWord = false);
+
+        /** @brief Filters typing, paste and committed composition before replacement.
+         * @param filter Converts incoming text to the accepted UTF-8 prefix.
+         */
+        void SetInputFilter(std::function<std::string(std::string_view)> filter) { m_filter = std::move(filter); }
+        /** @brief Restores the buffer before its last replacement.
+         * @return Whether a history entry was restored.
+         */
+        bool Undo();
+        /// @brief Ends the undo history for the current editing session.
+        void ClearUndo() { m_undoHistory.clear(); }
+        /** @brief Reads the available history size.
+         * @return Number of undoable replacements.
+         */
+        [[nodiscard]] size_t GetUndoDepth() const { return m_undoHistory.size(); }
+        /** @brief Tracks content changes independently of selection changes.
+         * @return Revision of the edit buffer.
+         */
+        [[nodiscard]] uint64_t GetEditRevision() const { return m_editRevision; }
         bool DeleteSelection();
 
         bool ProcessText(std::string_view text) { return InsertText(text); }
@@ -51,7 +79,7 @@ namespace NLS::UI
         // Engine-facing operations. These are the names the shared handler and fields use, so the buffer is not
         // edited through ad-hoc string manipulation in each control.
         void SetClipboard(UIClipboard* clipboard) { m_clipboard = clipboard; }
-        [[nodiscard]] UIClipboard* GetClipboard() const { return m_clipboard; }
+        [[nodiscard]] UIClipboard* GetClipboard() const { return m_clipboard ? m_clipboard : UIClipboardSystem::Get(); }
         bool ReplaceSelection(std::string_view text);
         bool Insert(char character);
         bool Delete();
@@ -76,9 +104,14 @@ namespace NLS::UI
         virtual void OnCursorIndexChange() {}
         virtual void OnSelectIndexChange() {}
 
-    public:
-
     private:
+        /** @brief Applies one edit between UTF-8 boundaries.
+         * @param begin First byte to replace.
+         * @param end First retained byte after the replacement.
+         * @param text Accepted replacement text.
+         * @return Whether the content changed.
+         */
+        bool ReplaceRange(uint32_t begin, uint32_t end, std::string_view text);
         [[nodiscard]] uint32_t PreviousCodepoint(uint32_t offset) const;
         [[nodiscard]] uint32_t NextCodepoint(uint32_t offset) const;
         [[nodiscard]] uint32_t PreviousWord(uint32_t offset) const;
@@ -91,6 +124,9 @@ namespace NLS::UI
         uint32_t m_caret = 0u;
         uint32_t m_selectionAnchor = 0u;
         UIClipboard* m_clipboard = nullptr;
+        std::function<std::string(std::string_view)> m_filter;
+        std::vector<std::string> m_undoHistory;
+        uint64_t m_editRevision = 0u;
         std::function<uint32_t(NLS::Maths::Vector2)> m_positionToIndex;
         std::function<NLS::Maths::Vector2(uint32_t)> m_indexToPosition;
         NLS::Maths::Rect m_localRect{};

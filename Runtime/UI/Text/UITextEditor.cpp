@@ -15,7 +15,12 @@ namespace
 
 void UITextEditor::SetText(std::string text)
 {
-    m_text = std::move(text);
+    if (m_text != text)
+    {
+        ClearUndo();
+        ++m_editRevision;
+        m_text = std::move(text);
+    }
     m_caret = static_cast<uint32_t>(m_text.size());
     m_selectionAnchor = m_caret;
 }
@@ -63,8 +68,7 @@ std::string UITextEditor::GetSelectedText() const
 
 void UITextEditor::SelectAll()
 {
-    m_selectionAnchor = 0u;
-    m_caret = static_cast<uint32_t>(m_text.size());
+    SetSelection(static_cast<uint32_t>(m_text.size()), 0u);
 }
 
 void UITextEditor::ClearSelection()
@@ -150,12 +154,16 @@ uint32_t UITextEditor::MoveVertical(const uint32_t offset, const int32_t lines, 
 
 void UITextEditor::MoveCaretLeft(const bool byWord, const bool extendSelection)
 {
-    SetCaret(byWord ? PreviousWord(m_caret) : PreviousCodepoint(m_caret), extendSelection);
+    const auto target = !extendSelection && HasSelection() ? GetSelectionStart() :
+                                                             (byWord ? PreviousWord(m_caret) : PreviousCodepoint(m_caret));
+    SetCaret(target, extendSelection);
 }
 
 void UITextEditor::MoveCaretRight(const bool byWord, const bool extendSelection)
 {
-    SetCaret(byWord ? NextWord(m_caret) : NextCodepoint(m_caret), extendSelection);
+    const auto target = !extendSelection && HasSelection() ? GetSelectionEnd() :
+                                                             (byWord ? NextWord(m_caret) : NextCodepoint(m_caret));
+    SetCaret(target, extendSelection);
 }
 
 void UITextEditor::MoveCaretUp(const bool extendSelection, const uint32_t column)
@@ -178,51 +186,60 @@ void UITextEditor::MoveCaretToEnd(const bool extendSelection)
     SetCaret(static_cast<uint32_t>(m_text.size()), extendSelection);
 }
 
+bool UITextEditor::ReplaceRange(const uint32_t begin, const uint32_t end, const std::string_view text)
+{
+    const bool changed = std::string_view(m_text).substr(begin, end - begin) != text;
+    if (changed)
+    {
+        constexpr size_t historyLimit = 8u;
+        if (m_undoHistory.size() == historyLimit)
+            m_undoHistory.erase(m_undoHistory.begin());
+        m_undoHistory.push_back(m_text);
+        m_text.replace(begin, end - begin, text);
+        ++m_editRevision;
+    }
+    SetCaret(begin + static_cast<uint32_t>(text.size()));
+    return changed;
+}
+
+bool UITextEditor::Undo()
+{
+    if (m_undoHistory.empty())
+        return false;
+    m_text = std::move(m_undoHistory.back());
+    m_undoHistory.pop_back();
+    ++m_editRevision;
+    SetCaret(static_cast<uint32_t>(m_text.size()));
+    return true;
+}
+
 bool UITextEditor::DeleteSelection()
 {
-    if (!HasSelection())
-        return false;
-    const uint32_t begin = GetSelectionStart();
-    const uint32_t end = GetSelectionEnd();
-    m_text.erase(begin, end - begin);
-    m_caret = begin;
-    m_selectionAnchor = begin;
-    return true;
+    return HasSelection() && ReplaceRange(GetSelectionStart(), GetSelectionEnd(), {});
 }
 
 bool UITextEditor::InsertText(const std::string_view text)
 {
-    if (text.empty() && !HasSelection())
-        return false;
-    DeleteSelection();
-    m_text.insert(m_caret, text);
-    m_caret += static_cast<uint32_t>(text.size());
-    m_selectionAnchor = m_caret;
-    return true;
+    if (!m_filter || text.empty())
+        return ReplaceRange(GetSelectionStart(), GetSelectionEnd(), text);
+    const std::string accepted = m_filter(text);
+    return !accepted.empty() && ReplaceRange(GetSelectionStart(), GetSelectionEnd(), accepted);
 }
 
-bool UITextEditor::Backspace()
+bool UITextEditor::Backspace(const bool byWord)
 {
-    if (DeleteSelection())
-        return true;
-    if (m_caret == 0u)
-        return false;
-    const uint32_t previous = PreviousCodepoint(m_caret);
-    m_text.erase(previous, m_caret - previous);
-    m_caret = previous;
-    m_selectionAnchor = previous;
-    return true;
+    if (HasSelection())
+        return DeleteSelection();
+    const auto previous = byWord ? PreviousWord(m_caret) : PreviousCodepoint(m_caret);
+    return previous < m_caret && ReplaceRange(previous, m_caret, {});
 }
 
-bool UITextEditor::DeleteForward()
+bool UITextEditor::DeleteForward(const bool byWord)
 {
-    if (DeleteSelection())
-        return true;
-    if (m_caret >= m_text.size())
-        return false;
-    const uint32_t next = NextCodepoint(m_caret);
-    m_text.erase(m_caret, next - m_caret);
-    return true;
+    if (HasSelection())
+        return DeleteSelection();
+    const auto next = byWord ? NextWord(m_caret) : NextCodepoint(m_caret);
+    return next > m_caret && ReplaceRange(m_caret, next, {});
 }
 
 bool UITextEditor::ProcessSelectAll()
@@ -248,10 +265,8 @@ bool UITextEditor::Delete()
 
 bool UITextEditor::Copy()
 {
-    if (m_clipboard == nullptr || !HasSelection())
-        return false;
-    m_clipboard->SetText(GetSelectedText());
-    return true;
+    auto* clipboard = GetClipboard();
+    return clipboard && HasSelection() && clipboard->TrySetText(GetSelectedText());
 }
 
 bool UITextEditor::Cut()
@@ -263,9 +278,10 @@ bool UITextEditor::Cut()
 
 bool UITextEditor::Paste()
 {
-    if (m_clipboard == nullptr)
+    auto* clipboard = GetClipboard();
+    if (!clipboard)
         return false;
-    const std::string text = m_clipboard->GetText();
+    const std::string text = clipboard->GetText();
     if (text.empty())
         return false;
     return InsertText(text);
@@ -273,7 +289,8 @@ bool UITextEditor::Paste()
 
 bool UITextEditor::CanPaste() const
 {
-    return m_clipboard != nullptr && !m_clipboard->GetText().empty();
+    const auto* clipboard = GetClipboard();
+    return clipboard && !clipboard->GetText().empty();
 }
 
 bool UITextEditor::SelectCurrentWord()

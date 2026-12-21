@@ -6,6 +6,7 @@
 #include <Windowing/Context/Device.h>
 #include <Windowing/Inputs/InputManager.h>
 #include <Windowing/Window.h>
+#include <UI/Text/UIClipboard.h>
 #include <Rendering/Context/Driver.h>
 
 
@@ -97,7 +98,8 @@ namespace NLS::Game
 
 		std::unique_ptr<NLS::Context::Device> device;
 		std::unique_ptr<Windowing::Window> window;
-		std::unique_ptr<Windowing::InputManager> inputManager;
+        std::unique_ptr<NLS::UI::UIClipboard> uiClipboard;
+        std::unique_ptr<Windowing::InputManager> inputManager;
 		std::unique_ptr<NLS::Render::Driver> driver;
 
 			// Render snapshots retain resource leases until their submitted work retires.

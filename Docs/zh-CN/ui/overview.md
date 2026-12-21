@@ -209,6 +209,8 @@ Button { background-color: var(--accent, #808080); }
 
 Launcher 和 Editor 的窗口控件通过 `UIWindowInput` 接收指针、键盘和文本事件。Tab 和 Shift+Tab 分别向后和向前移动焦点。一次按下、抬起和由此产生的点击共享点击次数。Windows 上使用系统的双击时间和距离设置。滚轮事件保留滚动时按住的修饰键。
 
+文本框获得焦点后，按 Ctrl+A 全选，Ctrl+C、Ctrl+X 和 Ctrl+V 分别复制、剪切和粘贴，Ctrl+Z 撤销上一次编辑。Ctrl+Backspace 和 Ctrl+Delete 按词删除。键入、粘贴和输入法提交的文字遵守相同的字符过滤和 UTF-8 字节上限。每次有效替换记为一步撤销，提交或取消编辑会清空本次撤销历史。掩码字段禁止复制和剪切。在 Windows 上，Launcher、Editor 和 Game 通过 `UIClipboardSystem::BindWindow` 连接窗口剪贴板。
+
 `UITextInput` 按焦点窗口分发预编辑、取消和上屏事件，顺序与按键和指针事件一致。搜索等业务逻辑监听 `ValueChanged`，只在文本值实际改变时响应。平台的 `GetCommittedText()` 不包含拼音预览。
 
 Launcher 和 Editor 在面板绘制后调用 `UIImeBridge::Sync`。它读取当前窗口中焦点文本框的光标，计入面板偏移和 DPI 缩放，再通过 `SetTextInputRect` 登记光标左上角的屏幕像素坐标和行高。在 Windows 上，候选窗随光标定位，停靠面板和浮动窗口使用各自的客户区。光标闪烁时定位保持稳定，焦点离开输入框后清除定位。

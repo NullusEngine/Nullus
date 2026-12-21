@@ -7,8 +7,9 @@ namespace NLS::UI
 {
 UIKeyboardTextEditor::UIKeyboardTextEditor(UITextEditor& editor, UIClipboard* clipboard)
     : m_editor(editor)
-    , m_clipboard(clipboard)
 {
+    if (clipboard)
+        SetClipboard(clipboard);
 }
 
 UIKeyboardTextEditor::UIKeyboardTextEditor(UITextEditorEngine& engine, ITextInputField& field,
@@ -16,9 +17,9 @@ UIKeyboardTextEditor::UIKeyboardTextEditor(UITextEditorEngine& engine, ITextInpu
     : m_editor(engine)
     , m_engine(&engine)
     , m_field(&field)
-    , m_clipboard(clipboard)
 {
-    engine.SetClipboard(clipboard);
+    if (clipboard)
+        SetClipboard(clipboard);
 }
 
 bool UIKeyboardTextEditor::HandleKeyDown(const uint32_t keyCode, const uint32_t modifiers, const bool)
@@ -52,48 +53,38 @@ bool UIKeyboardTextEditor::HandleKeyDown(const UITextKey key, const uint32_t mod
         m_editor.MoveCaretToEnd(shift);
         return true;
     case UITextKey::Backspace:
-        m_editor.Backspace();
+        m_editor.Backspace(control);
         return true;
     case UITextKey::Delete:
-        m_editor.DeleteForward();
+        m_editor.DeleteForward(control);
         return true;
-    case UITextKey::A:
-        if (control)
-        {
-            m_editor.SelectAll();
-            return true;
-        }
-        return false;
-    case UITextKey::C:
-        if (control)
-        {
-            if (m_clipboard != nullptr && m_editor.HasSelection())
-                m_clipboard->SetText(m_editor.GetSelectedText());
-            return true;
-        }
-        return false;
-    case UITextKey::X:
-        if (control)
-        {
-            if (m_clipboard != nullptr && m_editor.HasSelection())
-            {
-                m_clipboard->SetText(m_editor.GetSelectedText());
-                m_editor.DeleteSelection();
-            }
-            return true;
-        }
-        return false;
-    case UITextKey::V:
-        if (control)
-        {
-            if (m_clipboard != nullptr)
-                m_editor.InsertText(m_clipboard->GetText());
-            return true;
-        }
-        return false;
     default:
-        return false;
+        break;
     }
+
+    if (!control)
+        return false;
+    switch (key)
+    {
+        case UITextKey::A:
+            m_editor.SelectAll();
+            break;
+        case UITextKey::C:
+            m_editor.Copy();
+            break;
+        case UITextKey::X:
+            m_editor.Cut();
+            break;
+        case UITextKey::V:
+            m_editor.Paste();
+            break;
+        case UITextKey::Z:
+            m_editor.Undo();
+            break;
+        default:
+            return false;
+    }
+    return true;
 }
 
 bool UIKeyboardTextEditor::HandleTextInput(const std::string_view text)
@@ -124,9 +115,7 @@ void UIKeyboardTextEditor::UpdateComposition(std::string text, const uint32_t ca
 void UIKeyboardTextEditor::CommitComposition(const std::string_view text)
 {
     const std::string committed = !text.empty() ? std::string(text) : m_composition;
-    m_composing = false;
-    m_composition.clear();
-    m_compositionCaret = 0u;
+    CancelComposition();
     if (!committed.empty())
         m_editor.InsertText(committed);
 }
@@ -194,14 +183,15 @@ bool UIKeyboardTextEditor::CanExecuteCommand(const UICommand command) const
     {
     case UICommand::Cut:
     case UICommand::Copy:
-        return m_editor.HasSelection();
+        return GetClipboard() && m_editor.HasSelection();
     case UICommand::Paste:
         return m_editor.CanPaste();
     case UICommand::SelectAll:
         return !m_editor.GetText().empty();
     case UICommand::Delete:
-        return m_editor.HasSelection() || m_editor.GetCaret() != 0u;
+        return m_editor.HasSelection() || m_editor.GetCaret() < m_editor.GetText().size();
     case UICommand::UndoRedo:
+        return m_editor.GetUndoDepth() != 0u;
     default:
         return false;
     }
@@ -209,6 +199,7 @@ bool UIKeyboardTextEditor::CanExecuteCommand(const UICommand command) const
 
 bool UIKeyboardTextEditor::ExecuteCommand(const UICommand command)
 {
+    const auto before = m_editor.GetEditRevision();
     bool changed = false;
     switch (command)
     {
@@ -218,10 +209,12 @@ bool UIKeyboardTextEditor::ExecuteCommand(const UICommand command)
     case UICommand::SelectAll: m_editor.SelectAll(); break;
     case UICommand::Delete: changed = m_editor.Delete(); break;
     case UICommand::UndoRedo:
+        changed = m_editor.Undo();
+        break;
     default:
         return false;
     }
-    if (m_field != nullptr && changed)
+    if (m_field && before != m_editor.GetEditRevision())
         m_field->UpdateText(m_editor.GetText());
     return changed;
 }

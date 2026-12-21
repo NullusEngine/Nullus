@@ -20,7 +20,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace NLS::UI
 {
@@ -216,13 +215,19 @@ public:
     [[nodiscard]] bool TripleClickSelectsLine() const override { return true; }
     [[nodiscard]] bool IsEditing() const { return m_editing; }
     [[nodiscard]] bool HasSelection() const;
-    [[nodiscard]] bool HasPendingComposition() const { return !m_composition.empty(); }
-    [[nodiscard]] const std::string& GetCompositionText() const { return m_composition; }
+    [[nodiscard]] bool HasPendingComposition() const
+    {
+        return m_keyboard.IsComposing();
+    }
+    [[nodiscard]] const std::string& GetCompositionText() const
+    {
+        return m_keyboard.GetCompositionText();
+    }
     // A focused, editing field paints a caret whose visibility comes from wall-clock time. A host that caches whole
     // frames must keep rebuilding while that is true, or the caret freezes in whichever half of the blink it had.
     [[nodiscard]] bool HasTimeBasedPaint() const override
     {
-        return IsFocused() && m_editing && m_composition.empty();
+        return IsFocused() && m_editing && !HasPendingComposition();
     }
     // A text field can blink at any time after focus, so the automatic subtree-cache policy keeps it out of a cached
     // subtree even while it is currently idle.
@@ -294,9 +299,15 @@ public:
     // Returns `changed` when it stepped back, so a host can tell a Ctrl+Z that undid something from one that found an
     // empty history.
     [[nodiscard]] ControlResult Undo();
-    [[nodiscard]] bool CanUndo() const { return !m_undoHistory.empty(); }
+    [[nodiscard]] bool CanUndo() const
+    {
+        return GetUndoDepth() != 0u;
+    }
     // How many steps remain. Exposed for a test and for a host that wants to disable a menu entry.
-    [[nodiscard]] size_t GetUndoDepth() const { return m_undoHistory.size(); }
+    [[nodiscard]] size_t GetUndoDepth() const
+    {
+        return m_editor.GetUndoDepth();
+    }
 
     // The caret as a byte offset, for a host that needs to position an IME candidate
     // window. Valid whether or not the field is editing.
@@ -362,24 +373,17 @@ protected:
     }
 
 private:
-    void ResetSelection();
-    void ClampCaret();
-
-    // Pushes the current buffer onto the undo history, dropping the oldest entry past the cap.
-    //
-    // Called immediately BEFORE a buffer mutation, so what is pushed is the state to return to rather than the state
-    // the mutation produced.
-    void RecordUndoState();
-
-    // Returns the byte offset of the character boundary before/after `offset`, or
-    // `offset` itself at an edge. UTF-8 walking lives here so callers never index into
-    // the middle of a multi-byte sequence.
-    [[nodiscard]] uint32_t PreviousBoundary(uint32_t offset, bool byWord) const;
-    [[nodiscard]] uint32_t NextBoundary(uint32_t offset, bool byWord) const;
-
+    /** @brief Synchronizes the committed value for continuous editing.
+     * @param changed Whether the engine modified the buffer.
+     * @return Field activity and value change.
+     */
+    [[nodiscard]] ControlResult ApplyEdit(bool changed);
+    /** @brief Detects movement after the editor has normalized UTF-8 offsets.
+     * @param before Previous caret and selection.
+     * @return Activity when either endpoint moved.
+     */
+    [[nodiscard]] ControlResult ApplyMovement(TextFieldCaretInfo before);
     [[nodiscard]] bool AcceptsCharacter(std::string_view character) const;
-    [[nodiscard]] ControlResult ReplaceSelectionWith(std::string_view text);
-    [[nodiscard]] ControlResult DeleteRange(uint32_t beginByte, uint32_t endByte);
     [[nodiscard]] ControlResult FinishEdit(bool commit);
     void Touch() { ++m_revision; }
     [[nodiscard]] uint32_t CaretByteAtClientX(float clientX, bool nearest = true) const;
@@ -392,17 +396,8 @@ private:
 
     UITextEditorEngine m_editor{};
     UIKeyboardTextEditor m_keyboard;
-    UIClipboard* m_clipboard = nullptr;
     bool m_mouseCapture = false;
     TextFieldOptions m_options{};
-
-
-    // Selection anchor. The caret is the moving end, so the selection is the range
-    // between the two rather than a stored pair -- extending a selection is then just
-    // moving the caret.
-
-
-    std::string m_composition{};
     std::string m_valueAtEditStart{};
 
     bool m_editing = false;
@@ -419,10 +414,5 @@ private:
     mutable std::chrono::steady_clock::time_point m_caretBlinkEpoch{};
     NLS::Maths::Color m_hoverBorderColor{0, 0, 0, 0};
     NLS::Maths::Color m_focusBorderColor{0, 0, 0, 0};
-
-    // The buffer states Undo() can step back to, oldest first. Bounded, because a text field is not a document
-    // editor: a history that grew without limit would hold every keystroke of a long session in memory for a control
-    // that offers a single step back.
-    std::vector<std::string> m_undoHistory{};
 };
 } // namespace NLS::UI

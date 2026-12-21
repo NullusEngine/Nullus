@@ -5,21 +5,6 @@
 
 #include <memory>
 
-// What a text field gained when it became an element -- and what it stopped duplicating.
-//
-// UITextFieldTests already covers the editing rules: UTF-8 boundaries, word moves, IME composition, commit-or-cancel,
-// the filter, the length cap. Those are the field's and they are unchanged.
-//
-// What changed is that the field is the element. Before, the element carried its own text, cursor, selection anchor
-// and undo stack in the shared payload while the field carried its own, and TextEditService existed to reconcile the
-// two. Its own comment admitted the problem: "nothing keeps the two in step". The tests here are about that
-// duplication being gone -- one session, reachable through the element -- and about the keystroke handling that used
-// to live in UIElement::PerformDefaultAction.
-//
-// The undo tests are new because the field's header claimed to own an undo history and did not: the Ctrl+Z handling
-// was in UIElement's branch, touching the element's copy of the buffer. Moving the branch here meant the field had to
-// actually have the history it said it had.
-
 namespace NLS::UI
 {
 namespace
@@ -40,6 +25,13 @@ namespace
         event.text = text;
         return event;
     }
+
+    struct ClipboardScope
+    {
+        explicit ClipboardScope(UIClipboard& clipboard) { UIClipboardSystem::Set(&clipboard); }
+        ~ClipboardScope() { UIClipboardSystem::Set(previous); }
+        UIClipboard* previous = UIClipboardSystem::Get();
+    };
 
     constexpr uint32_t kBackspace = 8u;
     constexpr uint32_t kDelete = 127u;
@@ -265,6 +257,91 @@ TEST(TextFieldElementTests, ImeReplacementPreservesUtf8AndCanBeUndoneOnce)
     ASSERT_EQ(field.GetUndoDepth(), 1u);
     EXPECT_TRUE(field.Undo().changed);
     EXPECT_EQ(field.GetEditBuffer(), before);
+}
+
+TEST(TextFieldElementTests, ClipboardEditsShareTheFilterHistoryAndChangeEvents)
+{
+    TextField field;
+    TextFieldOptions options;
+    options.commitMode = ETextFieldCommitMode::Continuous;
+    options.filter.maxLengthBytes = 5u;
+    options.filter.rejectedCharacters = "!";
+    field.Synchronize("aXXb", options);
+    (void)field.BeginEdit(false);
+    (void)field.SetSelection(3u, 1u);
+    UIInMemoryClipboard clipboard;
+    ClipboardScope scope(clipboard);
+    int changes = 0;
+    field.AddEventListener(UIEventType::ValueChanged, [&changes](UIEvent&)
+                           { ++changes; });
+    auto copy = MakeKey('C', UIInputModifierControl);
+    field.PerformDefaultAction(copy);
+    EXPECT_EQ(clipboard.GetText(), "XX");
+    EXPECT_EQ(changes, 0);
+    EXPECT_EQ(field.GetUndoDepth(), 0u);
+
+    clipboard.SetText("!\xe4\xb8\xad\xe6\x96\x87");
+    auto paste = MakeKey('V', UIInputModifierControl);
+    field.PerformDefaultAction(paste);
+    EXPECT_EQ(field.GetText(), "a\xe4\xb8\xad"
+                               "b");
+    EXPECT_EQ(field.GetCaretByte(), 4u);
+    EXPECT_EQ(field.GetUndoDepth(), 1u);
+    EXPECT_EQ(changes, 1);
+
+    (void)field.SetSelection(1u, 4u);
+    auto cut = MakeKey('X', UIInputModifierControl);
+    field.PerformDefaultAction(cut);
+    EXPECT_EQ(clipboard.GetText(), "\xe4\xb8\xad");
+    EXPECT_EQ(field.GetText(), "ab");
+    auto undo = MakeKey(kUndo, UIInputModifierControl);
+    field.PerformDefaultAction(undo);
+    EXPECT_EQ(field.GetText(), "a\xe4\xb8\xad"
+                               "b");
+    field.PerformDefaultAction(undo);
+    EXPECT_EQ(field.GetText(), "aXXb");
+    EXPECT_EQ(changes, 4);
+}
+
+TEST(TextFieldElementTests, FailedCutAndRejectedPasteKeepTheSelection)
+{
+    struct UnavailableClipboard : UIClipboard
+    {
+        std::string GetText() const override { return "!"; }
+        void SetText(std::string_view) override { FAIL() << "Cut must check the copy result"; }
+        bool TrySetText(std::string_view) override { return false; }
+    } clipboard;
+    ClipboardScope scope(clipboard);
+    TextField field;
+    TextFieldOptions options;
+    options.filter.rejectedCharacters = "!";
+    field.Synchronize("keep", options);
+    (void)field.BeginEdit(true);
+    auto cut = MakeKey('X', UIInputModifierControl);
+    field.PerformDefaultAction(cut);
+    EXPECT_EQ(field.GetSelectedText(), "keep");
+    auto paste = MakeKey('V', UIInputModifierControl);
+    field.PerformDefaultAction(paste);
+    EXPECT_EQ(field.GetSelectedText(), "keep");
+    EXPECT_FALSE(field.CanUndo());
+}
+
+TEST(TextFieldElementTests, WordDeletionAndUndoStayInsideTheEditingSession)
+{
+    TextField field;
+    field.SetText("one two");
+    (void)field.BeginEdit(false);
+    auto backspace = MakeKey(kBackspace, UIInputModifierControl);
+    field.PerformDefaultAction(backspace);
+    ASSERT_EQ(field.GetEditBuffer(), "one ");
+    (void)field.MoveCaretToStart();
+    auto remove = MakeKey(kDelete, UIInputModifierControl);
+    field.PerformDefaultAction(remove);
+    EXPECT_EQ(field.GetEditBuffer(), "");
+    EXPECT_EQ(field.GetUndoDepth(), 2u);
+    (void)field.Cancel();
+    EXPECT_FALSE(field.CanUndo());
+    EXPECT_EQ(field.GetEditBuffer(), "one two");
 }
 
 TEST(TextFieldElementTests, ADisabledFieldHandlesNothing)

@@ -2494,6 +2494,7 @@ void Launcher::SetupContext()
 
     m_device = std::make_unique<NLS::Context::Device>(deviceSettings);
     m_window = std::make_unique<Windowing::Window>(*m_device, windowSettings);
+    m_uiClipboard = NLS::UI::UIClipboardSystem::BindWindow(*m_window);
     const std::filesystem::path brandMarkPath = assetsRoot / "Editor" / "Icons" /
         std::string(kLauncherIconBrandMark);
     m_window->SetIcon(brandMarkPath.string());

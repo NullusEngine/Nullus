@@ -207,6 +207,8 @@ On Windows, click the project search field in Launcher or the search field in th
 
 Windowed controls in Launcher and Editor receive pointer, keyboard and text events through `UIWindowInput`. Tab and Shift+Tab move focus in either direction. A press, its release and the resulting click carry the same click count. On Windows the count uses the system double-click time and distance. Scroll handlers receive the modifier keys held when the wheel moved.
 
+In a focused text field, use Ctrl+A to select all, Ctrl+C, Ctrl+X and Ctrl+V to copy, cut and paste, and Ctrl+Z to undo the last edit. Ctrl+Backspace and Ctrl+Delete remove a word. Text typed, pasted or committed by an IME follows the same character filter and UTF-8 byte limit. Each accepted replacement counts as one undo step. Committing or cancelling the edit ends its undo history. Masked fields block copying and cutting. Launcher, Editor and Game use `UIClipboardSystem::BindWindow` to connect the host clipboard on Windows.
+
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
 After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.

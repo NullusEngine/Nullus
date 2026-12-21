@@ -10,6 +10,7 @@
 #include <UI/Panels/Panel.h>
 #include <UI/Panels/UiViewScale.h>
 #include <UI/Rendering/UiDrawDataSnapshot.h>
+#include <UI/Text/UIClipboard.h>
 #include <Windowing/Inputs/InputManager.h>
 
 #include <chrono>
@@ -118,6 +119,7 @@ private:
     Core::ShaderManager m_shaderManager;
     std::unique_ptr<NLS::Context::Device> m_device;
     std::unique_ptr<Windowing::Window> m_window;
+    std::unique_ptr<NLS::UI::UIClipboard> m_uiClipboard;
     std::unique_ptr<Render::Driver> m_driver;
     std::unique_ptr<Windowing::InputManager> m_inputManager;
 

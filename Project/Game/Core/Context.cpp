@@ -460,7 +460,8 @@ Game::Context::Context(
 	/* Window creation */
 	device = std::make_unique<NLS::Context::Device>(deviceSettings);
 	window = std::make_unique<NLS::Windowing::Window>(*device, windowSettings);
-	window->SetIcon(engineAssetsPath + "Brand" + Utils::PathParser::Separator() + "NullusLogoMark.svg");
+    uiClipboard = NLS::UI::UIClipboardSystem::BindWindow(*window);
+    window->SetIcon(engineAssetsPath + "Brand" + Utils::PathParser::Separator() + "NullusLogoMark.svg");
 	inputManager = std::make_unique<NLS::Windowing::InputManager>(*window);
 	if (projectSettings.GetOrDefault<bool>("input_physical_devices", false) && !inputManager->GetPlatformBackend().EnablePhysicalDevices(true))
 		NLS_LOG_WARNING("Physical input unavailable: " + inputManager->GetPlatformBackend().GetPhysicalInputStatus().diagnostic);

@@ -2,10 +2,16 @@
 
 #include "UI/UIDef.h"
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <functional>
 #include <utility>
+
+namespace NLS::Windowing
+{
+class Window;
+}
 
 namespace NLS::UI
 {
@@ -15,6 +21,15 @@ namespace NLS::UI
         virtual ~UIClipboard() = default;
         [[nodiscard]] virtual std::string GetText() const = 0;
         virtual void SetText(std::string_view text) = 0;
+        /** @brief Checks that copying succeeded before a cut removes its source.
+         * @param text UTF-8 selection to store.
+         * @return Whether the clipboard accepted the selection.
+         */
+        virtual bool TrySetText(std::string_view text)
+        {
+            SetText(text);
+            return true;
+        }
     };
 
     // Clipboard backed by host callbacks. A platform host wires these to its window/native clipboard without making
@@ -44,6 +59,11 @@ namespace NLS::UI
     class NLS_UI_API UIClipboardSystem final
     {
     public:
+        /** @brief Supplies the system clipboard for the lifetime of a host window.
+         * @param window Native window that owns clipboard operations.
+         * @return Binding to destroy before the window.
+         */
+        [[nodiscard]] static std::unique_ptr<UIClipboard> BindWindow(Windowing::Window& window);
         static void Set(UIClipboard* clipboard);
         [[nodiscard]] static UIClipboard* Get();
     };

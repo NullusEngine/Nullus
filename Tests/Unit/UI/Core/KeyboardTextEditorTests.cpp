@@ -32,6 +32,27 @@ TEST(KeyboardTextEditorTests, NavigationSelectionAndClipboard)
     EXPECT_TRUE(editor.HasSelection());
 }
 
+TEST(KeyboardTextEditorTests, KeyAndCommandRoutesShareClipboardAndSelection)
+{
+    UITextEditor editor;
+    editor.SetText("12345");
+    editor.SetSelection(4u, 1u);
+    UIInMemoryClipboard clipboard;
+    UIKeyboardTextEditor keyboard(editor, &clipboard);
+    ASSERT_TRUE(keyboard.ExecuteCommand(UICommand::Cut));
+    EXPECT_EQ(clipboard.GetText(), "234");
+    ASSERT_TRUE(keyboard.HandleKeyDown(UITextKey::V, UIInputModifierControl));
+    EXPECT_EQ(editor.GetText(), "12345");
+    editor.SetSelection(1u, 4u);
+    keyboard.HandleKeyDown(UITextKey::Right, 0u);
+    EXPECT_EQ(editor.GetCaret(), 4u);
+    ASSERT_TRUE(keyboard.HandleKeyDown(127u, 0u));
+    EXPECT_EQ(editor.GetText(), "1234");
+    EXPECT_FALSE(keyboard.CanExecuteCommand(UICommand::Delete));
+    ASSERT_TRUE(keyboard.ExecuteCommand(UICommand::UndoRedo));
+    EXPECT_EQ(editor.GetText(), "12345");
+}
+
 TEST(KeyboardTextEditorTests, ImeCompositionCommitAndCancel)
 {
     UITextEditor editor;

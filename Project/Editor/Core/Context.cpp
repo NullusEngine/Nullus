@@ -1181,10 +1181,7 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
     device = std::make_unique<NLS::Context::Device>(deviceSettings);
     window = std::make_unique<NLS::Windowing::Window>(*device, windowSettings);
     window->SetIcon(engineAssetsPath + "Brand" + Utils::PathParser::Separator() + "NullusLogoMark.svg");
-    uiClipboard = std::make_unique<NLS::UI::UIFunctionalClipboard>(
-        [this] { return window != nullptr ? window->GetClipboardText() : std::string(); },
-        [this](std::string_view text) { if (window != nullptr) window->SetClipboardText(text); });
-    NLS::UI::UIClipboardSystem::Set(uiClipboard.get());
+    uiClipboard = NLS::UI::UIClipboardSystem::BindWindow(*window);
 
     inputManager = std::make_unique<NLS::Windowing::InputManager>(*window);
 	driverSettings.window = window.get();

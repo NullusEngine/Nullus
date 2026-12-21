@@ -25,6 +25,15 @@ public:
     void DrainMenuActions();
     std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
 
+    // One row of the bar: the category label, its left edge and its width.
+    struct CategoryBand
+    {
+        std::string_view category;
+        float x = 0.0f;
+        float width = 0.0f;
+    };
+    [[nodiscard]] static std::vector<CategoryBand> BuildCategoryBands();
+
 private:
     /// @brief Tracks the menu, playback controls, theme, and icon resources.
     void PrepareContent() override;
@@ -50,6 +59,9 @@ private:
     static const std::array<std::pair<std::string_view, CategoryBuilder>, 7>& CategoryBuilders();
 
     void ShowMenu(std::string_view category, float position);
+    // Switches the open menu to `category` when the pointer travels across the bar, the way a
+    // menu bar behaves once one of its menus is open. A click still opens and closes.
+    void HoverMenu(std::string_view category, float position);
     void OpenPanel(const std::string& label);
 
     PanelsManager& m_panels;

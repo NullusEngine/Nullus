@@ -3,6 +3,8 @@
 
 #include "Core/EditorActions.h"
 #include "Core/EditorStyle.h"
+#include "Core/Context.h"
+#include "UI/EditorUiScale.h"
 #include "Core/PlayModeController.h"
 #include "Core/PanelsManager.h"
 #include "Debug/TracyProfilerLauncher.h"
@@ -157,6 +159,31 @@ void EditorTopBar::PrepareContent()
         ObserveContent(play->GetState(), play->GetError());
     if (m_icons)
         ObserveContent(ComputeIconTargetPixels(16.0f, CurrentIconMetrics()), m_icons->GetService().GetRegistry().Generation(), m_icons->GetService().GetTextureRevision(), GetEditorIconThemeVariant());
+
+    // The open menu owns the pointer through a native window's capture, so the bar never receives
+    // the move events that would switch it. Poll the physical pointer instead and switch the open
+    // menu when it travels onto another category, which is what a menu bar is expected to do.
+    if (m_menu.IsOpened() && !m_menu.IsContextMenu() && NLS::Core::ServiceLocator::Contains<Context>())
+    {
+        const auto& context = NLS::Core::ServiceLocator::Get<Context>();
+        if (context.inputManager != nullptr && context.window != nullptr)
+        {
+            const auto pointer = EditorUiScale::FromWindow(*context.window).ToPoints(
+                context.inputManager->GetMousePosition());
+            const auto& rect = GetRect();
+            if (pointer.y >= rect.y && pointer.y < rect.y + rect.height)
+            {
+                const float localX = pointer.x - rect.x;
+                for (const auto& band : BuildCategoryBands())
+                {
+                    if (localX < band.x || localX >= band.x + band.width)
+                        continue;
+                    HoverMenu(band.category, band.x);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 void EditorTopBar::RegisterWindowPanel(const std::string& name, UI::Panel& panel)
@@ -197,6 +224,17 @@ void EditorTopBar::ShowMenu(std::string_view category, float position)
         m_menu.SetOpened(false);
         return;
     }
+    m_menuName = category;
+    const auto rect = GetRect();
+    m_menu.Show(EntriesFor(category), {rect.x + position, rect.y + rect.height}, m_panels.GetSurfaceSize());
+}
+
+void EditorTopBar::HoverMenu(std::string_view category, float position)
+{
+    // Only while one of this bar's own menus is open: hovering the bar with no menu open must not
+    // pop a menu out, which is what a click is for.
+    if (!m_menu.IsOpened() || m_menu.IsContextMenu() || m_menuName == category)
+        return;
     m_menuName = category;
     const auto rect = GetRect();
     m_menu.Show(EntriesFor(category), {rect.x + position, rect.y + rect.height}, m_panels.GetSurfaceSize());
@@ -501,6 +539,20 @@ void EditorTopBar::AppendHelpEntries(EntryList& menu)
     menu.Add("Version: 1.0.0");
 }
 
+std::vector<EditorTopBar::CategoryBand> EditorTopBar::BuildCategoryBands()
+{
+    std::vector<CategoryBand> bands;
+    float x = 4.0f;
+    for (const auto& [category, build] : CategoryBuilders())
+    {
+        (void)build;
+        const float width = static_cast<float>(category.size()) * 8.0f + 16.0f;
+        bands.push_back({category, x, width});
+        x += width + 2.0f;
+    }
+    return bands;
+}
+
 std::unique_ptr<UI::UIElement> EditorTopBar::BuildContent(float width, float height)
 {
     UI::IdentityScopeGuard identity(GetContentIdentity());
@@ -514,19 +566,19 @@ std::unique_ptr<UI::UIElement> EditorTopBar::BuildContent(float width, float hei
     root->AddClass("editor-surface");
     root->AddClass("editor-topbar");
 
-    float x = 4;
-    for (const auto& [category, build] : CategoryBuilders())
+    const auto& bands = BuildCategoryBands();
+    for (const auto& band : bands)
     {
-        auto button = std::make_unique<UI::Button>(std::string(category));
-        button->SetText(std::string(category));
+        auto button = std::make_unique<UI::Button>(std::string(band.category));
+        button->SetText(std::string(band.category));
         button->AddClass("editor-control");
         button->AddClass("editor-menu-item");
-        button->SetSelected(m_menu.IsOpened() && !m_menu.IsContextMenu() && m_menuName == category);
-        layout.offsetMin = {x, (metrics.menuHeight - 24.0f) * 0.5f};
-        layout.size = {static_cast<float>(category.size()) * 8.0f + 16.0f, metrics.controlHeight};
+        button->SetSelected(m_menu.IsOpened() && !m_menu.IsContextMenu() && m_menuName == band.category);
+        layout.offsetMin = {band.x, (metrics.menuHeight - 24.0f) * 0.5f};
+        layout.size = {band.width, metrics.controlHeight};
         button->SetLayout(layout);
-        button->AddEventListener(UI::UIEventType::Click, [this, category = category, x](UI::UIEvent&) { ShowMenu(category, x); });
-        x += layout.size.x + 2;
+        button->AddEventListener(UI::UIEventType::Click,
+            [this, category = band.category, x = band.x](UI::UIEvent&) { ShowMenu(category, x); });
         root->AddChild(std::move(button));
     }
     if (NLS::Core::ServiceLocator::Contains<EditorActions>())

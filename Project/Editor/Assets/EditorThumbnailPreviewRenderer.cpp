@@ -6388,6 +6388,10 @@ private:
             Engine::DeferredSceneRenderer::ConstructionOptions options;
             options.deferPipelineResourcesUntilFirstFrame = true;
             renderer = Engine::CreateSceneRenderer(m_driver, preview.renderer, options);
+            // Thumbnail cameras frame every object and never query a spatial index.
+            auto settings = renderer->GetLargeSceneSettings();
+            settings.enableSpatialIndex = false;
+            renderer->SetLargeSceneSettings(settings);
         }
         using PreviewSceneDescriptor = Engine::BaseSceneRenderer::SceneDescriptor;
         const auto attachPreviewSceneDescriptor = [&]()

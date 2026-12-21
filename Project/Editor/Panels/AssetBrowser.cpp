@@ -3043,7 +3043,15 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
         NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry, databaseRoots);
         NLS::Core::AssetDiagnostics diagnostics;
         AssetPreimportScheduler preimportScheduler;
-        const auto imported = preimportScheduler.Run(databaseRoots, tracker, request);
+        bool imported = false;
+        try
+        {
+            imported = preimportScheduler.Run(databaseRoots, tracker, request);
+        }
+        catch (const std::exception& error)
+        {
+            NLS_LOG_ERROR(std::string("Asset preimport failed: ") + error.what());
+        }
         AppendUniqueDiagnostics(diagnostics, NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots));
         auto snapshot = imported ? AssetDatabase::GetPublishedState(databaseRoots) : nullptr;
         auto complete = [projectRoot,
@@ -3073,6 +3081,8 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
             }
             else
             {
+                if (assetBrowser.m_folderAssetImportTask.IsRunning())
+                    assetBrowser.FinishFolderAssetImport(imported ? EditorTaskState::Succeeded : EditorTaskState::Failed);
                 for (auto* browser : g_assetBrowserInstances)
                 {
                     if (browser->m_projectAssetDatabaseRoot != projectRoot.lexically_normal())
@@ -3107,6 +3117,8 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
     if (!queued)
     {
         m_projectAssetPreimportRunning = false;
+        if (m_folderAssetImportTask.IsRunning())
+            FinishFolderAssetImport(EditorTaskState::Failed);
         NLS_LOG_ERROR("Failed to queue project asset preimport because the editor background task queue is at capacity.");
         RequestRefresh();
     }
@@ -8088,6 +8100,10 @@ void AssetBrowser::ShutdownThumbnailPipeline()
 
 void AssetBrowser::StopBackgroundWork()
 {
+    if (m_folderImportProgress)
+        FinishFolderMoveTask(EditorTaskState::Cancelled, "Folder import interrupted");
+    if (m_folderAssetImportTask.IsRunning())
+        FinishFolderAssetImport(EditorTaskState::Cancelled);
     m_engineAssetsWatcher.Stop();
     m_projectAssetsWatcher.Stop();
     NLS::Editor::CloseAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
@@ -10655,21 +10671,77 @@ bool AssetBrowser::CopyProjectBrowserItemToFolder(
 
 void AssetBrowser::PrepareFolderMove(const FolderMove& move)
 {
+    const auto prepare = [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move, progress = m_folderImportProgress]
+    {
+        if (!move.importDirectory)
+            return PrepareProjectRename(project, move.source, move.destination, move.identifier);
+        const auto target = BuildUniqueAssetPath(move.destination, move.identifier, "");
+        const auto report = [&progress](size_t copied, size_t total)
+        {
+            std::lock_guard lock(progress->mutex);
+            progress->counts.emplace(copied, total);
+            progress->dirty = true;
+        };
+        return MakeImportDirectoryCommand(project, move.source, target, report);
+    };
     try
     {
-        m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareFolderOperation", [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move]
-                                                       {
-            if (move.importDirectory)
-            {
-                const auto target = BuildUniqueAssetPath(move.destination, move.identifier, "");
-                return MakeImportDirectoryCommand(project, move.source, target);
-            }
-            return PrepareProjectRename(project, move.source, move.destination, move.identifier); });
+        m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareFolderOperation", prepare);
     }
     catch (const std::exception& error)
     {
         NLS_LOG_WARNING("Failed to schedule folder operation for " + move.identifier + ": " + error.what());
     }
+}
+
+static uint64_t FolderImportDialogKey(const EditorTaskHandle& task)
+{
+    // Import jobs and editor tasks both allocate IDs starting at one.
+    return (uint64_t{1} << 63) | task.Id();
+}
+
+void AssetBrowser::PresentFolderImportProgress(const FolderMove& move, const bool publishing)
+{
+    std::optional<std::pair<size_t, size_t>> counts;
+    {
+        std::lock_guard lock(m_folderImportProgress->mutex);
+        if (!publishing && !m_folderImportProgress->dirty)
+            return;
+        counts = m_folderImportProgress->counts;
+        m_folderImportProgress->dirty = false;
+    }
+    std::string label = "Scanning folder";
+    float progress = 0.0f;
+    if (counts)
+    {
+        const auto [copied, total] = *counts;
+        label = copied == total ? "Verifying folder" : "Copying files " + std::to_string(copied) + "/" + std::to_string(total);
+        // Verification and publication each account for one step after the copies.
+        const auto completed = publishing ? total + 1 : copied;
+        progress = static_cast<float>(completed) / static_cast<float>(total + 2);
+    }
+    if (publishing)
+        label = "Publishing folder";
+    label += " - " + move.identifier;
+    m_moveTask.Update(label, progress);
+    EDITOR_CONTEXT(PresentTaskProgress)(FolderImportDialogKey(m_moveTask), label, progress, {}, m_moveTask);
+}
+
+void AssetBrowser::FinishFolderMoveTask(const EditorTaskState state, const std::string& detail)
+{
+    if (m_folderImportProgress)
+    {
+        EDITOR_CONTEXT(CompleteTaskProgress)(FolderImportDialogKey(m_moveTask), detail, state);
+        m_folderImportProgress.reset();
+        return;
+    }
+    m_moveTask.Finish(state, detail);
+}
+
+void AssetBrowser::FinishFolderAssetImport(const EditorTaskState state)
+{
+    EDITOR_CONTEXT(CompleteTaskProgress)(NLS::Editor::Context::FolderAssetImportTaskKey, "Import assets", state);
+    m_folderAssetImportTask = {};
 }
 
 void AssetBrowser::PumpFolderMoves()
@@ -10682,26 +10754,48 @@ void AssetBrowser::PumpFolderMoves()
     {
         // Each command must see reference edits made by the preceding move.
         if (!m_moveTask.IsRunning())
-            m_moveTask = TryBeginEditorTask(move.importDirectory ? "Import Folder" : "Move Asset", move.identifier);
+        {
+            m_moveTask = EDITOR_CONTEXT(taskProgress).BeginTask(move.importDirectory ? "Import Folder" : "Move Asset", move.identifier);
+            if (move.importDirectory)
+                m_folderImportProgress = std::make_shared<FolderImportProgress>();
+        }
+        if (move.importDirectory)
+            PresentFolderImportProgress(move, false);
         if (!m_preparedMove.valid())
             PrepareFolderMove(move);
         if (!m_preparedMove.valid())
         {
-            m_moveTask.Finish(EditorTaskState::Failed, move.identifier);
+            FinishFolderMoveTask(EditorTaskState::Failed, move.identifier);
             m_folderMoves.pop();
             return;
         }
         if (m_preparedMove.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return;
 
-        const bool applied = ExecuteAssetBrowserUndoCommand(m_preparedMove.get(), move.importDirectory ? "folder import" : "move");
-        m_moveTask.Finish(applied ? EditorTaskState::Succeeded : EditorTaskState::Failed, move.identifier);
+        auto command = m_preparedMove.get();
+        if (move.importDirectory && command)
+            PresentFolderImportProgress(move, true);
+        const bool applied = ExecuteAssetBrowserUndoCommand(std::move(command), move.importDirectory ? "folder import" : "move");
+        // Publishing queues the import through the undo notification. Keep the dialog alive
+        // during catalog refresh and between the individual asset jobs.
+        if (applied && move.importDirectory)
+        {
+            auto& browser = EDITOR_PANEL(NLS::Editor::AssetBrowser, "Asset Browser");
+            auto& batch = browser.m_folderAssetImportTask;
+            if (browser.m_projectAssetPreimportRunning && !batch.IsRunning())
+            {
+                const auto label = "Importing assets - " + move.identifier;
+                batch = EDITOR_CONTEXT(taskProgress).BeginTask("Import Folder", label);
+                EDITOR_CONTEXT(PresentTaskProgress)(NLS::Editor::Context::FolderAssetImportTaskKey, label, 0.0f, {}, batch);
+            }
+        }
+        FinishFolderMoveTask(applied ? EditorTaskState::Succeeded : EditorTaskState::Failed, move.identifier);
         if (applied && move.importDirectory)
             RebuildProjectAssetPresentationAfterWorkflow();
     }
     catch (const std::exception& error)
     {
-        m_moveTask.Finish(EditorTaskState::Failed, error.what());
+        FinishFolderMoveTask(EditorTaskState::Failed, error.what());
         NLS_LOG_WARNING("Folder operation failed for " + move.identifier + ": " + error.what());
     }
     m_folderMoves.pop();

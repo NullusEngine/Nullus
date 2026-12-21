@@ -765,6 +765,26 @@ private:
     /// @brief Prepares a move or stages an external import outside the UI thread.
     /// @param move Source and destination to validate and scan for references.
     void PrepareFolderMove(const FolderMove& move);
+    /// @brief Presents the most recent copy counts on the UI thread.
+    /// @param move External folder being staged.
+    /// @param publishing Whether the prepared tree is ready for the undo command.
+    void PresentFolderImportProgress(const FolderMove& move, bool publishing);
+    /// @brief Retires the shared editor task and any associated import window.
+    /// @param state Terminal state of the folder operation.
+    /// @param detail Folder name or failure detail.
+    void FinishFolderMoveTask(EditorTaskState state, const std::string& detail);
+    /// @brief Closes the folder progress window after the final import pass.
+    /// @param state Outcome of the scheduled asset import.
+    void FinishFolderAssetImport(EditorTaskState state);
+    /// @brief Copy counts shared with a worker that can outlive this browser.
+    struct FolderImportProgress
+    {
+        std::mutex mutex;
+        std::optional<std::pair<size_t, size_t>> counts;
+        bool dirty = true;
+    };
+    std::shared_ptr<FolderImportProgress> m_folderImportProgress;
+    EditorTaskHandle m_folderAssetImportTask;
     std::queue<FolderMove> m_folderMoves;
     std::future<UndoCommandPtr> m_preparedMove;
     EditorTaskHandle m_moveTask;

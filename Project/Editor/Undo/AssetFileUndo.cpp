@@ -1989,7 +1989,8 @@ UndoCommandPtr MakeCreateDirectoryCommand(
 UndoCommandPtr MakeImportDirectoryCommand(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& sourceDirectory,
-    const std::filesystem::path& destinationDirectory)
+    const std::filesystem::path& destinationDirectory,
+    const std::function<void(size_t, size_t)>& reportCopy)
 {
     namespace fs = std::filesystem;
     const auto source = Normalize(sourceDirectory);
@@ -2028,6 +2029,9 @@ UndoCommandPtr MakeImportDirectoryCommand(
     if (error)
         return {};
 
+    size_t copied = 0;
+    if (reportCopy)
+        reportCopy(copied, files.size());
     for (const auto& relative : files)
     {
         const auto from = source / relative;
@@ -2039,6 +2043,8 @@ UndoCommandPtr MakeImportDirectoryCommand(
             meta.settings = std::move(previous->settings);
         if (!meta.Save(Core::GetAssetMetaPath(to)))
             return {};
+        if (reportCopy)
+            reportCopy(++copied, files.size());
     }
 
     auto snapshot = CaptureTreeSnapshot(stage, false);

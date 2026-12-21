@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -54,13 +55,15 @@ namespace NLS::Editor
  * @param projectRoot Project containing the destination Assets directory.
  * @param sourceDirectory External directory to copy without changing the original.
  * @param destinationDirectory Vacant directory under the project Assets root.
+ * @param reportCopy Receives completed and total source file counts after scanning and after each copy, excluding metadata.
  * @return A prepared command, or null if the directory could not be staged safely.
  * @note Performs recursive file I/O and should be prepared on a background worker.
  */
 [[nodiscard]] UndoCommandPtr MakeImportDirectoryCommand(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& sourceDirectory,
-    const std::filesystem::path& destinationDirectory);
+    const std::filesystem::path& destinationDirectory,
+    const std::function<void(size_t, size_t)>& reportCopy = {});
 
 // A regular source file and its optional .meta companion are one undo unit.
 // This deliberately excludes directories: directory moves/deletes also carry

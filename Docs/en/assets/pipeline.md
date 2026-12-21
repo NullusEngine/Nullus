@@ -97,6 +97,8 @@ When you create a Prefab by dragging a scene object into a folder or move an exi
 
 To import an external folder, open the destination in the Asset Browser and drag the folder from your file manager onto the panel. **Import Folder** copies the directory in the background and preserves relative paths such as `Bistro_v5_2/Textures`. The folder appears as a unit and the editor queues import for supported assets. A name collision adds a numeric suffix. Copied assets receive new IDs. Undo removes the imported folder if its contents are unchanged.
 
+On Windows, a progress window opens while the editor scans the folder. It shows the number of files copied and the total, then the verification and publication stages, followed by the asset being imported. The copy count excludes `.meta` files. Only supported sources enter the asset import queue.
+
 If you move a folder into `Assets` outside the editor, the editor needs permission to create `.meta` files in each directory. If the log reports `asset-meta-write-failed`, move the affected folder outside `Assets` and drag it back into a writable destination through the Asset Browser.
 
 Thumbnails are generated per type: textures, material spheres, model previews, Prefab previews, and a generic icon. A generation failure records a reason and falls back to the type icon instead of leaving a blank entry.

@@ -17,6 +17,8 @@ using namespace NLS::Editor;
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace NLS::Tests
 {
@@ -94,6 +96,31 @@ TEST(AssetFileUndoTests, ExternalFolderImportPublishesOneTreeAndRestoresStableId
     WriteText(destination / "User.txt", "keep");
     EXPECT_NE(undo.RequestUndo().state, UndoRequestState::Completed);
     EXPECT_EQ(ReadText(destination / "User.txt"), "keep");
+}
+
+TEST(AssetFileUndoTests, ExternalFolderImportReportsSourceCopiesBeforePublication)
+{
+    TemporaryAssetProject project;
+    const auto source = project.root / "External";
+    const auto destination = project.root / "Assets" / "Model";
+    std::filesystem::create_directories(source / "Textures");
+    WriteText(source / "Scene.fbx", "scene");
+    WriteText(source / "Textures" / "Surface.dds", "pixels");
+    const auto meta = NLS::Core::AssetMeta::CreateForAsset(source / "Scene.fbx");
+    ASSERT_TRUE(meta.Save(NLS::Core::GetAssetMetaPath(source / "Scene.fbx")));
+
+    std::vector<std::pair<size_t, size_t>> counts;
+    const auto report = [&](size_t copied, size_t total)
+    {
+        EXPECT_FALSE(std::filesystem::exists(destination));
+        counts.emplace_back(copied, total);
+    };
+    auto command = MakeImportDirectoryCommand(project.root, source, destination, report);
+    const std::vector<std::pair<size_t, size_t>> expected{{0, 2}, {1, 2}, {2, 2}};
+    EXPECT_EQ(counts, expected);
+    EditorUndoService undo;
+    ASSERT_TRUE(undo.Execute(std::move(command)).Succeeded());
+    EXPECT_EQ(ReadText(destination / "Textures" / "Surface.dds"), "pixels");
 }
 
 TEST(AssetFileUndoTests, ExternalFolderImportRejectsOccupiedAndRecursiveDestinations)

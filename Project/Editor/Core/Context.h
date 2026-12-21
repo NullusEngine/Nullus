@@ -154,12 +154,22 @@ class Context
         return m_startupProgressivePrefabResources;
     }
     bool IsNativeStartupProgressAvailable() const;
+    /// @brief Shared window for the Asset Browser's serialized folder import queue.
+    static constexpr uint64_t FolderAssetImportTaskKey = ~uint64_t{0};
+    /// @brief Updates the native progress window for an editor operation.
+    /// @param taskKey Stable key used when completing the operation.
+    /// @param label Current operation or source path.
+    /// @param normalizedProgress Fraction completed in the range [0, 1].
+    /// @param cancelHandler Optional action for the currently displayed job.
+    /// @param task Existing editor task to share with the window.
+    /// @param importJob Whether this update can join the active folder import.
     void PresentTaskProgress(
         uint64_t taskKey,
         const std::string& label,
         float normalizedProgress,
         std::function<void()> cancelHandler = {},
-        EditorTaskHandle task = {});
+        EditorTaskHandle task = {},
+        bool importJob = false);
     void CompleteTaskProgress(uint64_t taskKey, const std::string& label,
         EditorTaskState terminal = EditorTaskState::Succeeded);
     void CompleteTaskProgress(const std::string& label = "Task complete");

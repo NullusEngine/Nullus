@@ -1382,7 +1382,9 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
                 event.jobId.value,
                 status.visible ? status.label : event.message,
                 status.normalizedProgress,
-                std::move(cancelHandler), std::move(task));
+                std::move(cancelHandler),
+                std::move(task),
+                true);
         }
         else
         {
@@ -1404,7 +1406,9 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
                         activeEvent->jobId.value,
                         activeStatus.visible ? activeStatus.label : activeEvent->message,
                         activeStatus.normalizedProgress,
-                        std::move(cancelHandler), std::move(task));
+                        std::move(cancelHandler),
+                        std::move(task),
+                        true);
             }
             const auto terminal = event.terminalStatus == ImportJobTerminalStatus::Succeeded
                 ? EditorTaskState::Succeeded : event.terminalStatus == ImportJobTerminalStatus::Cancelled
@@ -1977,8 +1981,8 @@ void Context::AdoptPendingRuntimeAssetDatabase()
     auto previous = std::move(runtimeAssetDatabase);
     runtimeAssetDatabase = std::move(m_pendingRuntimeAssetDatabase);
     runtimeAssetDatabase->Activate();
-    NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(
-        residentPrefabPreviewRegistry, NLS::Editor::MakeProjectEditorAssetRoots(std::filesystem::path(projectPath)));
+    // Publication can hold the ArtifactDB lock. The preview registry is already bound
+    // at project setup, and rebinding here would take the import lock in reverse order.
     NLS::Core::ServiceLocator::Provide<NLS::Engine::RuntimeAssetDatabase>(*runtimeAssetDatabase);
     (void)previous;
     NLS_LOG_INFO(
@@ -2156,18 +2160,23 @@ bool Context::IsNativeStartupProgressAvailable() const
 }
 
 void Context::PresentTaskProgress(
-    const uint64_t taskKey,
+    uint64_t taskKey,
     const std::string& label,
     const float normalizedProgress,
     std::function<void()> cancelHandler,
-    EditorTaskHandle task)
+    EditorTaskHandle task,
+    const bool importJob)
 {
     const bool sharedTask = static_cast<bool>(task);
     std::lock_guard lock(m_progressDialogMutex);
-    if (sharedTask && !task.IsRunning()) return;
+    if (sharedTask && !task.IsRunning())
+        return;
     if (m_nativeProgressDialog == nullptr)
         m_nativeProgressDialog = std::make_unique<NativeProgressDialog>();
 
+    // Per-file jobs keep their own cancellation handlers but share the batch's lifetime.
+    if (importJob && m_taskProgressByKey.contains(FolderAssetImportTaskKey))
+        taskKey = FolderAssetImportTaskKey;
     auto& trackedTask = m_taskProgressByKey[taskKey];
     if (!trackedTask)
         trackedTask = task ? task : taskProgress.BeginTask("Editor operation", label, normalizedProgress, cancelHandler);
@@ -2181,9 +2190,8 @@ void Context::PresentTaskProgress(
     }
 
     m_lastTaskProgress = std::max(m_lastTaskProgress, std::clamp(normalizedProgress, 0.0f, 1.0f));
-    // Import tasks already report local progress through their bridge. Reusing
-    // the handle here avoids counting the native dialog as a second operation.
-    if (!sharedTask) m_nativeTaskProgress.Update(label, m_lastTaskProgress);
+    if (!sharedTask || taskKey == FolderAssetImportTaskKey)
+        m_nativeTaskProgress.Update(label, m_lastTaskProgress);
     m_nativeProgressDialog->Update(
         label,
         m_lastTaskProgress,
@@ -2208,6 +2216,15 @@ void Context::CompleteTaskProgress(
         if (!m_taskProgressVisible || m_activeTaskProgressKey != taskKey)
             return;
 
+        if (const auto batch = m_taskProgressByKey.find(FolderAssetImportTaskKey); batch != m_taskProgressByKey.end())
+        {
+            m_activeTaskProgressKey = FolderAssetImportTaskKey;
+            m_nativeTaskProgress = batch->second;
+            m_lastTaskProgress = 0.0f;
+            if (m_nativeProgressDialog)
+                m_nativeProgressDialog->Update("Importing folder assets", m_lastTaskProgress);
+            return;
+        }
         if (m_nativeProgressDialog != nullptr)
         {
             m_nativeProgressDialog->Update(label, 1.0f);

@@ -17,7 +17,9 @@
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)
 ![CMake >=3.22](https://img.shields.io/badge/CMake-%E2%89%A53.22-064F8C)
 ![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4)
-![Build](https://github.com/NullusEngine/Nullus/workflows/Build/badge.svg)
+![Linux CI](https://github.com/NullusEngine/Nullus/actions/workflows/build_linux.yml/badge.svg?branch=main)
+![macOS CI](https://github.com/NullusEngine/Nullus/actions/workflows/build_macos.yml/badge.svg?branch=main)
+![Windows CI](https://github.com/NullusEngine/Nullus/actions/workflows/build_windows.yml/badge.svg?branch=main)
 
 ![Nullus Editor: Sponza scene, hierarchy, inspector, transform gizmo, and Asset Browser](Docs/Screenshots/editor.png)
 

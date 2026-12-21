@@ -122,8 +122,6 @@ private:
     size_t m_menuEntryCount = 0;
     uint64_t m_firstVisibleRow = 0;
     Maths::Vector2 m_firstVisibleRowCentre{};
-    std::chrono::steady_clock::time_point m_lastRowClickTime{};
-    uint64_t m_lastRowClicked = 0;
     bool m_openOptions = false;
     float m_listScroll = 0;
     float m_detailScroll = 0;

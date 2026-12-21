@@ -600,17 +600,18 @@ std::unique_ptr<UI::UIElement> Console::BuildContent(float width, float height)
         const float rowY = i * rowHeight - m_listScroll;
         const auto key = "log/" + std::to_string(id);
         auto& rowButton = Button(*list, key, "", 0, rowY, width, rowHeight - 1, [this, id] {
-            const auto now = std::chrono::steady_clock::now();
-            if (m_lastRowClicked == id && now - m_lastRowClickTime < std::chrono::milliseconds(400))
-                if (const auto* current = m_model.Find(id)) OpenEntry(*current);
-            m_lastRowClickTime = now;
-            m_lastRowClicked = id;
             if (m_selectedId != id) m_detailScroll = 0;
             m_selectedId = id;
             m_rowsDirty = true;
             m_menuRowId = 0;
             MarkContentDirty();
         });
+        rowButton.AddEventListener(UI::UIEventType::Click, [this, id](UI::UIEvent& event)
+                                   {
+            if (event.clickCount == 2u)
+                if (const auto* current = m_model.Find(id))
+                    OpenEntry(*current); },
+                                   true);
         rowButton.SetSelected(row.containsSelection);
         ApplyPanelControl(rowButton, row.containsSelection);
         rowButton.AddEventListener(UI::UIEventType::ContextMenu, [this, id](UI::UIEvent& event) {

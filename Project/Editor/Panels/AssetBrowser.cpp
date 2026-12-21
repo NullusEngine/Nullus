@@ -6340,8 +6340,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         m_contextSavedSearchIndex = -1;
                         PrioritizeAssetBrowserUiFeedback();
                         const double now = BrowserSeconds();
-                        const bool activate = m_lastActivatedItem == id && now - m_lastActivatedAt < 0.35;
-                        const bool slowSecondClick = m_lastActivatedItem == id && !activate && now - m_lastActivatedAt < 2.0;
+                        const bool activate = event.clickCount == 2u && m_lastActivatedItem == id;
+                        const bool slowSecondClick = m_lastActivatedItem == id && event.clickCount == 1u && now - m_lastActivatedAt < 2.0;
                         m_lastActivatedItem = id;
                         m_lastActivatedAt = now;
                         bool renamed = false;

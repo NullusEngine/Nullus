@@ -333,9 +333,6 @@ private:
     uint64_t m_sceneHeader = 0u;
     Maths::Vector2 m_pressPosition{};
     bool m_dragging = false;
-    uint64_t m_previousClick = 0u;
-    Maths::Vector2 m_previousClickPosition{};
-    std::chrono::steady_clock::time_point m_previousClickTime{};
     uint64_t m_contextMenuIdentity = 0u;
     Maths::Vector2 m_contextMenuAnchor{};
     size_t m_contextMenuRowCount = 0u;

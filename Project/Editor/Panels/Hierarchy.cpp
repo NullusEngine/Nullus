@@ -2039,10 +2039,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
             header->AddEventListener(UI::UIEventType::Click, [this, identity = item.identity](UI::UIEvent& event) {
                 if (event.target == event.currentTarget)
                 {
-                    const auto now = std::chrono::steady_clock::now();
-                    const bool repeatedClick = m_previousClick == identity &&
-                        now - m_previousClickTime <= std::chrono::milliseconds(500);
-                    if (repeatedClick && Core::ServiceLocator::Contains<Context>())
+                    if (event.clickCount == 2u && Core::ServiceLocator::Contains<Context>())
                     {
                         if (auto* scene = ResolveSceneHeader(identity))
                         {
@@ -2051,14 +2048,11 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                                 static_cast<void>(manager.SetActiveScene(*scene));
                             m_collapsedScenes.erase(identity);
                         }
-                        m_previousClick = 0u;
                     }
                     else
                     {
                         if (m_collapsedScenes.erase(identity) == 0u)
                             m_collapsedScenes.insert(identity);
-                        m_previousClick = identity;
-                        m_previousClickTime = now;
                     }
                 }
                 event.StopPropagation();
@@ -3032,26 +3026,14 @@ void Hierarchy::BindRowEvents(UI::UIElement& row, const uint64_t identity)
         {
             ApplyDrop(GetDropTarget(event.position));
             m_dragAutoExpanded = false;
-            m_previousClick = 0u;
         }
         else if (RowAt(event.position) == identity)
         {
             SelectRow(identity, event.modifiers);
-            const auto now = std::chrono::steady_clock::now();
-            const bool repeatedClick = m_previousClick == identity &&
-                now - m_previousClickTime <= std::chrono::milliseconds(500) &&
-                DistanceSquared(m_previousClickPosition, event.position) < kDragThresholdSquared;
-            if ((event.clickCount == 2u || repeatedClick) && event.modifiers == 0u)
+            if (event.clickCount == 2u && event.modifiers == 0u)
             {
                 if (const auto* object = ResolveObject(identity))
                     FrameObject(*object);
-                m_previousClick = 0u;
-            }
-            else
-            {
-                m_previousClick = identity;
-                m_previousClickPosition = event.position;
-                m_previousClickTime = now;
             }
             RequestContentFocus(kViewportIdentity);
         }
@@ -3168,7 +3150,6 @@ void Hierarchy::OnFocusChanged(const bool focused)
         EndCellEdit(true, false);
         CloseContextMenu();
         CancelDrag();
-        m_previousClick = 0u;
         SavePersistedViewState();
     }
 }

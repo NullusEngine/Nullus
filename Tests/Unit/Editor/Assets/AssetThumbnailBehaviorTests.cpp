@@ -4392,6 +4392,68 @@ TEST(AssetThumbnailBehaviorTests, LargeImportedModelRequestsSharedMeshOnlyOnce)
     VerifyColdPreviewDependencyRequests("Assets/Models/Hero.fbx", 128u);
 }
 
+TEST(AssetThumbnailBehaviorTests, LargePrefabPollsOutstandingMeshesBeforeAdmittingMoreRequests)
+{
+    using namespace NLS::Editor;
+
+    const auto root = MakeThumbnailPerformanceRoot();
+    const ScopedThumbnailResourceManagerAssetPaths paths(root / "Assets", root / "EngineAssets");
+    const ScopedThumbnailPerformanceJobSystem jobSystem;
+    ASSERT_TRUE(jobSystem.IsInitialized());
+    auto& driver = EnsureThumbnailPerformanceTestDriver();
+    const ScopedServiceOverride driverOverride(driver);
+    CountingMeshManager meshManager;
+    CountingMaterialManager materialManager;
+    ScopedServiceOverride<NLS::Core::MeshManager> meshManagerOverride(meshManager);
+    ScopedServiceOverride<NLS::Core::MaterialManager> materialManagerOverride(materialManager);
+
+    const auto mesh = TriangleMeshArtifact();
+    auto snapshot = std::make_shared<PreviewRenderableSnapshot>();
+    for (size_t index = 0u; index < 40u; ++index)
+    {
+        PreviewDrawItem item;
+        item.meshPath = (root / "Assets" / ("part-" + std::to_string(index) + ".nmesh")).generic_string();
+        WriteBinaryFile(item.meshPath, NLS::Render::SerializeMeshArtifact(mesh));
+        snapshot->drawItems.push_back(std::move(item));
+    }
+    snapshot->expectedDrawItemCount = snapshot->drawItems.size();
+    auto request = MakeGpuPreviewRequest(root);
+    request.kind = AssetThumbnailKind::PrefabPreview;
+    request.subAssetKey = "prefab:Hero";
+    auto registry = ResidentPrefabPreviewRegistry::Create();
+    const auto identity = BuildResidentPrefabRuntimeCacheIdentity("30303030-3030-4030-8030-303030303030", request.subAssetKey);
+    const std::string freshness = "preview-mesh-window:v1";
+    registry->RegisterSnapshot(identity, freshness, snapshot, 1024u, false);
+    request.residentPrefabPreviewSource = ResidentPrefabPreviewSource{identity, freshness, {}, registry};
+    request.residentPrefabPreviewSource->allowArtifactResourceLoading = true;
+
+    EditorThumbnailPreviewRenderer renderer(driver);
+    EditorThumbnailPreviewResourcePumpResult pump;
+    for (size_t attempt = 0u; attempt < 128u && meshManager.asyncRequestCount == 0u; ++attempt)
+    {
+        pump = renderer.PumpResources(request);
+        if (meshManager.asyncRequestCount == 0u)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(meshManager.asyncRequestCount, 0u) << pump.diagnostic;
+    for (size_t attempt = 0u; attempt < snapshot->drawItems.size(); ++attempt)
+        pump = renderer.PumpResources(request);
+    ASSERT_TRUE(pump.resourcesPending);
+    EXPECT_NE(pump.diagnostic.find("mesh=40|"), std::string::npos) << pump.diagnostic;
+    const auto outstanding = meshManager.asyncRequestCount;
+    ASSERT_LT(outstanding, snapshot->drawItems.size());
+    ASSERT_GT(outstanding, 1u);
+
+    const auto completed = meshManager.asyncRequestPaths.back();
+    meshManager.RegisterResource(completed, new NLS::Render::Mesh(mesh.vertices, mesh.indices, mesh.materialIndex, NLS::Render::MeshBufferUploadMode::CpuToGpu, mesh.boundingSphere));
+    for (size_t attempt = 0u; attempt < outstanding && meshManager.asyncRequestCount == outstanding; ++attempt)
+        pump = renderer.PumpResources(request);
+    EXPECT_NE(pump.diagnostic.find("mesh=39|"), std::string::npos) << pump.diagnostic;
+    EXPECT_EQ(meshManager.asyncRequestCount, outstanding + 1u);
+    EXPECT_EQ(std::count(meshManager.asyncRequestPaths.begin(), meshManager.asyncRequestPaths.end(), completed), 1);
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailBehaviorTests, ResidentPrefabPreviewUsesReadyResourcesWithoutArtifactOrAsyncLoads)
 {
     using namespace NLS::Editor;

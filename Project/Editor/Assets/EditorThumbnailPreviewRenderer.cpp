@@ -563,6 +563,8 @@ constexpr size_t kThumbnailPreviewMaterialPumpCompletionsPerFrame = 4u;
 constexpr size_t kThumbnailPreviewTexturePumpCompletionsPerFrame = 8u;
 constexpr size_t kThumbnailPreviewPrefabTexturePumpCompletionsPerFrame = 4u;
 constexpr size_t kThumbnailPreviewPrefabResourceInspectionsPerTypePerFrame = 32u;
+// Leave room to admit new dependencies after polling all outstanding uploads.
+constexpr size_t kThumbnailPreviewPrefabMeshInFlightLimit = kThumbnailPreviewPrefabResourceInspectionsPerTypePerFrame / 2u;
 constexpr size_t kThumbnailPreviewPrefabMaterialContentionRetryFrameCount = 8u;
 constexpr auto kThumbnailPreviewPrefabResourcePumpTimeBudget = std::chrono::microseconds(1000);
 // Inspection can consume the frame budget before a worker future or RHI upload
@@ -1558,20 +1560,12 @@ NLS::Render::Mesh* FindRegisteredPreviewMesh(
     NLS::Render::Mesh* cached = nullptr;
     if (!meshManager.TryGetResource(meshPath, cached))
     {
-        // A transient registration lock must not make a resident mesh look
-        // uncached and trigger a duplicate async request. The thumbnail pump
-        // is already bounded at this point, so finish the exact lookup while
-        // preserving the non-loading contract.
-        cached = meshManager.GetResource(meshPath, false);
-        if (cached != nullptr)
-        {
-            if (registeredPath != nullptr)
-                *registeredPath = meshPath;
-            return cached;
-        }
         if (lookupBusy != nullptr)
+        {
             *lookupBusy = true;
-        return nullptr;
+            return nullptr;
+        }
+        cached = meshManager.GetResource(meshPath, false);
     }
     if (cached != nullptr)
     {
@@ -1591,16 +1585,13 @@ NLS::Render::Mesh* FindRegisteredPreviewMesh(
     return meshManager.GetResource(*equivalentPath, false);
 }
 
-NLS::Render::Mesh* ResolvePreviewMesh(
+NLS::Render::Mesh* RequestUncachedPreviewMesh(
     NLS::Core::MeshManager& meshManager,
     const std::string& meshPath,
     std::shared_ptr<const std::vector<uint8_t>> preparedPayload = {})
 {
     if (meshPath.empty())
         return nullptr;
-
-    if (auto* cached = FindRegisteredPreviewMesh(meshManager, meshPath))
-        return cached;
 
     if (preparedPayload != nullptr)
     {
@@ -1874,11 +1865,8 @@ struct PrefabPreviewResourcePumpState
     std::unordered_set<std::string> unavailableMaterialPaths;
     std::unordered_set<std::string> meshPathsToPump;
     std::unordered_set<std::string> materialPathsToPump;
-    // Mesh dependencies can be shared with scene loading under an equivalent
-    // artifact spelling. Once a request has been accepted, remember that
-    // identity locally so continuation pumps do not rescan every global mesh
-    // request just to rediscover the same pending future.
-    std::unordered_set<std::string> meshRequestPaths;
+    // Poll accepted requests before admitting more paths from a large model.
+    std::deque<std::string> meshRequestPaths;
     // Once an async material request has been accepted, the path-filtered
     // pump is the source of truth for progress. Re-querying the manager's
     // equivalent-path pending scan on every frame adds avoidable main-thread
@@ -1932,6 +1920,11 @@ struct PrefabPreviewResourcePumpState
     bool resourcePlanTruncated = false;
     std::string terminalDiagnostic;
     bool meshIdentityDiagnosticRecorded = false;
+
+    size_t UnresolvedMeshCount() const
+    {
+        return unresolvedMeshPaths.size() + meshRequestPaths.size();
+    }
 };
 
 uint64_t BuildPrefabPreviewResourceProgressToken(
@@ -1944,7 +1937,7 @@ uint64_t BuildPrefabPreviewResourceProgressToken(
     };
 
     combine(state.resourcePlanRevision);
-    combine(state.unresolvedMeshPaths.size());
+    combine(state.UnresolvedMeshCount());
     combine(state.unresolvedMaterialPaths.size());
     combine(state.materialsAwaitingTextures.size());
     combine(state.unavailableMaterialPaths.size());
@@ -2043,6 +2036,7 @@ void ResetPrefabPreviewResourcePumpStateForManagers(
             state.unresolvedMaterialPaths.push_back(path);
     }
     state.meshPathsToPump.clear();
+    state.meshRequestPaths.clear();
     state.materialPathsToPump.clear();
     state.materialRequestPaths.clear();
     state.resolvedMaterialPaths.clear();
@@ -4249,6 +4243,7 @@ private:
         uint64_t residentBindingRevision = 0u;
         Engine::BaseSceneRenderer::BackgroundPreviewDrawCache drawCache;
         size_t nextDrawItemIndex = 0u;
+        uint64_t extraSubMeshDrawCount = 0u;
         size_t nextDrawPrewarmIndex = 0u;
         size_t totalDrawPrewarmCount = 0u;
         bool drawPrewarmComplete = false;
@@ -4855,156 +4850,100 @@ private:
         state.meshPathsToPump.clear();
         state.pendingThumbnailTexturePaths.clear();
         size_t meshRequestStartCount = 0u;
+        const auto pendingAtStart = state.meshRequestPaths.size();
         const auto meshInspectionCount = (std::min)(
-            state.unresolvedMeshPaths.size(),
+            state.UnresolvedMeshCount(),
             kThumbnailPreviewPrefabResourceInspectionsPerTypePerFrame);
+        bool needsEquivalentMeshPaths = false;
         size_t inspectedMeshCount = 0u;
         for (size_t index = 0u; index < meshInspectionCount; ++index)
         {
             if (index != 0u && std::chrono::steady_clock::now() >= pumpDeadline)
                 break;
-            ++inspectedMeshCount;
-            auto path = std::move(state.unresolvedMeshPaths.front());
-            state.unresolvedMeshPaths.pop_front();
 
-            std::string registeredMeshPath = path;
+            const bool requestKnown = index < pendingAtStart;
+            if (!requestKnown && state.meshRequestPaths.size() >= kThumbnailPreviewPrefabMeshInFlightLimit)
+                break;
+
+            ++inspectedMeshCount;
+            auto& queue = requestKnown ? state.meshRequestPaths : state.unresolvedMeshPaths;
+            auto path = std::move(queue.front());
+            queue.pop_front();
+            if (meshManager.IsAsyncArtifactLoadPendingExactPath(path))
+            {
+                state.meshPathsToPump.insert(path);
+                state.meshRequestPaths.push_back(std::move(path));
+                continue;
+            }
+
+            std::string registeredMeshPath;
             bool meshLookupBusy = false;
-            auto* mesh = FindRegisteredPreviewMesh(
-                meshManager,
-                path,
-                &registeredMeshPath,
-                &meshLookupBusy);
+            auto* mesh = FindRegisteredPreviewMesh(meshManager, path, &registeredMeshPath, &meshLookupBusy);
             if (meshLookupBusy)
             {
-                // Scene registration owns the resource table while it installs
-                // a mesh and its artifact-path index. Never wait for that
-                // transaction from the thumbnail pump. Keep the cursor fair:
-                // one contended path must not prevent other mesh dependencies
-                // from starting in this same continuation.
-                state.unresolvedMeshPaths.push_back(std::move(path));
+                queue.push_back(std::move(path));
                 continue;
             }
-            if (mesh != nullptr)
+
+            const bool sharedRequest = !mesh && requestKnown && meshManager.IsAsyncArtifactLoadPending(path);
+            if (!mesh && ShouldYieldPrefabMeshDependencyInspection(sharedRequest, meshRequestStartCount, kThumbnailPreviewMeshRequestStartsPerFrame))
             {
-                state.resolvedMeshes[path] = mesh;
-                state.meshRequestPaths.erase(path);
-                if (state.resourceLifetimeRegistry != nullptr)
-                {
-                    state.meshHandles.insert_or_assign(
-                        path,
-                        meshManager.AcquireMeshHandle(
-                            *state.resourceLifetimeRegistry,
-                            state.ownerToken,
-                            registeredMeshPath,
-                            NLS::Core::ResourceLifetimeOwnerKind::Preview));
-                }
-                continue;
-            }
-            // The exact-path probe is O(1) and is sufficient for requests
-            // started by this continuation. Fall back to the equivalent-path
-            // probe only for an already-known request that may have been
-            // accepted by scene loading under another spelling.
-            const bool requestKnown = state.meshRequestPaths.find(path) !=
-                state.meshRequestPaths.end();
-            bool pending = meshManager.IsAsyncArtifactLoadPendingExactPath(path);
-            if (requestKnown && !pending)
-            {
-                pending = meshManager.IsAsyncArtifactLoadPending(path);
-                // A manager may accept a preview request without exposing an
-                // in-flight flag immediately (the test double does this too).
-                // Keep the continuation's request marker until the resource is
-                // observed or the manager reports a terminal failure.
-                if (!pending && !meshManager.IsAsyncArtifactLoadFailed(path))
-                    state.meshPathsToPump.insert(path);
-                if (!pending && meshManager.IsAsyncArtifactLoadFailed(path))
-                    state.meshRequestPaths.erase(path);
-            }
-            if (pending)
-                state.meshRequestPaths.insert(path);
-            if (ShouldYieldPrefabMeshDependencyInspection(
-                    pending,
-                    meshRequestStartCount,
-                    kThumbnailPreviewMeshRequestStartsPerFrame))
-            {
-                // Preserve a round-robin cursor. Without yielding here, the
-                // scan requeues every not-yet-started path and begins at the
-                // same first pending mesh on every pump.
-                state.unresolvedMeshPaths.push_back(std::move(path));
+                state.unresolvedMeshPaths.push_front(std::move(path));
                 break;
             }
-            if (!pending && meshRequestStartCount < kThumbnailPreviewMeshRequestStartsPerFrame)
+            if (!mesh && !sharedRequest)
             {
+                if (meshManager.IsAsyncArtifactLoadFailed(path))
+                {
+                    state.terminalDiagnostic = BuildThumbnailGpuPreviewMeshLoadFailedDiagnostic(1u);
+                    break;
+                }
                 if (!allowNewResourceRequests)
                 {
-                    // Scene restoration may own this dependency without
-                    // having published it in the manager yet. Keep the
-                    // cursor alive and wait for that shared transaction
-                    // instead of starting a duplicate preview load.
                     state.unresolvedMeshPaths.push_back(std::move(path));
                     continue;
                 }
+
                 ++meshRequestStartCount;
                 ++meshRequestCallCount;
                 auto preparedPayload = preparedPayloadLease != nullptr
                     ? preparedPayloadLease->TakePreparedMeshPayload(path)
                     : nullptr;
-                mesh = ResolvePreviewMesh(
-                    meshManager,
-                    path,
-                    std::move(preparedPayload));
-                if (mesh == nullptr)
+                mesh = RequestUncachedPreviewMesh(meshManager, path, std::move(preparedPayload));
+                if (!mesh)
                 {
-                    // ResolvePreviewMesh may have joined an equivalent-path
-                    // request owned by scene loading. Pay the path scan once
-                    // after accepting this new dependency, then keep the
-                    // result in meshRequestPaths for later pumps.
-                    bool pendingAfterRequest =
-                        meshManager.IsAsyncArtifactLoadPendingExactPath(path);
-                    if (!pendingAfterRequest)
-                        pendingAfterRequest = meshManager.IsAsyncArtifactLoadPending(path);
-                    if (pendingAfterRequest)
-                    {
-                        state.meshRequestPaths.insert(path);
-                        pending = true;
+                    const bool exact = meshManager.IsAsyncArtifactLoadPendingExactPath(path);
+                    needsEquivalentMeshPaths |= !exact;
+                    if (exact || meshManager.IsAsyncArtifactLoadPending(path))
                         ++meshPendingAfterRequestCount;
-                    }
-                    else if (!meshManager.IsAsyncArtifactLoadFailed(path))
-                    {
-                        // Keep a request marker even when the manager has not
-                        // published its pending bit yet; otherwise each pump
-                        // asks the same manager for the same artifact again.
-                        state.meshRequestPaths.insert(path);
-                        pending = true;
+                    else
                         ++meshNotPendingAfterRequestCount;
-                    }
                 }
-            }
-            if (mesh != nullptr)
-            {
-                state.resolvedMeshes[path] = mesh;
-                state.meshRequestPaths.erase(path);
-                FindRegisteredPreviewMesh(meshManager, path, &registeredMeshPath);
-                if (state.resourceLifetimeRegistry != nullptr)
+                else if (state.resourceLifetimeRegistry != nullptr)
                 {
-                    state.meshHandles.insert_or_assign(
-                        path,
-                        meshManager.AcquireMeshHandle(
-                            *state.resourceLifetimeRegistry,
-                            state.ownerToken,
-                            registeredMeshPath,
-                            NLS::Core::ResourceLifetimeOwnerKind::Preview));
+                    FindRegisteredPreviewMesh(meshManager, path, &registeredMeshPath);
                 }
-                continue;
-            }
-            if (meshManager.IsAsyncArtifactLoadFailed(path))
-            {
-                state.terminalDiagnostic = BuildThumbnailGpuPreviewMeshLoadFailedDiagnostic(1u);
-                break;
             }
 
-            state.unresolvedMeshPaths.push_back(path);
-            if (pending)
-                state.meshPathsToPump.insert(std::move(path));
+            if (!mesh)
+            {
+                needsEquivalentMeshPaths |= sharedRequest;
+                state.meshPathsToPump.insert(path);
+                state.meshRequestPaths.push_back(std::move(path));
+                continue;
+            }
+
+            state.resolvedMeshes[path] = mesh;
+            if (state.resourceLifetimeRegistry != nullptr)
+            {
+                state.meshHandles.insert_or_assign(
+                    path,
+                    meshManager.AcquireMeshHandle(
+                        *state.resourceLifetimeRegistry,
+                        state.ownerToken,
+                        registeredMeshPath,
+                        NLS::Core::ResourceLifetimeOwnerKind::Preview));
+            }
         }
         inspectedResourceCount += inspectedMeshCount;
         NLS::Core::RecordArtifactLoadTelemetry({
@@ -5018,11 +4957,23 @@ private:
         if (!state.meshPathsToPump.empty())
         {
             const auto meshPumpBegin = std::chrono::steady_clock::now();
-            meshManager.PumpAsyncLoadsForPaths(
-                state.meshPathsToPump,
-                kThumbnailPreviewPrefabMeshPumpCompletionsPerFrame,
-                MakeThumbnailPreviewResourcePumpStopPredicate(pumpDeadline),
-                kAllowReadyThumbnailCompletionAfterDeadline);
+            const auto stop = MakeThumbnailPreviewResourcePumpStopPredicate(pumpDeadline);
+            if (needsEquivalentMeshPaths)
+            {
+                meshManager.PumpAsyncLoadsForPaths(
+                    state.meshPathsToPump,
+                    kThumbnailPreviewPrefabMeshPumpCompletionsPerFrame,
+                    stop,
+                    kAllowReadyThumbnailCompletionAfterDeadline);
+            }
+            else
+            {
+                meshManager.PumpAsyncLoadsForExactPaths(
+                    state.meshPathsToPump,
+                    kThumbnailPreviewPrefabMeshPumpCompletionsPerFrame,
+                    stop,
+                    kAllowReadyThumbnailCompletionAfterDeadline);
+            }
             NLS::Core::RecordArtifactLoadTelemetry({
                 NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMeshDependencies,
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -5070,7 +5021,7 @@ private:
         }
 
         if (ShouldResetPrefabPreviewPhaseDeadline(
-                state.unresolvedMeshPaths.size(),
+                state.UnresolvedMeshCount(),
                 state.meshRequestPaths.size(),
                 state.meshPathsToPump.size()))
         {
@@ -5531,14 +5482,14 @@ private:
         }
 
         result.resourcesPending = ShouldDeferPrefabPreviewForResourceReadiness(
-            state.unresolvedMeshPaths.size(),
+            state.UnresolvedMeshCount(),
             state.unresolvedMaterialPaths.size(),
             state.materialsAwaitingTextures.size(),
             state.resourcePlanTruncated);
         if (result.resourcesPending)
         {
             result.diagnostic = BuildThumbnailGpuPreviewResourcesPendingDiagnostic(
-                state.unresolvedMeshPaths.size(),
+                state.UnresolvedMeshCount(),
                 state.unresolvedMaterialPaths.size(),
                 (std::max)(pendingTexturePathCount, state.materialsAwaitingTextures.size()),
                 state.resourcePlanTruncated,
@@ -6115,12 +6066,6 @@ private:
             resourcePlan.drawItems.size(),
             result.residentPreviewPartial);
         const auto& resourceState = prepared->resourcePumpState;
-        for (const auto& planned : resourcePlan.drawItems)
-        {
-            const auto resolved = resourceState.resolvedMeshes.find(planned.meshLoadPath);
-            if (resolved != resourceState.resolvedMeshes.end() && resolved->second)
-                result.expectedSceneDrawCount += resolved->second->GetSubMeshCount() - 1u;
-        }
         if (!resourceState.terminalDiagnostic.empty())
         {
             result.diagnostic = resourceState.terminalDiagnostic;
@@ -6128,13 +6073,13 @@ private:
             return false;
         }
         if (ShouldDeferPrefabPreviewForResourceReadiness(
-                resourceState.unresolvedMeshPaths.size(),
+                resourceState.UnresolvedMeshCount(),
                 resourceState.unresolvedMaterialPaths.size(),
                 resourceState.materialsAwaitingTextures.size(),
                 resourceState.resourcePlanTruncated))
         {
             result.diagnostic = BuildThumbnailGpuPreviewResourcesPendingDiagnostic(
-                resourceState.unresolvedMeshPaths.size(),
+                resourceState.UnresolvedMeshCount(),
                 resourceState.unresolvedMaterialPaths.size(),
                 resourceState.materialsAwaitingTextures.size(),
                 resourceState.resourcePlanTruncated);
@@ -6287,8 +6232,12 @@ private:
                 assembly.combinedBounds,
                 mesh->GetBounds(),
                 object->GetTransform()->GetWorldMatrix());
+            const auto subMeshCount = mesh->GetSubMeshCount();
+            if (subMeshCount > 1u)
+                assembly.extraSubMeshDrawCount += subMeshCount - 1u;
             ++assembly.nextDrawItemIndex;
         }
+        result.expectedSceneDrawCount += assembly.extraSubMeshDrawCount;
         const size_t assembledThisFrame = assembly.nextDrawItemIndex - batchBegin;
         resourcesScope.AddCounter("drawItemsAssembledThisFrame", assembledThisFrame);
         NLS::Core::RecordArtifactLoadTelemetry({
@@ -7012,6 +6961,7 @@ private:
         // draw item instead of resuming past already-released proxies.
         assembly.sceneObjectsReady = false;
         assembly.nextDrawItemIndex = 0u;
+        assembly.extraSubMeshDrawCount = 0u;
         assembly.combinedBounds = {};
         assembly.stableMaterials.clear();
         const auto requestKey = assembly.requestKey;

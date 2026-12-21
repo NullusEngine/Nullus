@@ -30,15 +30,18 @@ PluginBuildInputs::PluginBuildInputs(const std::filesystem::path& project,const 
     m_cookRoot = project / "Library/PluginCook" / NLS::Guid::New().ToString();
     NLS::Core::GetFileSystem().CreatePath((m_cookRoot/"Assets").generic_string());
     std::string fingerprint = m_configuration+m_defaultsFingerprint;
+    std::string currentStep = "scanning plugin content";
     try
     {
         for (const auto& plugin : resolved.ordered)
         {
+            currentStep = "hashing plugin content";
             const auto contentHash = HashContentDirectory(plugin.root,100000,UINT64_C(4)*1024*1024*1024,true);
             m_packages[plugin.id]=contentHash;
             m_inputs.emplace_back(plugin.root,contentHash); fingerprint += plugin.id + ":" + contentHash + "\n";
             for (const auto& mount : plugin.content)
             {
+                currentStep = "resolving plugin mount";
                 if (mount.editorOnly) continue;
                 const auto physical = Plugins::ResolvePluginPath(plugin.root,mount.path);
                 std::set<std::string> contentNames;
@@ -59,21 +62,24 @@ PluginBuildInputs::PluginBuildInputs(const std::filesystem::path& project,const 
                     const auto relative = NormalizePluginAssetPath({reinterpret_cast<const char*>(pathUtf8.data()),pathUtf8.size()});
                     if (!aliases.insert(PluginAssetCollisionKey(relative)).second) throw std::runtime_error("plugin Cook path alias conflict");
                     if (!entry.is_regular_file() || entry.path().extension() == ".meta") continue;
-                    const auto target = m_cookRoot / logical / std::filesystem::u8path(relative); std::filesystem::create_directories(target.parent_path());
-                    // Fail-fast preserved: the throwing copy_file aborted the cook on failure; it still does.
-                    std::string copyDiagnostics;
-                    if (!NLS::Core::GetFileSystem().Copy(entry.path().string(), target.string(),
-                            NLS::Core::CopyOverwritePolicy::kFail, &copyDiagnostics))
-                        throw std::runtime_error("plugin asset could not be staged: " +
-                            entry.path().string() + " (" + copyDiagnostics + ")");
+                    currentStep = "staging plugin asset " + relative;
+                    const auto target = m_cookRoot / logical / FilesystemQuery::FromUtf8Path(relative);
+                    std::filesystem::create_directories(target.parent_path());
+                    std::error_code copyError;
+                    if (!std::filesystem::copy_file(
+                            entry.path(), target, std::filesystem::copy_options::none, copyError))
+                        throw std::runtime_error("plugin asset could not be staged: " + NLS::Core::FilesystemQuery::ToUtf8Path(entry.path()) + " (" + copyError.message() + ")");
+                    currentStep = "loading plugin metadata " + relative;
                     const auto loaded = AssetMeta::Load(GetAssetMetaPath(entry.path()));
                     if (!loaded && NLS::Core::FilesystemQuery::IsRegularFile(GetAssetMetaPath(entry.path())).value) throw std::runtime_error("plugin resource metadata is invalid");
+                    currentStep = "creating plugin metadata " + relative;
                     auto meta = loaded.value_or(AssetMeta::CreateForAsset(entry.path()));
                     // Control flow only: no reachable .meta means the GUID is derived instead.
                     if (!NLS::Core::FilesystemQuery::IsRegularFile(GetAssetMetaPath(entry.path())).value) meta.id = AssetId(PluginAssetGuid(plugin.id,mount.name,relative));
                     // The ordinary Cook metadata hash now includes plugin code
                     // and import configuration inputs, independently of GUID.
                     meta.settings["nullus.plugin.inputs"] = contentHash;
+                    currentStep = "saving plugin metadata " + relative;
                     if (!meta.Save(GetAssetMetaPath(target))) throw std::runtime_error("cannot write virtual plugin Cook metadata");
                     const bool retained = std::any_of(mount.runtimeKeep.begin(),mount.runtimeKeep.end(),[&](const auto& keep) {
                         return relative == keep || relative.rfind(keep + "/",0) == 0;
@@ -81,16 +87,26 @@ PluginBuildInputs::PluginBuildInputs(const std::filesystem::path& project,const 
                     if (retained)
                     {
                         if (meta.assetType != AssetType::Unknown) m_keepGuids.push_back(meta.id.ToString());
-                        const auto rawPath=(logical / std::filesystem::u8path(relative)).generic_u8string();
+                        const auto rawPath = (logical / FilesystemQuery::FromUtf8Path(relative)).generic_u8string();
                         m_rawFiles.push_back({std::string(reinterpret_cast<const char*>(rawPath.data()),rawPath.size()),target,entry.file_size(),"plugin-runtime-keep:" + plugin.id});
                     }
                 }
             }
         }
         m_fingerprint = ToHexString(ComputeSha256(reinterpret_cast<const uint8_t*>(fingerprint.data()),fingerprint.size()));
+        currentStep = "checking plugin inputs";
         if (!IsCurrent()) throw std::runtime_error("plugin inputs changed while preparing Cook");
     }
-    catch (...) { (void)NLS::Core::GetFileSystem().Delete(m_cookRoot.string(), /*recurse=*/true); throw; }
+    catch (const std::exception& exception)
+    {
+        (void)NLS::Core::GetFileSystem().Delete(m_cookRoot.string(), /*recurse=*/true);
+        throw std::runtime_error("Plugin Cook failed while " + currentStep + ": " + exception.what());
+    }
+    catch (...)
+    {
+        (void)NLS::Core::GetFileSystem().Delete(m_cookRoot.string(), /*recurse=*/true);
+        throw;
+    }
 }
 PluginBuildInputs::~PluginBuildInputs() { if (!m_cookRoot.empty()) { std::error_code ignored; (void)NLS::Core::GetFileSystem().Delete(m_cookRoot.string(), /*recurse=*/true);; } }
 bool PluginBuildInputs::IsCurrent() const

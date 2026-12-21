@@ -182,7 +182,7 @@ std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
         return {};
 
     const auto hashedFileName = NLS::Core::BuildArtifactStorageFileName(
-        "BuiltinMeshArtifact:" + relativePath.generic_string());
+        "BuiltinMeshArtifact:" + relativePath.generic_string(), 32u);
     relativePath = relativePath.parent_path() / hashedFileName;
     std::error_code error;
     const auto projectAssetsPath = NLS::Core::MeshManager::ProjectAssetsRoot();

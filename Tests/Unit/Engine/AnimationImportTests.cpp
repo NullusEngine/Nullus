@@ -98,7 +98,10 @@ TEST_F(AnimationFixture, StagedBuiltinMeshRemainsReadableWithoutItsSource)
     std::string error;
     ASSERT_TRUE(NLS::Cook::PrepareBuiltinMeshes(engine, player, &error)) << error;
     ASSERT_TRUE(std::filesystem::remove(source));
-    const auto file = player / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:Models/Test.obj");
+    const auto fileName = NLS::Core::BuildArtifactStorageFileName(
+        "BuiltinMeshArtifact:Models/Test.obj",
+        32u);
+    const auto file = player / "Library" / "BuiltinArtifacts" / "Models" / fileName;
     const auto mesh = NLS::Render::LoadMeshArtifact(file);
     ASSERT_TRUE(mesh);
     EXPECT_EQ(mesh->vertices.size(), 3u);

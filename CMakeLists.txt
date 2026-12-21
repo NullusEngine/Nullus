@@ -2,6 +2,11 @@
 # ##############################################################################
 cmake_minimum_required(VERSION 3.22)
 
+# CMake must see this policy before project() to configure MSVC debug formats.
+if(POLICY CMP0141)
+    cmake_policy(SET CMP0141 NEW)
+endif()
+
 # 兼容第三方库
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
@@ -108,14 +113,15 @@ if(MSVC)
         endif()
     endif()
     add_compile_options(${_nls_msvc_compile_options})
-    # Debug and Release both need portable native symbols for Editor and the
-    # first-party runtime DLLs. Keep both configurations explicit instead of
-    # relying on generator defaults, so stale or blank per-config cache flags
-    # cannot silently drop the debugger metadata.
-    add_compile_options(
-        "$<$<CONFIG:Debug>:/Zi>"
-        "$<$<CONFIG:RelWithDebInfo>:/Zi>"
-        "$<$<CONFIG:Release>:/Zi>")
+    # Debug and Release need native symbols. sccache uses embedded symbols to
+    # avoid concurrent writes to a shared MSVC compiler PDB.
+    if(CMAKE_VERSION VERSION_LESS 3.25 OR
+       NOT CMAKE_MSVC_DEBUG_INFORMATION_FORMAT STREQUAL "Embedded")
+        add_compile_options(
+            "$<$<CONFIG:Debug>:/Zi>"
+            "$<$<CONFIG:RelWithDebInfo>:/Zi>"
+            "$<$<CONFIG:Release>:/Zi>")
+    endif()
     # A blank per-config cache variable stops CMake from ever applying the
     # compiler module's defaults for that configuration, which silently turns
     # RelWithDebInfo into an unoptimised build with assertions live. That

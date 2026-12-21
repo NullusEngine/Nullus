@@ -18,11 +18,14 @@ public:
     /// @param directory SourceAssetDB environment directory.
     /// @param roots Ordered mounts, including read-only and identity settings.
     /// @param paths Physical source paths. An empty span requests a full scan.
+    /// @param progress Optional callback after each source entry is hashed.
     /// @return Committed view and diagnostics for the consolidated scan.
+    /// @note The callback may run on a scanner or hashing worker thread and must not throw.
     [[nodiscard]] SourceAssetDBRefreshResult RefreshAndWait(
         const std::filesystem::path& directory,
         std::span<const SourceAssetRoot> roots,
-        std::span<const std::filesystem::path> paths = {});
+        std::span<const std::filesystem::path> paths = {},
+        const SourceAssetScanProgressCallback& progress = {});
 
     /// @brief Checks the committed catalog version between import phases.
     /// @param directory SourceAssetDB directory scanned previously.

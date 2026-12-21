@@ -199,32 +199,46 @@ TEST(ProjectPlugins, ReusedScriptFactoryRetainsTheOriginalImmutablePackage)
 TEST(PluginContent, DecomposedFilenameIsReadThroughCanonicalMountAndRetainedAfterUnmount)
 {
     DeploymentFixture fixture;
-    const auto plugin=fixture.project / "Plugins/RuntimeSample";
-    const std::string canonical="Caf\xc3\xa9.txt", physical="Cafe\xcc\x81.txt";
-    std::ofstream(plugin / "Content" / NLS::Core::FilesystemQuery::FromUtf8Path(physical)) << "normalized payload";
-    std::ifstream input(plugin / "plugin.json"); auto manifest=nlohmann::json::parse(input); input.close();
+    const auto plugin = fixture.project / "Plugins/RuntimeSample";
+    const std::string canonical = "Caf\xc3\xa9.txt", physical = "Cafe\xcc\x81.txt";
+    const std::string payload = "normalized payload";
+    std::ofstream(plugin / "Content" / NLS::Core::FilesystemQuery::FromUtf8Path(physical)) << payload;
+    std::ifstream input(plugin / "plugin.json");
+    auto manifest = nlohmann::json::parse(input);
+    input.close();
     manifest["content"][0]["runtimeKeep"].push_back(canonical);
     std::ofstream(plugin / "plugin.json") << manifest.dump(2);
-    auto& table=NLS::Core::ContentSourceTable::Get();
+    auto& table = NLS::Core::ContentSourceTable::Get();
     std::optional<NLS::Core::ContentSourceTable::Resolution> held;
     std::filesystem::path logical;
     {
-        ApplicationPlugins application(NLS::Core::HostKind::Editor,fixture.project);
-        ASSERT_EQ(application.Manager().ContentRoots().roots.size(),1u);
-        logical=application.Manager().ContentRoots().roots[0].logicalPath / NLS::Core::FilesystemQuery::FromUtf8Path(canonical);
+        ApplicationPlugins application(NLS::Core::HostKind::Editor, fixture.project);
+        ASSERT_EQ(application.Manager().ContentRoots().roots.size(), 1u);
+        logical = application.Manager().ContentRoots().roots[0].logicalPath / NLS::Core::FilesystemQuery::FromUtf8Path(canonical);
         const auto resolution = table.Resolve(logical);
         ASSERT_TRUE(resolution) << NLS::Core::FilesystemQuery::ToUtf8Path(logical);
         EXPECT_EQ(resolution->relativePath, canonical);
+        ASSERT_TRUE(table.Exists(logical));
+        const auto size = table.GetSize(logical);
+        ASSERT_TRUE(size.has_value());
+        EXPECT_EQ(*size, payload.size());
+        std::vector<uint8_t> prefix(10u);
+        ASSERT_TRUE(table.ReadAt(logical, 0u, prefix.data(), prefix.size()));
+        EXPECT_EQ(std::string(prefix.begin(), prefix.end()), "normalized");
         std::vector<uint8_t> bytes;
         std::string diagnostics;
         ASSERT_TRUE(table.ReadAll(logical, bytes, &diagnostics)) << diagnostics;
-        EXPECT_EQ(std::string(bytes.begin(),bytes.end()),"normalized payload");
-        held=table.Resolve(logical); ASSERT_TRUE(held);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.end()), payload);
+        held = table.Resolve(logical);
+        ASSERT_TRUE(held);
     }
     EXPECT_FALSE(table.Resolve(logical));
-    std::vector<uint8_t> bytes; ASSERT_TRUE(held->source->ReadAll(held->relativePath,bytes));
-    EXPECT_EQ(std::string(bytes.begin(),bytes.end()),"normalized payload"); held.reset();
-    std::string error; ASSERT_TRUE(StageRuntimePlugins(fixture.project,fixture.output,HostPlatform(),HostArchitecture(),&error)) << error;
+    std::vector<uint8_t> bytes;
+    ASSERT_TRUE(held->source->ReadAll(held->relativePath, bytes));
+    EXPECT_EQ(std::string(bytes.begin(), bytes.end()), payload);
+    held.reset();
+    std::string error;
+    ASSERT_TRUE(StageRuntimePlugins(fixture.project, fixture.output, HostPlatform(), HostArchitecture(), &error)) << error;
     EXPECT_TRUE(std::filesystem::is_regular_file(fixture.output / "Plugins/org.nullus.sample.runtime/Content" / NLS::Core::FilesystemQuery::FromUtf8Path(canonical)));
 }
 #if defined(_WIN32) && defined(_DEBUG)

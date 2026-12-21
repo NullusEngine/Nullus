@@ -553,6 +553,16 @@ std::string BuildArtifactStorageFileName(const std::string_view storageKey)
         storageKey.size());
 }
 
+std::string BuildArtifactStorageFileName(const std::string_view storageKey, const size_t hexCharacterCount)
+{
+    if (hexCharacterCount == 0u || hexCharacterCount > 64u)
+        return {};
+
+    auto fileName = BuildArtifactStorageFileName(storageKey);
+    fileName.resize(hexCharacterCount);
+    return fileName;
+}
+
 std::string BuildArtifactStorageFileName(const uint8_t* bytes, const size_t byteCount)
 {
     if (bytes == nullptr && byteCount > 0u)

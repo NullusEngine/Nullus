@@ -2087,11 +2087,14 @@ TEST(AssetDatabaseTests, ShaderArtifactManifestCurrentRejectsMissingCompilerTool
         NLS::Core::AssetDependencyKind::PostprocessorVersion,
         "shader-compiler-toolchain");
 
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(importerRoots));
     const auto restartedRoots = MakeProjectEditorAssetRoots(root);
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(restartedRoots));
     EXPECT_FALSE(NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath("Assets/Shaders/ToolchainFreshness.shader", false, restartedRoots));
 
-    std::filesystem::remove_all(root);
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(restartedRoots));
+    std::error_code cleanupError;
+    std::filesystem::remove_all(root, cleanupError);
 }
 
 TEST(AssetDatabaseTests, ShaderLabImportWritesMultiCompileAndMaterialFeatureVariants)
@@ -2376,7 +2379,8 @@ TEST(AssetDatabaseTests, ShaderLabImportDisambiguatesDuplicateLightModePassSubAs
 
     const auto databaseRoots = MakeProjectEditorAssetRoots(root);
     ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(databaseRoots));
-    ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Shaders/DuplicateForward.shader", databaseRoots));
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset("Assets/Shaders/DuplicateForward.shader", databaseRoots))
+        << FormatAssetDiagnostics(NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots));
 
     const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath("Assets/Shaders/DuplicateForward.shader", databaseRoots);
     ASSERT_TRUE(manifest.has_value());
@@ -2384,7 +2388,9 @@ TEST(AssetDatabaseTests, ShaderLabImportDisambiguatesDuplicateLightModePassSubAs
     EXPECT_NE(manifest->FindSubAsset("shader:DuplicateForward/ForwardAlphaTest#1"), nullptr);
     EXPECT_EQ(manifest->subAssets.size(), 2u);
 
-    std::filesystem::remove_all(root);
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Close(databaseRoots));
+    std::error_code cleanupError;
+    std::filesystem::remove_all(root, cleanupError);
 }
 
 TEST(AssetDatabaseTests, ShaderLabImportGeneratedSourcePathIncludesAssetPathToAvoidSameStemCollisions)
@@ -7247,6 +7253,43 @@ TEST(AssetDatabaseTests, FileWatcherPreimportImportsSavedPrefabWithExternalAsset
                 return resolved.assetId == modelAssetId && resolved.subAssetKey == asset->subAssetKey;
             })) << asset->subAssetKey;
     }
+
+    std::filesystem::remove_all(root);
+}
+
+TEST(AssetDatabaseTests, PrefabWithBuiltInPrimitiveReferenceImportsWithoutSourceAsset)
+{
+    using namespace NLS::Core;
+    using namespace NLS::Editor;
+    using namespace NLS::Engine;
+
+    const auto root = MakeAssetDatabaseRoot();
+    GameObject gameObject("Cube", "Prefab");
+    auto* meshFilter = gameObject.AddComponent<MeshFilter>();
+    const auto builtinId = ParseAssetId("921ffe28-e1da-4522-9131-7233e25b685c");
+    const auto builtinMeshPath = std::string("builtin:Primitive/Cube");
+    const auto meshReference = ObjectIdentifier::Asset(
+        NLS::Engine::AssetId(builtinId.GetGuid()),
+        MakeLocalIdentifierInFile(builtinId.GetGuid(), builtinMeshPath),
+        builtinMeshPath);
+    meshFilter->SetMeshReference(MakeObjectRef<NLS::Render::Mesh>(meshReference));
+
+    const auto prefabId = ParseAssetId("e9191919-0909-4919-8909-090909090909");
+    const auto created = PrefabEditorWorkflow().CreatePrefabFromSelection({&gameObject,
+                                                                           {},
+                                                                           prefabId,
+                                                                           "Assets/Prefabs/BuiltinCube.prefab"});
+    ASSERT_EQ(created.status, PrefabEditorOperationStatus::Committed);
+
+    const auto databaseRoots = MakeProjectEditorAssetRoots(root);
+    ASSERT_TRUE(AssetDatabase::Refresh(databaseRoots));
+    ASSERT_TRUE(AssetDatabase::CreateTextAsset(
+        created.prefabSourceText,
+        "Assets/Prefabs/BuiltinCube.prefab",
+        prefabId,
+        databaseRoots));
+    ASSERT_TRUE(AssetDatabase::ImportAsset("Assets/Prefabs/BuiltinCube.prefab", databaseRoots))
+        << FormatAssetDiagnostics(AssetDatabase::GetDiagnostics(databaseRoots));
 
     std::filesystem::remove_all(root);
 }

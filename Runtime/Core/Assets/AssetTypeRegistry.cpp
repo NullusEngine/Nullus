@@ -1,5 +1,6 @@
 #include <ModelData/ModelFormats.h>
 #include "Assets/AssetTypeRegistry.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Assets/Asset.h"
 #include "Reflection/Constructor.h"
 #include "Reflection/Function.h"
@@ -440,7 +441,7 @@ const AssetTypeDescriptor* AssetTypeRegistry::FindDefinition(const meta::TypeKey
 const AssetTypeDescriptor* AssetTypeRegistry::FindByExtension(const std::filesystem::path& path) const
 {
     const auto extension = LowerExtension(path);
-    auto loweredPath = path.generic_string();
+    auto loweredPath = FilesystemQuery::ToUtf8Path(path);
     std::transform(
         loweredPath.begin(),
         loweredPath.end(),

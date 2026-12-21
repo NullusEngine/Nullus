@@ -289,7 +289,7 @@ std::filesystem::path BuiltinMeshArtifactPath(
     const std::string& virtualSourcePath)
 {
     const auto storageName = NLS::Core::BuildArtifactStorageFileName(
-        "BuiltinMeshArtifact:" + virtualSourcePath);
+        "BuiltinMeshArtifact:" + virtualSourcePath, 32u);
     return engineAssetsRoot /
         "Library" /
         "BuiltinArtifacts" /

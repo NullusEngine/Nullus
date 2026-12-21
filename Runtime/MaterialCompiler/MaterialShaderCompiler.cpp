@@ -199,7 +199,7 @@ Render::ShaderArtifact CompileMaterialPass(const Render::ShaderLabPassDesc& pass
     };
     auto codeSnapshot=MaterialDependencySnapshot::Capture({generatedKey},codeProvider,"material-code-v1",error);
     if(!codeSnapshot){fail(error);return artifact;}
-    const auto frozenRoot=options.generatedPath.parent_path()/"FrozenMaterialSources";
+    const auto frozenRoot = options.generatedPath.parent_path() / "F";
     if (!codeSnapshot->Stage(frozenRoot,error))
     { fail(error); return artifact; }
     artifact.dependencySnapshotId=frozen->Id();

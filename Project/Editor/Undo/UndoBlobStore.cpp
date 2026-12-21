@@ -228,7 +228,7 @@ template <typename Visitor>
     const auto parent = blobPath.parent_path();
     // One random base per process: a sequence alone is only unique inside one process, and two
     // editors publishing to the same project root must not choose the same staging name. The
-    // base stays short because it shares the path with a 64-character content hash.
+    // parent already contains a content-hash shard, so staging names stay short for Windows paths.
     static const std::string processToken = []
     {
         auto guid = NLS::Guid::New().ToString();
@@ -245,7 +245,7 @@ template <typename Visitor>
         const auto formatted = std::to_chars(suffix.data(), suffix.data() + suffix.size(),
             static_cast<uint64_t>(sequence) * 32u + attempt, 16);
         const std::string token(suffix.data(), formatted.ptr);
-        const auto name = "." + blobPath.filename().string() + ".p." + processToken + token;
+        const auto name = ".p." + processToken + token;
         const auto staging = parent / name;
         if (std::filesystem::create_directory(staging, error))
             return staging;

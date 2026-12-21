@@ -977,7 +977,30 @@ Context::Context(const std::string& p_projectPath, const std::string& p_projectN
     }
     const auto mounts = NLS::Editor::MakeProjectEditorAssetRoots(std::filesystem::path(projectPath));
     NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry, mounts);
-    const bool assetDatabaseReady = NLS::Editor::AssetDatabase::Initialize(mounts);
+    PresentStartupProgressFrame("Scanning project asset sources", 0.02f, "Enumerating source files");
+    NLS_LOG_INFO("[Startup] SourceAssetScan begin");
+    const auto lastLoggedSourceScanBucket = std::make_shared<std::atomic<size_t>>(0u);
+    const NLS::Core::SourceAssetScanProgressCallback sourceScanProgress =
+        [this, lastLoggedSourceScanBucket](const size_t completedEntries, const size_t totalEntries)
+    {
+        const float fraction = totalEntries == 0u ? 1.0f : std::clamp(static_cast<float>(completedEntries) / static_cast<float>(totalEntries), 0.0f, 1.0f);
+        const auto progressBucket = static_cast<size_t>(fraction * 20.0f);
+        PresentStartupProgressFrame(
+            "Scanning project asset sources",
+            0.02f + fraction * 0.02f,
+            std::to_string(completedEntries) + " / " + std::to_string(totalEntries) + " sources checked");
+
+        const auto previousBucket = lastLoggedSourceScanBucket->exchange(progressBucket, std::memory_order_relaxed);
+        if (progressBucket > previousBucket)
+        {
+            NLS_LOG_INFO(
+                "[Startup] SourceAssetScan progress=" + std::to_string(progressBucket * 5u) + "% completed=" + std::to_string(completedEntries) + " total=" + std::to_string(totalEntries));
+        }
+    };
+    const auto sourceScanBegin = std::chrono::steady_clock::now();
+    const bool assetDatabaseReady = NLS::Editor::AssetDatabase::Initialize(mounts, sourceScanProgress);
+    NLS_LOG_INFO(
+        "[Startup] SourceAssetScan complete elapsedMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sourceScanBegin).count()) + " assetDatabaseReady=" + std::string(assetDatabaseReady ? "true" : "false"));
     PresentStartupProgressFrame("Reading project settings", 0.02f);
 
     std::string directoryDiagnostics;

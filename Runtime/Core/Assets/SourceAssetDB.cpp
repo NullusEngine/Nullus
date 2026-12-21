@@ -664,7 +664,8 @@ SourceAssetDBRefreshResult SourceAssetDB::Refresh(std::span<const std::filesyste
 
 SourceAssetDBRefreshResult SourceAssetDB::Refresh(
     std::span<const SourceAssetRoot> roots,
-    std::span<const std::filesystem::path> paths)
+    std::span<const std::filesystem::path> paths,
+    const SourceAssetScanProgressCallback& progress)
 {
     SourceAssetDBRefreshResult result;
     AssetDiagnostics& diagnostics = result.diagnostics;
@@ -899,7 +900,7 @@ SourceAssetDBRefreshResult SourceAssetDB::Refresh(
         }
     }
 
-    m_impl->hashes.HashEntries(hashRows, entries);
+    m_impl->hashes.HashEntries(hashRows, entries, progress);
 
     std::unordered_set<std::string> dirtyHashKeys;
     const auto cacheHash = [&](const std::string& key, const HashDB::Row& row)

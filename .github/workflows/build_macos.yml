@@ -51,8 +51,9 @@ jobs:
           dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
 
       - name: Cache third-party downloads
+        id: third_party_cache
         timeout-minutes: 10
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ThirdParty/.cache
           key: third-party-macos-${{ hashFiles('ThirdParty/dependencies.json') }}
@@ -164,3 +165,10 @@ jobs:
             --no-tests=error -LE performance \
             -R '^(NullusBuildTests|NullusPropertyControlsTests)$'
           run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"
+
+      - name: Save third-party download cache
+        if: always() && steps.third_party_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-macos-${{ hashFiles('ThirdParty/dependencies.json') }}

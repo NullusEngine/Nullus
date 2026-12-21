@@ -70,7 +70,9 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
     try
     {
         const auto runtimePath = installRoot / "Plugins/runtime-plugins.json";
-        // The throw is the contract: an existing deployment must be refused rather than overwritten.`r`nif (NLS::Core::FilesystemQuery::Exists(runtimePath).value) throw std::runtime_error("runtime plugin deployment requires fresh staging");
+        // The throw is the contract: an existing deployment must be refused rather than overwritten.
+        if (NLS::Core::FilesystemQuery::Exists(runtimePath).value)
+            throw std::runtime_error("runtime plugin deployment requires fresh staging");
         const auto engineRoot=enginePlugins.empty() ? Platform::ResolveInstallResourceRoots().installRoot/"Plugins" : enginePlugins;
         const auto config = PluginManager::ReadConfiguration(project,engineRoot);
         const auto configBefore = config.fingerprint;
@@ -101,14 +103,10 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
         auto copy = [&](const std::filesystem::path& source, const std::filesystem::path& relative) {
             const auto before = HashPluginFile(source); const auto destination = installRoot / relative;
             if (std::filesystem::is_symlink(source)) throw std::runtime_error("plugin deployment refuses symbolic links");
-            NLS::Core::GetFileSystem().CreatePath(NLS::Core::FilesystemQuery::ToUtf8Path(destination.parent_path()));
-            // Fail-fast preserved: the throwing copy_file used to abort the deployment here, and it still does --
-            // only the message now carries what the facade recorded.
-            std::string copyDiagnostics;
-            if (!NLS::Core::GetFileSystem().Copy(NLS::Core::FilesystemQuery::ToUtf8Path(source), NLS::Core::FilesystemQuery::ToUtf8Path(destination),
-                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
-                throw std::runtime_error("plugin deployment could not copy '" + NLS::Core::FilesystemQuery::ToUtf8Path(source) + "': " +
-                    copyDiagnostics);
+            std::error_code copyError;
+            std::filesystem::create_directories(destination.parent_path(), copyError);
+            if (copyError || !std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing, copyError))
+                throw std::runtime_error("plugin deployment could not copy '" + NLS::Core::FilesystemQuery::ToUtf8Path(source) + "': " + copyError.message());
             if (HashPluginFile(destination) != before || HashPluginFile(source) != before) throw std::runtime_error("plugin changed while freezing deployment");
             runtime["files"][Utf8(relative)] = before;
         };

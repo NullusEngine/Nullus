@@ -43,6 +43,9 @@ struct NLS_CORE_API SourceAssetRoot
     std::string identityNamespace;
 };
 
+/// @brief Reports completed source entries during an asset catalog refresh.
+using SourceAssetScanProgressCallback = std::function<void(size_t completedEntries, size_t totalEntries)>;
+
 /// @brief Source catalog row and its content hashes.
 struct SourceAssetDBRecord
 {
@@ -160,10 +163,13 @@ public:
     /// @brief Refreshes all mounted sources or only the requested physical paths.
     /// @param roots Ordered source mounts sharing this database.
     /// @param paths Paths to inspect. An empty span requests a full scan.
+    /// @param progress Optional callback after each source entry is hashed.
     /// @return Catalog and diagnostics for this refresh.
+    /// @note The callback may run on the calling thread or a hashing worker thread and must not throw.
     SourceAssetDBRefreshResult Refresh(
         std::span<const SourceAssetRoot> roots,
-        std::span<const std::filesystem::path> paths = {});
+        std::span<const std::filesystem::path> paths = {},
+        const SourceAssetScanProgressCallback& progress = {});
     SourceAssetDBRefreshResult Refresh(std::span<const std::filesystem::path> roots, bool readOnly = false);
 
     [[nodiscard]] const AssetDiagnostics& GetDiagnostics() const;

@@ -3,8 +3,7 @@ name: Build Windows
 # Windows ships the Release configuration. The other two platforms have their own
 # workflows so a failure in one does not read as a failure of the matrix.
 #
-# The Visual Studio generator is used here because the Windows build wants the
-# multi-config solution; Linux and macOS drive Ninja through their build scripts.
+# The Windows build uses the repository's Ninja Multi-Config preset.
 
 on:
   push:
@@ -52,8 +51,9 @@ jobs:
           dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
 
       - name: Cache third-party downloads
+        id: third_party_cache
         timeout-minutes: 10
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ThirdParty/.cache
           key: third-party-windows-${{ hashFiles('ThirdParty/dependencies.json') }}
@@ -148,15 +148,20 @@ jobs:
         timeout-minutes: 10
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Configure
         timeout-minutes: 20
         shell: powershell
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: >
-          cmake -S . -B build\windows -G "Visual Studio 17 2022" -A ${{ env.NLS_BUILD_PLATFORM }}
-          -DCMAKE_CONFIGURATION_TYPES=${{ env.NLS_BUILD_CONFIGURATION }}
+          cmake --preset windows-ninja -B build\windows
           -DNLS_BUILD_TESTS=ON
+          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           -DCMAKE_C_COMPILER_LAUNCHER=sccache
 
@@ -182,15 +187,14 @@ jobs:
           $buildArgs = @(
             "--build", "build/windows",
             "--config", "${{ env.NLS_BUILD_CONFIGURATION }}",
-            "--target", "NullusRegressionTests", "ReflectionTest",
-            "--",
-            "/m:3",
-            "/flp:logfile=build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log;verbosity=diagnostic",
-            "/bl:build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.binlog"
+            "--parallel", "24",
+            "--target", "NullusRegressionTests", "ReflectionTest"
           )
           & cmake @buildArgs *>&1 | Tee-Object -FilePath "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
           $buildExit = $LASTEXITCODE
-          "exit_code=$buildExit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($null -eq $buildExit) {
+            $buildExit = 1
+          }
           if ($buildExit -ne 0) {
             exit $buildExit
           }
@@ -200,47 +204,33 @@ jobs:
         shell: powershell
         env:
           SCCACHE_GHA_ENABLED: "true"
-        run: '& $env:SCCACHE_PATH --show-stats'
+        run: sccache --show-stats
 
       - name: Dump build log on failure
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         shell: powershell
         run: |
           $logPath = "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
-          $msbuildLogPath = "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log"
           if (Test-Path $logPath) {
             Write-Output "::group::Last 200 lines of Windows build log"
             Get-Content $logPath -Tail 200
             Write-Output "::endgroup::"
             Get-Content $logPath -Tail 50 | ForEach-Object { Write-Output "::error::$_" }
           }
-          if (Test-Path $msbuildLogPath) {
-            Write-Output "::group::Last 200 lines of Windows MSBuild log"
-            Get-Content $msbuildLogPath -Tail 200
-            Write-Output "::endgroup::"
-            Get-Content $msbuildLogPath -Tail 50 | ForEach-Object { Write-Output "::error::$_" }
-          }
 
       - name: Upload build logs
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: windows-build-logs-${{ env.NLS_BUILD_CONFIGURATION }}-${{ env.NLS_BUILD_PLATFORM }}
-          path: |
-            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log
-            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log
-            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.binlog
+          path: build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log
 
       - name: Fail on build error
-        if: always() && steps.build_step.outputs.exit_code != '0'
+        if: always() && steps.build_step.outcome == 'failure'
         shell: powershell
         run: |
-          $exitCodeText = '${{ steps.build_step.outputs.exit_code }}'
-          if ([string]::IsNullOrWhiteSpace($exitCodeText)) {
-            Write-Output "::error::Windows build timed out or ended before reporting an exit code."
-            exit 1
-          }
-          exit [int]$exitCodeText
+          Write-Output "::error::Windows Ninja build failed; see the uploaded build log."
+          exit 1
 
       # Performance and allocation benchmarks are not part of CI. The build above
       # only asks for NullusRegressionTests, which aggregates the regular CTest
@@ -291,3 +281,10 @@ jobs:
             Get-Content $reflectionLog -Tail 200 | ForEach-Object { Write-Output "::error::$_" }
             exit $reflectionExit
           }
+
+      - name: Save third-party download cache
+        if: always() && steps.third_party_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-windows-${{ hashFiles('ThirdParty/dependencies.json') }}

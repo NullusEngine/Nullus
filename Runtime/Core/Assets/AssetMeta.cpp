@@ -247,24 +247,12 @@ AssetMeta AssetMeta::CreateForAsset(const std::filesystem::path& assetPath)
 
 bool AssetMeta::Save(const std::filesystem::path& metaPath) const
 {
-    // The old call used the NON-throwing overload and discarded its error_code, so a directory that
-    // could not be created was silently ignored and the save failed later at the ofstream with a bare
-    // false -- no indication whether the cause was the directory, permissions, or the file. That is
-    // particularly bad for a .meta file, which records the GUID mapping the asset database depends on.
-    //
     if (!metaPath.parent_path().empty())
     {
-        std::string directoryDiagnostics;
-        if (!NLS::Core::GetFileSystem().CreatePath(metaPath.parent_path().string(),
-                &directoryDiagnostics))
-        {
-            // No out-parameter exists on this signature and Core has no logging facility, so the
-            // reason cannot be carried up without widening the API. Returning false matches the old
-            // behaviour; the improvement is that the directory failure is now DETECTED instead of
-            // discarded, so the ofstream below is never reached on a bad directory.
-            (void)directoryDiagnostics;
+        std::error_code error;
+        std::filesystem::create_directories(metaPath.parent_path(), error);
+        if (error)
             return false;
-        }
     }
 
     std::ofstream output(metaPath, std::ios::binary | std::ios::trunc);

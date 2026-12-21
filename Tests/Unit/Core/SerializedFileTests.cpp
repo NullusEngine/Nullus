@@ -446,3 +446,15 @@ TEST(SerializedFileTests, ChunkedReaderChecksTheCompleteStoredContentHash)
     EXPECT_FALSE(ReadArtifactFileChunked(
         file.path, options, &error, "sha256:0000000000000000000000000000000000000000000000000000000000000000").has_value());
 }
+
+TEST(SerializedFileTests, ArtifactStorageFileNameSupportsBoundedHashPrefixes)
+{
+    const std::string storageKey = "BuiltinMeshArtifact:Models/Cone.fbx";
+    const auto fullName = BuildArtifactStorageFileName(storageKey);
+    const auto shortName = BuildArtifactStorageFileName(storageKey, 32u);
+
+    ASSERT_EQ(fullName.size(), 64u);
+    EXPECT_EQ(shortName, fullName.substr(0u, 32u));
+    EXPECT_TRUE(BuildArtifactStorageFileName(storageKey, 0u).empty());
+    EXPECT_TRUE(BuildArtifactStorageFileName(storageKey, 65u).empty());
+}

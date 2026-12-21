@@ -37,11 +37,7 @@ namespace
         const std::filesystem::path& assetRoot,
         const std::string& virtualSourcePath)
     {
-        return assetRoot /
-            "Library" /
-            "BuiltinArtifacts" /
-            "Models" /
-            NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath);
+        return assetRoot / "Library" / "BuiltinArtifacts" / "Models" / NLS::Core::BuildArtifactStorageFileName("BuiltinMeshArtifact:" + virtualSourcePath, 32u);
     }
 
     NLS::Render::Driver& EnsureMeshTestDriver()
@@ -497,8 +493,7 @@ TEST(MeshManagerTests, PrimitiveAliasLoadsBuiltinMeshArtifactWithoutExposingMode
 {
     EnsureMeshTestDriver();
 
-    const auto root = std::filesystem::temp_directory_path() /
-        ("nullus_primitive_alias_mesh_artifact_" + NLS::Guid::New().ToString());
+    const auto root = std::filesystem::temp_directory_path() / ("mesh_" + NLS::Guid::New().ToString());
     const auto projectAssets = root / "Project" / "Assets";
     const auto engineAssets = root / "EngineAssets";
     const auto sourceModelPath = engineAssets / "Models" / "Cube.fbx";
@@ -518,10 +513,15 @@ TEST(MeshManagerTests, PrimitiveAliasLoadsBuiltinMeshArtifactWithoutExposingMode
     };
     const std::vector<uint32_t> indices{0u, 1u, 2u};
     const auto bytes = NLS::Render::SerializeMeshArtifact({vertices, indices, 7u});
+    ASSERT_FALSE(bytes.empty());
     {
         std::ofstream artifact(artifactPath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(artifact.is_open()) << artifactPath.string();
         artifact.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(artifact.good()) << artifactPath.string();
     }
+    ASSERT_TRUE(std::filesystem::is_regular_file(artifactPath)) << artifactPath.string();
+    ASSERT_EQ(std::filesystem::file_size(artifactPath), bytes.size()) << artifactPath.string();
 
     NLS::Core::MeshManager::ProvideAssetPaths(
         WithTrailingSlash(projectAssets),

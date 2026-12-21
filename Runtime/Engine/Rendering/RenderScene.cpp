@@ -2034,19 +2034,15 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		stamp.ownerAlive = payload.ownerAlive;
 		stamp.ownerActive = payload.ownerActive;
 
-		if (stamp.material != nullptr && !stamp.material->GetTextureResourcePaths().empty())
-		{
-			TryBindDeclaredMaterialTexturesFromCache(
-				*stamp.material,
-				declaredTextureCache,
-				stats);
-			stamp.explicitMaterialTexturesResolved =
-				HasResolvedDeclaredMaterialTexturesCached(
-					*stamp.material,
-					declaredTextureCache);
-			if (!stamp.explicitMaterialTexturesResolved)
-				m_pendingDeclaredTextureProxyKeys.insert(proxyKey);
-		}
+        if (stamp.material != nullptr && !stamp.material->GetTextureResourcePaths().empty())
+        {
+            // All proxies sharing this snapshot see the same binding result until the next synchronization.
+            if (!declaredTextureCache.declaredTexturesResolvedByMaterial.contains(stamp.material))
+                TryBindDeclaredMaterialTexturesFromCache(*stamp.material, declaredTextureCache, stats);
+            stamp.explicitMaterialTexturesResolved = HasResolvedDeclaredMaterialTexturesCached(*stamp.material, declaredTextureCache);
+            if (!stamp.explicitMaterialTexturesResolved)
+                m_pendingDeclaredTextureProxyKeys.insert(proxyKey);
+        }
 
 		const bool explicitMaterialBlocked =
 			payload.resources.hasExplicitMaterialPath &&

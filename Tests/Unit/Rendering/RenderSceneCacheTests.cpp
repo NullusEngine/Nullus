@@ -3325,6 +3325,40 @@ TEST(RenderSceneCacheTests, ExplicitMaterialPathAcceptsEquivalentCachedDeclaredT
     NLS::Core::TextureManager::ProvideAssetPaths({}, {});
 }
 
+TEST(RenderSceneCacheTests, SharedMaterialBindsDeclaredTexturesOnceAndRetriesOnNextSync)
+{
+    NLS_RENDER_SCENE_CACHE_SKIP_IF_NATIVE_DXC_UNAVAILABLE();
+    QueueSortFixture fixture;
+    NLS::Core::TextureManager textureManager;
+    NLS::Core::ServiceLocator::Provide<NLS::Core::TextureManager>(textureManager);
+    const std::string path = "Library/Artifacts/Preview/textures/shared-snapshot.ntex";
+    auto& material = fixture.opaqueMaterialA;
+    material.SetTextureResourcePath("u_DiffuseMap", path);
+    fixture.AddObject("First", *fixture.sharedMesh, material, 4.0f);
+    fixture.AddObject("Second", *fixture.otherMesh, material, 8.0f);
+
+    NLS::Engine::RenderScene scene;
+    NLS::Engine::RenderSceneSyncOptions options;
+    const auto pending = NLS::Tests::SynchronizeSceneForTest(scene, fixture.scene, options);
+    EXPECT_EQ(pending.declaredTextureLookupCount, 1u);
+    EXPECT_EQ(pending.syncTouchedPrimitiveCount, 2u);
+
+    auto* texture = CreateReadyTestTexture();
+    ASSERT_NE(texture, nullptr);
+    texture->path = path;
+    textureManager.RegisterResource(path, texture);
+    const auto ready = NLS::Tests::SynchronizeSceneForTest(scene, fixture.scene, options);
+    EXPECT_EQ(ready.declaredTextureLookupCount, 1u);
+    EXPECT_EQ(ready.syncTouchedPrimitiveCount, 2u);
+    const auto visible = scene.GatherVisibleCommands({});
+    EXPECT_EQ(visible.opaques.size(), 2u);
+    for (const auto& entry : visible.opaques)
+        EXPECT_EQ(entry.second.material->Get<NLS::Render::Texture2D*>("u_DiffuseMap"), texture);
+
+    textureManager.UnloadResources();
+    NLS::Core::ServiceLocator::Remove<NLS::Core::TextureManager>();
+}
+
 TEST(RenderSceneCacheTests, SharedDeclaredTexturePathIsResolvedOncePerSync)
 {
     NLS_RENDER_SCENE_CACHE_SKIP_IF_NATIVE_DXC_UNAVAILABLE();

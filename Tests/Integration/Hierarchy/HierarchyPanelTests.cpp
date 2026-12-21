@@ -973,6 +973,40 @@ TEST_F(HierarchyPanelTests, BuildContentDirectProducesRowsAndSearchField)
     EXPECT_NE(root->FindByName("hierarchy-picking"), nullptr);
 }
 
+TEST_F(HierarchyPanelTests, UnfocusedPanelFoldoutRespondsToASingleClick)
+{
+    // Two parents so the rows carry more than one foldout: a rebuild then cannot match a pressed
+    // control back by name alone, which is what a row control without its own identity relied on.
+    auto& first = scene.CreateGameObject("First Parent");
+    auto& firstChild = scene.CreateGameObject("First Child");
+    firstChild.SetParent(first);
+    auto& second = scene.CreateGameObject("Second Parent");
+    auto& secondChild = scene.CreateGameObject("Second Child");
+    secondChild.SetParent(second);
+    Repaint();
+    ASSERT_EQ(hierarchy.GetVisibleRowIdentities(),
+        (std::vector<uint64_t>{Identity(first), Identity(second)}));
+
+    auto* row = hierarchy.GetVisualPanel()->GetTree().FindByIdentity(Identity(first));
+    ASSERT_NE(row, nullptr);
+    auto* fold = row->FindByName("hierarchy-foldout");
+    ASSERT_NE(fold, nullptr);
+    const auto foldCentre = Centre(*fold);
+
+    // The editor focuses a panel after delivering the pointer-down, and focus marks the content
+    // dirty, so the press has to survive the rebuild that follows.
+    hierarchy.SetFocused(false);
+    ASSERT_TRUE(Pointer(UI::UIEventType::PointerDown, foldCentre));
+    hierarchy.SetFocused(true);
+    Repaint();
+    ASSERT_TRUE(Pointer(UI::UIEventType::PointerUp, foldCentre));
+
+    Repaint();
+    EXPECT_NE(std::find(hierarchy.GetVisibleRowIdentities().begin(),
+                  hierarchy.GetVisibleRowIdentities().end(), Identity(firstChild)),
+        hierarchy.GetVisibleRowIdentities().end());
+}
+
 TEST_F(HierarchyPanelTests, FoldoutButtonStyleLeavesTheArrowWithoutABox)
 {
     auto& parent = scene.CreateGameObject("Fold Parent");

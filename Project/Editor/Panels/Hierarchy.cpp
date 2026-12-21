@@ -146,6 +146,46 @@ constexpr uint64_t kCreateMenuIdentity = 0xc25baa5e02a0b702ull;
 constexpr uint64_t kBackgroundMenuIdentity = 0xc25baa5e02a0b703ull;
 constexpr uint64_t kColumnMenuIdentity = 0xc25baa5e02a0b704ull;
 constexpr uint64_t kDragReplaceMenuIdentity = 0xc25baa5e02a0b705ull;
+// Seeds the per-block identities of the query-builder controls, which repeat once per block.
+constexpr uint64_t kQueryBlockIdentitySeed = 0xc25baa5e02a0b706ull;
+
+// Per-row control roles. A row's utility buttons share one name across every row, so they need an
+// identity that tells them apart; reconciling a rebuild matches by identity alone, and a row whose
+// buttons all came back as identity 0 would have its pressed control replaced mid-gesture.
+enum class RowControl : uint8_t
+{
+    Visibility,
+    Picking,
+    Foldout,
+    VisibilityIcon,
+    PickingIcon,
+    FoldoutArrow,
+    SceneOptions,
+    TagCell,
+    LayerCell,
+    StaticToggle,
+    ActiveToggle
+};
+
+[[nodiscard]] uint64_t RowControlIdentity(const uint64_t rowIdentity, const RowControl role)
+{
+    return MixHierarchyRevision(rowIdentity, static_cast<uint64_t>(role) + 1u);
+}
+
+// Query-builder blocks repeat the same three controls per block, so they need the same treatment.
+enum class QueryBlockControl : uint8_t
+{
+    Kind,
+    Value,
+    Remove
+};
+
+[[nodiscard]] uint64_t QueryBlockControlIdentity(const size_t blockIndex, const QueryBlockControl role)
+{
+    const auto roleValue = static_cast<uint64_t>(role) + 1u;
+    const auto blockValue = (static_cast<uint64_t>(blockIndex) + 1u) * 8u;
+    return MixHierarchyRevision(kQueryBlockIdentitySeed, blockValue + roleValue);
+}
 
 bool IsHierarchyDragActionKeyDown()
 {
@@ -1465,6 +1505,7 @@ std::unique_ptr<UI::UIElement> Hierarchy::BuildContent(const float width, const 
         {
             const auto& block = m_queryBlocks[blockIndex];
             auto kindDropdown = std::make_unique<UI::Dropdown>("hierarchy-query-block-kind");
+            kindDropdown->SetIdentity(QueryBlockControlIdentity(blockIndex, QueryBlockControl::Kind));
             UI::DropdownOptions kindOptions;
             kindOptions.items.assign(kindItems.begin(), kindItems.end());
             kindOptions.selected = block.kind;
@@ -1483,6 +1524,7 @@ std::unique_ptr<UI::UIElement> Hierarchy::BuildContent(const float width, const 
             builderBar->AddChild(std::move(kindDropdown));
 
             auto valueField = std::make_unique<UI::TextField>("hierarchy-query-block-value");
+            valueField->SetIdentity(QueryBlockControlIdentity(blockIndex, QueryBlockControl::Value));
             UI::TextFieldOptions valueOptions;
             valueOptions.placeholder = block.kind == 0 || block.kind == 3 ? "Name text" : "Component type";
             valueOptions.commitMode = UI::ETextFieldCommitMode::Continuous;
@@ -1500,6 +1542,7 @@ std::unique_ptr<UI::UIElement> Hierarchy::BuildContent(const float width, const 
             builderBar->AddChild(std::move(valueField));
 
             auto removeButton = std::make_unique<UI::Button>("hierarchy-query-block-remove");
+            removeButton->SetIdentity(QueryBlockControlIdentity(blockIndex, QueryBlockControl::Remove));
             removeButton->SetText("x");
             removeButton->SetTooltip("Remove filter block");
             ApplyPanelControl(*removeButton);
@@ -1896,6 +1939,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                     }
                 }
                 auto eye = std::make_unique<UI::Button>("hierarchy-scene-visibility");
+                eye->SetIdentity(RowControlIdentity(item.identity, RowControl::Visibility));
                 eye->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
                 eye->SetTooltip("Change visibility of a scene object");
                 Place(*eye, visibilityColumn.x, 1.0f, visibilityColumn.width, kRowHeight - 2.0f);
@@ -1906,6 +1950,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                         {14.0f, 14.0f}, IconState::Normal);
                     if (icon)
                     {
+                        icon->SetIdentity(RowControlIdentity(item.identity, RowControl::VisibilityIcon));
                         Place(*icon, 1.0f, 1.0f, 14.0f, 14.0f);
                         eye->AddChild(std::move(icon));
                     }
@@ -1942,6 +1987,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                     }
                 }
                 auto hand = std::make_unique<UI::Button>("hierarchy-scene-picking");
+                hand->SetIdentity(RowControlIdentity(item.identity, RowControl::Picking));
                 hand->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
                 hand->SetTooltip("Change picking of a scene object");
                 Place(*hand, pickingColumn.x, 1.0f, pickingColumn.width, kRowHeight - 2.0f);
@@ -1952,6 +1998,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                         {14.0f, 14.0f}, IconState::Normal);
                     if (icon)
                     {
+                        icon->SetIdentity(RowControlIdentity(item.identity, RowControl::PickingIcon));
                         Place(*icon, 1.0f, 1.0f, 14.0f, 14.0f);
                         hand->AddChild(std::move(icon));
                     }
@@ -1979,9 +2026,11 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         }
         auto fold = std::make_unique<UI::Button>("hierarchy-scene-foldout");
         fold->AddClass("editor-foldout-button");
+        fold->SetIdentity(RowControlIdentity(item.identity, RowControl::Foldout));
         auto disclosure = std::make_unique<UI::DisclosureArrow>(
             "hierarchy-scene-foldout-arrow", item.sceneExpanded
                 ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
+        disclosure->SetIdentity(RowControlIdentity(item.identity, RowControl::FoldoutArrow));
         Place(*disclosure, 6.0f, 0.0f, 10.0f, kRowHeight);
         fold->AddChild(std::move(disclosure));
         fold->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
@@ -2019,6 +2068,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         Place(*title, utilityW + 44.0f, 0.0f, std::max(1.0f, rowWidth - utilityW - 72.0f), kRowHeight);
         header->AddChild(std::move(title));
         auto options = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "hierarchy-scene-options");
+        options->SetIdentity(RowControlIdentity(item.identity, RowControl::SceneOptions));
         options->SetInteractive(true);
         Place(*options, std::max(44.0f, rowWidth - 26.0f), 0.0f, 24.0f, kRowHeight);
         auto ellipsis = std::make_unique<UI::Label>("hierarchy-scene-options-label");
@@ -2137,6 +2187,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         if (visibilityColumn.visible)
         {
         auto visibility = std::make_unique<UI::Button>("hierarchy-visibility");
+        visibility->SetIdentity(RowControlIdentity(item.identity, RowControl::Visibility));
         visibility->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
         visibility->SetEnabled(visibilityAvailable);
         visibility->SetTooltip(visibilityMixed
@@ -2152,6 +2203,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                 {14.0f, 14.0f}, visibilityAvailable ? IconState::Normal : IconState::Disabled);
             if (eye)
             {
+                eye->SetIdentity(RowControlIdentity(item.identity, RowControl::VisibilityIcon));
                 Place(*eye, 1.0f, 1.0f, 14.0f, 14.0f);
                 visibility->AddChild(std::move(eye));
             }
@@ -2176,6 +2228,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         if (pickingColumn.visible)
         {
             auto picking = std::make_unique<UI::Button>("hierarchy-picking");
+            picking->SetIdentity(RowControlIdentity(item.identity, RowControl::Picking));
             picking->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
             picking->SetEnabled(visibilityAvailable);
             picking->SetTooltip("Change picking of a scene object (Alt: this object only)");
@@ -2189,6 +2242,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                     {14.0f, 14.0f}, visibilityAvailable ? IconState::Normal : IconState::Disabled);
                 if (hand)
                 {
+                    hand->SetIdentity(RowControlIdentity(item.identity, RowControl::PickingIcon));
                     Place(*hand, 1.0f, 1.0f, 14.0f, 14.0f);
                     picking->AddChild(std::move(hand));
                 }
@@ -2226,9 +2280,11 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         {
             auto fold = std::make_unique<UI::Button>("hierarchy-foldout");
             fold->AddClass("editor-foldout-button");
+            fold->SetIdentity(RowControlIdentity(item.identity, RowControl::Foldout));
             auto disclosure = std::make_unique<UI::DisclosureArrow>(
                 "hierarchy-foldout-arrow", projection.expanded
                     ? UI::DisclosureArrowDirection::Down : UI::DisclosureArrowDirection::Right);
+            disclosure->SetIdentity(RowControlIdentity(item.identity, RowControl::FoldoutArrow));
             Place(*disclosure, 2.0f, 0.0f, 10.0f, kRowHeight);
             fold->AddChild(std::move(disclosure));
             fold->SetBackgroundColor({0.0f, 0.0f, 0.0f, 0.0f});
@@ -2305,6 +2361,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         if (object != nullptr && activeColumn.visible)
         {
             auto activeToggle = std::make_unique<UI::Toggle>("hierarchy-active-toggle");
+            activeToggle->SetIdentity(RowControlIdentity(item.identity, RowControl::ActiveToggle));
             UI::ToggleOptions activeOptions;
             activeOptions.isOn = objectActive;
             if (isSelectedRow)
@@ -2357,6 +2414,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
                 return;
             }
             auto cell = std::make_unique<UI::Label>(kind == 1 ? "hierarchy-tag-cell" : "hierarchy-layer-cell");
+            cell->SetIdentity(RowControlIdentity(item.identity, kind == 1 ? RowControl::TagCell : RowControl::LayerCell));
             cell->SetText(text);
             cell->SetTooltip(kind == 1 ? "Click to edit Tag" : "Click to edit Layer");
             cell->SetInteractive(true);
@@ -2376,6 +2434,7 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         if (object != nullptr && staticColumn.visible)
         {
             auto staticToggle = std::make_unique<UI::Toggle>("hierarchy-static-toggle");
+            staticToggle->SetIdentity(RowControlIdentity(item.identity, RowControl::StaticToggle));
             UI::ToggleOptions staticOptions;
             const auto flags = object->GetStaticEditorFlags() & Engine::StaticEditorFlags::All;
             staticOptions.isOn = flags == Engine::StaticEditorFlags::All;

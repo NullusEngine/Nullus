@@ -219,6 +219,39 @@ TEST(PanelHostTests, ARegisteredPanelKeepsItsDock)
     EXPECT_EQ(panel.GetDock(), UI::EPanelDock::Left);
 }
 
+// Dropping onto a panel must move the keyboard there. Without it, dropping a prefab into the Scene
+// View left the Asset Browser focused, so Delete removed the source asset instead of the new object.
+TEST(PanelHostTests, ThePanelUnderThePointerIsTheOneADropCanFocus)
+{
+    PanelsManager manager;
+    manager.SetDockspace(false);
+    auto& left = manager.CreatePanel<QuietPanel>("Left");
+    auto& right = manager.CreatePanel<QuietPanel>("Right");
+    left.SetRect({0.0f, 0.0f, 200.0f, 200.0f});
+    right.SetRect({200.0f, 0.0f, 200.0f, 200.0f});
+    EditorViewHost host;
+    UI::UIDrawSnapshot snapshot;
+    host.Sync(manager, {400.0f, 200.0f}, 1u);
+    ASSERT_TRUE(host.BuildFrame(snapshot, 1u));
+
+    left.Focus();
+    ASSERT_EQ(manager.GetRegistry().GetFocused(), &left);
+
+    Maths::Vector2 local{};
+    auto* hit = host.FindPanelContentAt({300.0f, 100.0f}, local);
+    ASSERT_EQ(hit, &right) << "the pointer resolves to the panel it is over";
+    // The local point is inside that panel's content rect; the exact offset includes the pane's
+    // tab strip and border, which this test does not pin.
+    EXPECT_GE(local.x, 0.0f);
+    EXPECT_LT(local.x, right.GetRect().width);
+    EXPECT_GE(local.y, 0.0f);
+    EXPECT_LT(local.y, right.GetRect().height);
+
+    hit->Focus();
+    EXPECT_EQ(manager.GetRegistry().GetFocused(), &right)
+        << "focusing the drop target moves the keyboard to where the drop happened";
+}
+
 TEST(PanelHostTests, UncapturedUiPressOwnsPointerAndReceivesReleaseOutside)
 {
     class PressPanel final : public UI::Panel

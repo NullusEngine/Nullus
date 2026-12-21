@@ -863,8 +863,10 @@ NLS::Engine::GameObject* SceneView::GetCustomParentForDraggedObjects() const
 DragVisualMode SceneView::HandleExternalAssetDrag(const EditorAssetDragPayload* payload, const bool delivered,
                                                   const std::optional<Maths::Vector2> localPointer)
 {
-    HandleViewportAssetDragDrop(payload, delivered, localPointer);
-    return payload != nullptr ? DragVisualMode::Copy : DragVisualMode::None;
+    // The scene answers with what it actually did. Reporting Copy for every payload told the router
+    // a drop had been accepted even when the viewport had no handler for it, which made the editor
+    // move keyboard focus to a panel that created nothing.
+    return HandleViewportAssetDragDrop(payload, delivered, localPointer);
 }
 
 void SceneView::PreloadDraggedModel(const EditorAssetDragPayload& payload)
@@ -924,7 +926,7 @@ Maths::Vector2 SceneView::ActiveAssetDragPointer() const
     return EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
 }
 
-void SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payload, bool delivered,
+DragVisualMode SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payload, bool delivered,
     const std::optional<Maths::Vector2> localPointer)
 {
     if (!payload)
@@ -932,42 +934,56 @@ void SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payloa
         m_externalAssetDragLocalPointer.reset();
         if (m_activeDraggedPrefabPayload)
             CancelActivePrefabDragInstance();
-        return;
+        return DragVisualMode::None;
     }
+    if (!GetScene())
+        return DragVisualMode::Rejected;
     m_externalAssetDragLocalPointer = localPointer;
     if (const auto spritePayload = ResolveSpriteDragPayload(*payload))
     {
         CancelActivePrefabDragInstance();
-        if (delivered && GetScene() && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
+        if (delivered && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
         {
             const auto result = NLS::Editor::CreateGameObjectFromAsset(NLS_SERVICE(EditorUndoService), *spritePayload,
                 *GetScene(), nullptr, BuildSceneViewUndoScope(*GetScene()),
                 ResolveActivePrefabDragPlacement(ActiveAssetDragPointer()));
-            if (!result.Succeeded()) NLS_LOG_WARNING("Sprite drop: " + result.message);
+            if (!result.Succeeded())
+            {
+                NLS_LOG_WARNING("Sprite drop: " + result.message);
+                return DragVisualMode::Rejected;
+            }
         }
-        return;
+        return DragVisualMode::Copy;
     }
     const auto path = GetEditorAssetDragPayloadPath(*payload);
     if (Utils::PathParser::GetFileType(path) == Utils::PathParser::EFileType::SCENE)
     {
         CancelActivePrefabDragInstance();
-        if (delivered) EDITOR_EXEC(LoadSceneFromDisk(path));
-        return;
+        if (delivered)
+            EDITOR_EXEC(LoadSceneFromDisk(path));
+        return DragVisualMode::Copy;
     }
     if (IsBuiltInResourcePath(path))
     {
         CancelActivePrefabDragInstance();
-        if (delivered && GetScene() && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
+        if (delivered && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
         {
             const auto result = NLS::Editor::CreateGameObjectFromAsset(NLS_SERVICE(EditorUndoService), path,
                 *GetScene(), nullptr, BuildSceneViewUndoScope(*GetScene()));
-            if (!result.Succeeded()) NLS_LOG_WARNING("Built-in asset drop: " + result.message);
+            if (!result.Succeeded())
+            {
+                NLS_LOG_WARNING("Built-in asset drop: " + result.message);
+                return DragVisualMode::Rejected;
+            }
         }
-        return;
+        return DragVisualMode::Copy;
     }
     UpdateActivePrefabDragInstance(*payload);
-    if (delivered && m_activeDraggedPrefabPayload)
-        (void)CommitActivePrefabDragInstance();
+    if (!m_activeDraggedPrefabPayload)
+        return DragVisualMode::Rejected;
+    if (delivered && !CommitActivePrefabDragInstance())
+        return DragVisualMode::Rejected;
+    return DragVisualMode::Copy;
 }
 
 void SceneView::UpdateActivePrefabDragInstance(

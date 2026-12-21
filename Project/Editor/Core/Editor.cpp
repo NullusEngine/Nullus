@@ -1681,6 +1681,12 @@ void Editor::Editor::SetupUI()
         }
         route(m_panelsManager.TryGetPanelAs<MaterialEditor>("Material Editor"));
         route(m_panelsManager.TryGetPanelAs<SpriteEditor>("Sprite Editor"));
+        // A drop lands on the panel under the pointer, so that panel becomes the one the keyboard
+        // addresses: dropping a prefab into the Scene View and then pressing Delete must delete the
+        // new object, not the asset the drag started from. Focus moves only for an accepted drop;
+        // hovering never steals it.
+        if (delivered && accepted != DragVisualMode::None && accepted != DragVisualMode::Rejected && hit != nullptr)
+            hit->Focus();
         return accepted;
     };
     m_editorDragAndDrop.SetHandlers(
@@ -1723,7 +1729,13 @@ void Editor::Editor::SetupUI()
         }
         // A drag released over no accepting target must read as refused, not as "no feedback".
         if (accepted)
+        {
+            // Same rule as an asset drop: the panel that accepted the release becomes the one the
+            // keyboard addresses, so Delete acts on what was just dropped there.
+            if (delivered && hit != nullptr)
+                hit->Focus();
             return acceptedBy(acceptedMode) ? acceptedMode : assetFolderMode;
+        }
         return delivered ? DragVisualMode::Rejected : DragVisualMode::None;
     };
     m_editorDragAndDrop.SetSceneObjectHandlers(

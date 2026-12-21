@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <algorithm>
-#include <vector>
+#include <utility>
 
 namespace NLS::Platform
 {
@@ -95,10 +95,6 @@ uint32_t SystemCursorIdForShape(const NLS::Cursor::ECursorShape shape)
             return 32644u; // IDC_SIZEWE
         case NLS::Cursor::ECursorShape::VRESIZE:
             return 32645u; // IDC_SIZENS
-        case NLS::Cursor::ECursorShape::COPY:
-        case NLS::Cursor::ECursorShape::LINK:
-            // Win32 has no dedicated copy/link system cursors; use the standard drop-target hand.
-            return 32649u; // IDC_HAND
         case NLS::Cursor::ECursorShape::NOT_ALLOWED:
             return 32648u; // IDC_NO
         default:
@@ -110,6 +106,27 @@ uint32_t SystemCursorIdForShape(const NLS::Cursor::ECursorShape shape)
 
 CursorHandle LoadSystemCursor(const NLS::Cursor::ECursorShape shape)
 {
+    using Shape = NLS::Cursor::ECursorShape;
+    // OLE's default drag cursors are module resources, separate from the IDC_* system IDs.
+    constexpr std::pair<Shape, WORD> dragCursors[] = {
+        {Shape::DRAG_MOVE, 2},
+        {Shape::COPY, 3},
+        {Shape::LINK, 4}};
+    for (const auto& [operation, resource] : dragCursors)
+    {
+        if (shape != operation)
+            continue;
+
+        if (HMODULE ole = LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        {
+            HANDLE cursor = LoadImageW(ole, MAKEINTRESOURCEW(resource), IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE);
+            FreeLibrary(ole);
+            if (cursor)
+                return {cursor, CursorKind::ProcessOwned};
+        }
+        return LoadSystemCursor(Shape::ARROW);
+    }
+
     CursorHandle result;
     const uint32_t id = SystemCursorIdForShape(shape);
     if (id == 0u)

@@ -95,6 +95,8 @@ For example, drag `Assets/Prefabs/Cube 3.prefab` onto the `Assets` row in the fo
 
 When you create a Prefab by dragging a scene object into a folder or move an existing Prefab, the grid updates as soon as the file operation succeeds. Existing thumbnails stay visible while the browser imports the changes.
 
+On Windows, the pointer shows a dotted outline when moving an object and a plus sign when copying. Dragging a scene object into the Asset Browser to create and connect a Prefab shows a link arrow. A prohibited symbol indicates an invalid destination.
+
 To import an external folder, open the destination in the Asset Browser and drag the folder from your file manager onto the panel. **Import Folder** copies the directory in the background and preserves relative paths such as `Bistro_v5_2/Textures`. The folder appears as a unit and the editor queues import for supported assets. A name collision adds a numeric suffix. Copied assets receive new IDs. Undo removes the imported folder if its contents are unchanged.
 
 On Windows, a progress window opens while the editor scans the folder. It shows the number of files copied and the total, then the verification and publication stages, followed by the asset being imported. The copy count excludes `.meta` files. Only supported sources enter the asset import queue.

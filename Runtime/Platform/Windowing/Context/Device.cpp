@@ -415,7 +415,7 @@ void NLS::Context::Device::BindErrorCallback()
 void NLS::Context::Device::CreateCursors()
 {
 #ifdef _WIN32
-    // Standard shapes use shared Win32 cursors; custom Scene View cursors load catalog icons below.
+    m_cursors[Cursor::ECursorShape::DRAG_MOVE] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::DRAG_MOVE);
     m_cursors[Cursor::ECursorShape::ARROW] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::ARROW);
     m_cursors[Cursor::ECursorShape::IBEAM] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::IBEAM);
     m_cursors[Cursor::ECursorShape::CROSSHAIR] = NLS::Platform::LoadSystemCursor(Cursor::ECursorShape::CROSSHAIR);
@@ -447,6 +447,10 @@ void NLS::Context::Device::CreateCursors()
     m_cursors[Cursor::ECursorShape::COPY] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Copy);
     m_cursors[Cursor::ECursorShape::LINK] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::Link);
     m_cursors[Cursor::ECursorShape::NOT_ALLOWED] = NLS::Platform::LoadSystemCursor(NLS::Platform::StandardCursorShape::NotAllowed);
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+    m_cursors[Cursor::ECursorShape::DRAG_MOVE] = m_cursors.at(Cursor::ECursorShape::ARROW);
 #endif
 
     for (const auto& asset : kEditorCursorAssets)

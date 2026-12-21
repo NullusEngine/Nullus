@@ -4,6 +4,11 @@
 
 #include <vector>
 
+#ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+
 using namespace NLS::Platform;
 namespace Cursor = NLS::Cursor;
 
@@ -30,6 +35,40 @@ TEST(Win32Cursor, EveryStandardShapeMapsToADistinctSystemId)
             EXPECT_NE(id, previous) << "two shapes must not share a system cursor id";
         }
         ids.push_back(id);
+    }
+}
+
+TEST(Win32Cursor, DragFeedbackUsesDistinctArrowCursorsWithTipHotspots)
+{
+    using Shape = Cursor::ECursorShape;
+    const auto hand = LoadSystemCursor(Shape::HAND);
+    const auto arrow = LoadSystemCursor(Shape::ARROW);
+    const auto forbidden = LoadSystemCursor(Shape::NOT_ALLOWED);
+    auto move = LoadSystemCursor(Shape::DRAG_MOVE);
+    auto copy = LoadSystemCursor(Shape::COPY);
+    auto link = LoadSystemCursor(Shape::LINK);
+    EXPECT_NE(move.handle, copy.handle);
+    EXPECT_NE(copy.handle, link.handle);
+    EXPECT_NE(link.handle, move.handle);
+    for (auto* cursor : {&move, &copy, &link})
+    {
+        EXPECT_NE(cursor->handle, hand.handle);
+        EXPECT_NE(cursor->handle, arrow.handle);
+        EXPECT_NE(cursor->handle, forbidden.handle);
+        EXPECT_EQ(cursor->kind, CursorKind::ProcessOwned);
+        ICONINFO info{};
+        const bool loaded = GetIconInfo(static_cast<HCURSOR>(cursor->handle), &info) != FALSE;
+        EXPECT_TRUE(loaded);
+        if (loaded)
+        {
+            EXPECT_FALSE(info.fIcon);
+            EXPECT_LT(info.xHotspot, static_cast<DWORD>(GetSystemMetrics(SM_CXCURSOR) / 4));
+            EXPECT_LT(info.yHotspot, static_cast<DWORD>(GetSystemMetrics(SM_CYCURSOR) / 4));
+            DeleteObject(info.hbmMask);
+            if (info.hbmColor)
+                DeleteObject(info.hbmColor);
+        }
+        ReleaseCursor(*cursor);
     }
 }
 

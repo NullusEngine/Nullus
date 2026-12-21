@@ -46,7 +46,7 @@ public:
                 case DragVisualMode::Link:
                     return Shape::LINK;
                 case DragVisualMode::Move:
-                    return Shape::PAN_VIEW;
+                    return Shape::DRAG_MOVE;
                 case DragVisualMode::Rejected:
                 case DragVisualMode::None:
                     return Shape::NOT_ALLOWED;

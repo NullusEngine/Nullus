@@ -194,6 +194,8 @@ TEST(EditorCursorStateTests, DragOverridesHoverAndRestoresTheLatestControlOnRele
     cursor.SetHover(NLS::UI::UICursor::Text);
     EXPECT_EQ(cursor.Resolve(std::nullopt), ECursorShape::IBEAM);
     EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Copy), ECursorShape::COPY);
+    EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Link), ECursorShape::LINK);
+    EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Move), ECursorShape::DRAG_MOVE);
 
     cursor.SetHover(NLS::UI::UICursor::ResizeHorizontal);
     EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Rejected), ECursorShape::NOT_ALLOWED);

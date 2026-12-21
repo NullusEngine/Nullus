@@ -4087,13 +4087,13 @@ DragVisualMode AssetBrowser::HandleExternalSceneObjectDrag(const std::vector<Ins
     if (targetResourcePath.empty() || targetFolder.empty())
         return DragVisualMode::Rejected;
     if (!delivered)
-        return DragVisualMode::Copy;
+        return DragVisualMode::Link;
     return SaveHierarchyObjectAsPrefabIntoFolder(
                const_cast<Engine::GameObject*>(gameObject),
                targetResourcePath,
                targetFolder) ?
-        DragVisualMode::Copy :
-        DragVisualMode::Rejected;
+               DragVisualMode::Link :
+               DragVisualMode::Rejected;
 }
 
 void AssetBrowser::ClearBrowserFilters()

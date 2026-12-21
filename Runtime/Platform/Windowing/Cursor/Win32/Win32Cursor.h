@@ -37,16 +37,14 @@ struct CursorHandle
     [[nodiscard]] bool IsValid() const { return handle != nullptr; }
 };
 
-// Map an engine cursor shape to its Win32 system cursor id (IDC_*).
-//
-// Exposed as a pure function so the mapping is testable without creating any cursor. Returns 0 for
-// a shape with no standard equivalent (the image-based shapes), which the caller treats as "fall
-// back to the arrow".
+/// @brief Maps a standard pointer to a Win32 IDC resource.
+/// @param shape Requested cursor shape.
+/// @return The system ID, or zero for image and OLE drag cursors.
 NLS_PLATFORM_API uint32_t SystemCursorIdForShape(NLS::Cursor::ECursorShape shape);
 
-// Load the standard cursor for a shape. Never needs destroying: the result is SystemShared.
-// Returns an invalid handle (not a throw) when the system call fails, so cursor creation cannot
-// abort start-up.
+/// @brief Loads a standard pointer or the native OLE drag feedback at system size.
+/// @param shape Requested cursor shape.
+/// @return A tagged cursor to release with ReleaseCursor, or an invalid handle on failure.
 NLS_PLATFORM_API CursorHandle LoadSystemCursor(NLS::Cursor::ECursorShape shape);
 
 // Create an image cursor from 32-bit BGRA pixels.

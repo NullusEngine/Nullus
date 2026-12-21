@@ -1852,7 +1852,7 @@ AssetDatabaseRefreshSchedulingDecision PlanAssetDatabaseRefreshScheduling(
     if (projectRootEmpty || (!refreshRequested && databaseReady))
         return decision;
 
-    decision.retainPublishedPresentation = databaseReady;
+    decision.retainPublishedPresentation = refreshRequested;
     if (refreshInFlightForSameRoot)
     {
         decision.queueRefreshAfterInFlight = refreshRequested;
@@ -2023,8 +2023,12 @@ std::string BuildAssetBrowserThumbnailItemKey(
         AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.kind));
         key += "|type=";
         AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.type));
-        key += "|artifact=";
-        AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.artifactType));
+        // A source Prefab has the same tile before and after its artifact is published.
+        if (item.kind != AssetBrowserItemKind::SourceAsset || item.type != AssetBrowserItemType::Prefab)
+        {
+            key += "|artifact=";
+            AppendAssetBrowserKeyUint64(key, static_cast<uint64_t>(item.artifactType));
+        }
         if (item.assetId.IsValid())
         {
             key += "|asset=";

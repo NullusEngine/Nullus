@@ -391,6 +391,9 @@ private:
     void ScheduleProjectAssetPreimport(
         NLS::Editor::AssetPreimportRequest request,
         std::vector<std::string> externalWatcherScopeKeys = {});
+    /// @brief Installs the immutable snapshot produced by a scan or a completed import.
+    /// @param snapshot Published assets for the current project.
+    void PublishProjectAssetSnapshot(std::shared_ptr<const AssetDatabasePublishedState> snapshot);
     void RefreshPreservingExpandedFolders();
     void RebuildProjectFolderTreePresentation();
     void RebuildProjectAssetPresentation(NLS::Editor::AssetBrowserRefreshPlan refreshPlan);

@@ -643,10 +643,16 @@ TEST(AssetFileUndoTests, MovingPrefabToAssetsRootPreservesPathConventionsAndUndo
     WriteText(scene, before);
     const auto texture = assets / "Image.png";
     WriteText(texture, before);
+    const auto model = assets / "Exterior.MAX";
+    const auto usd = assets / "Interior.usda";
+    WriteText(model, before);
+    WriteText(usd, before);
 
     EditorUndoService undo;
     ASSERT_TRUE(undo.Execute(MakeProjectAssetMutationCommand(project.root, source, destination)).Succeeded());
     EXPECT_EQ(ReadText(texture), before);
+    EXPECT_EQ(ReadText(model), before);
+    EXPECT_EQ(ReadText(usd), before);
     EXPECT_EQ(ReadText(scene), after);
     EXPECT_FALSE(std::filesystem::exists(source));
     const auto movedMeta = NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(destination));

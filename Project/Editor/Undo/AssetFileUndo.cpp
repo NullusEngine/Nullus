@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -490,8 +491,12 @@ struct ReferenceFileSnapshot
         if (!entry.is_regular_file(error) || error)
             return std::nullopt;
         const auto beforePath = Normalize(entry.path());
-        // ObjectRef text must not be rewritten inside imported media or binary buffers.
-        if (beforePath.extension() == ".meta" || beforePath.extension() == ".bin")
+        // Foreign scene formats and binary buffers do not store Nullus ObjectRef tokens.
+        static constexpr std::array foreignExtensions{".meta", ".bin", ".max", ".usd", ".usda", ".usdc", ".usdz", ".hdr", ".exr"};
+        auto extension = beforePath.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c)
+                       { return static_cast<char>(std::tolower(c)); });
+        if (std::find(foreignExtensions.begin(), foreignExtensions.end(), extension) != foreignExtensions.end())
             continue;
         using FileType = Utils::PathParser::EFileType;
         const auto type = Utils::PathParser::GetFileType(beforePath.generic_string());

@@ -598,6 +598,21 @@ TEST(AssetBrowserPresentationTests, SearchActivityIgnoresScopeAlone)
     EXPECT_TRUE(AssetBrowserSearchQueryIsActive(options));
 }
 
+TEST(AssetBrowserPresentationTests, PrefabTileSurvivesPublicationButNotReplacementAtTheSamePath)
+{
+    AssetBrowserItem item;
+    item.kind = AssetBrowserItemKind::SourceAsset;
+    item.type = AssetBrowserItemType::Prefab;
+    item.projectRelativePath = "Assets/Prefabs/Cube.prefab";
+    item.assetId = NLS::Core::AssetId::New();
+    const auto before = BuildAssetBrowserThumbnailItemKey(item, 96u);
+    item.artifactType = NLS::Core::ArtifactType::Prefab;
+    item.subAssetKey = "prefab:Cube";
+    EXPECT_EQ(BuildAssetBrowserThumbnailItemKey(item, 96u), before);
+    item.assetId = NLS::Core::AssetId::New();
+    EXPECT_NE(BuildAssetBrowserThumbnailItemKey(item, 96u), before);
+}
+
 TEST(AssetBrowserPresentationTests, AssetMutationKeepsPublishedTilesUntilReplacementIsReady)
 {
     using namespace NLS::Editor;
@@ -608,7 +623,11 @@ TEST(AssetBrowserPresentationTests, AssetMutationKeepsPublishedTilesUntilReplace
     const auto queued = PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, true, true);
     EXPECT_TRUE(queued.queueRefreshAfterInFlight);
     EXPECT_TRUE(queued.retainPublishedPresentation);
-    EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, false).retainPublishedPresentation);
+    const auto retry = PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, false);
+    EXPECT_TRUE(retry.startRefresh);
+    EXPECT_TRUE(retry.retainPublishedPresentation);
+    EXPECT_TRUE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, true).retainPublishedPresentation);
+    EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(false, false, false, false).retainPublishedPresentation);
     EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(true, mutation.refreshAssetDatabase, true, false).retainPublishedPresentation);
     const auto ready = BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::AssetDatabaseReady);
     EXPECT_TRUE(ready.rebuildCurrentFolderItems);

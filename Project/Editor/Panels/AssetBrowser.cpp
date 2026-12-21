@@ -2352,7 +2352,8 @@ AssetBrowser::AssetBrowser
                 ScheduleProjectAssetPreimport({AssetPreimportReason::AssetCopiedOrMoved,
                                                std::vector<std::filesystem::path>(changedProjectPaths.begin(), changedProjectPaths.end())});
             }
-            RequestRefresh();
+            else
+                RequestRefresh();
 		});
 	}
 
@@ -2636,83 +2637,57 @@ void AssetBrowser::PumpPresentation()
 				refreshRoot == m_projectAssetDatabaseRoot.lexically_normal();
             if (currentRefresh && result.snapshot)
             {
-				InvalidateObjectReferencePickerEntriesRefresh();
-				RetireCurrentProjectAssetDatabase();
-                m_projectAssetDatabaseSnapshot = std::move(result.snapshot);
-                m_thumbnailService.SetPreviewAssetSnapshot(m_projectAssetDatabaseSnapshot);
-                ReleasePickerIcons(m_pickerIcons.Clear());
-                PumpSearchTextures(true);
-                m_searchDeliveries.clear();
-                m_projectAssetDatabaseReady = true;
-                m_pendingThumbnailRequestContext.assetDatabaseSnapshot = m_projectAssetDatabaseSnapshot;
-				m_thumbnailGenerationScopeDirty = true;
-				NLS::Editor::CompleteAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
-				RefreshProjectAssetSubAssetSnapshotCache();
-				RequestObjectReferencePickerEntriesRefresh();
-				RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
-					NLS::Editor::AssetBrowserRefreshReason::AssetDatabaseReady));
-			}
-			else if (currentRefresh)
-			{
-				if (result.diagnostic.empty())
-				{
-					result.diagnostic = std::string("Asset Browser database refresh produced no usable snapshot for project root \"") +
-						refreshRoot.generic_string() + "\".";
-				}
-				NLS::Editor::FailAssetBrowserAsyncRefresh(
-					m_projectAssetDatabaseRefreshState,
-					result.diagnostic);
-				NLS_LOG_ERROR(result.diagnostic);
-			}
-			RetireProjectAssetDatabaseResult(std::move(result));
-			if (m_projectAssetDatabaseRefreshQueuedAfterInFlight)
-			{
-				m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
-				RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
-					NLS::Editor::AssetBrowserRefreshReason::AssetDatabaseMutation));
-			}
-		}
-	}
-	PumpObjectReferencePickerEntriesRefresh();
-	if (!uiFeedbackPriorityActive &&
-		!editorWindowClosing &&
-		!sceneReadbackValidationActive)
-	{
-		const bool sceneViewCameraNavigationActive =
-			EDITOR_PANEL(NLS::Editor::SceneView, "Scene View").IsCameraNavigationActive();
-		const auto thumbnailPumpPermissions =
-			NLS::Editor::PlanAssetBrowserPostDrawThumbnailPump({
-				interactive,
-				sceneViewCameraNavigationActive,
-				now,
-				m_lightGpuThumbnailGenerationDeferredUntil,
-				m_heavyGpuThumbnailGenerationDeferredUntil
-			});
-		PumpThumbnailGeneration(
-			thumbnailPumpPermissions.allowGpuPreviewStart,
-			thumbnailPumpPermissions.allowHeavyGpuPreview,
-			true,
-			sceneViewCameraNavigationActive);
-	}
+                PublishProjectAssetSnapshot(std::move(result.snapshot));
+            }
+            else if (currentRefresh)
+            {
+                if (result.diagnostic.empty())
+                {
+                    result.diagnostic = std::string("Asset Browser database refresh produced no usable snapshot for project root \"") + refreshRoot.generic_string() + "\".";
+                }
+                NLS::Editor::FailAssetBrowserAsyncRefresh(
+                    m_projectAssetDatabaseRefreshState,
+                    result.diagnostic);
+                NLS_LOG_ERROR(result.diagnostic);
+            }
+            RetireProjectAssetDatabaseResult(std::move(result));
+            if (m_projectAssetDatabaseRefreshQueuedAfterInFlight)
+            {
+                m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
+                RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
+                    NLS::Editor::AssetBrowserRefreshReason::AssetDatabaseMutation));
+            }
+        }
+    }
+    PumpObjectReferencePickerEntriesRefresh();
+    if (!uiFeedbackPriorityActive && !editorWindowClosing && !sceneReadbackValidationActive)
+    {
+        const bool sceneViewCameraNavigationActive = EDITOR_PANEL(NLS::Editor::SceneView, "Scene View").IsCameraNavigationActive();
+        const auto thumbnailPumpPermissions = NLS::Editor::PlanAssetBrowserPostDrawThumbnailPump({interactive,
+                                                                                                  sceneViewCameraNavigationActive,
+                                                                                                  now,
+                                                                                                  m_lightGpuThumbnailGenerationDeferredUntil,
+                                                                                                  m_heavyGpuThumbnailGenerationDeferredUntil});
+        PumpThumbnailGeneration(
+            thumbnailPumpPermissions.allowGpuPreviewStart,
+            thumbnailPumpPermissions.allowHeavyGpuPreview,
+            true,
+            sceneViewCameraNavigationActive);
+    }
 
-	const bool canApplyRequestedRefresh =
-		!interactive &&
-		m_refreshRequested &&
-		BrowserSeconds() >= m_refreshRequestedAfter &&
-		!m_projectBrowserInlineRename.active &&
-		!m_projectBrowserInlineRename.pending;
-	if (canApplyRequestedRefresh)
-	{
-		m_refreshRequested = false;
-		m_refreshRequestedAfter = 0.0;
-		m_projectFolderTreeRefreshRequested = false;
-		RefreshPreservingExpandedFolders();
-	}
-	else if (!interactive && m_projectFolderTreeRefreshRequested)
-	{
-		m_projectFolderTreeRefreshRequested = false;
-		RebuildProjectFolderTreePresentation();
-	}
+    const bool canApplyRequestedRefresh = !interactive && m_refreshRequested && BrowserSeconds() >= m_refreshRequestedAfter && !m_projectBrowserInlineRename.active && !m_projectBrowserInlineRename.pending;
+    if (canApplyRequestedRefresh)
+    {
+        m_refreshRequested = false;
+        m_refreshRequestedAfter = 0.0;
+        m_projectFolderTreeRefreshRequested = false;
+        RefreshPreservingExpandedFolders();
+    }
+    else if (!interactive && m_projectFolderTreeRefreshRequested)
+    {
+        m_projectFolderTreeRefreshRequested = false;
+        RebuildProjectFolderTreePresentation();
+    }
 }
 
 void AssetBrowser::PumpFileWatchers()
@@ -2959,71 +2934,63 @@ void AssetBrowser::ConsumeWatcherChangesAndSchedulePreimport()
 		relativeChanges.reserve(projectAssetChanges.size());
 		const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
 		const auto now = std::chrono::steady_clock::now();
-		PruneExpiredAssetBrowserUndoWatcherSuppressions(m_assetBrowserUndoWatcherSuppressions, now);
-		std::vector<std::filesystem::path> externalProjectAssetChanges;
-		externalProjectAssetChanges.reserve(projectAssetChanges.size());
-		for (const auto& changedPath : projectAssetChanges)
-		{
-			if (!IsSelfIssuedAssetBrowserWatcherChange(
-				m_assetBrowserUndoWatcherSuppressions,
-				changedPath,
-				now))
-			{
-				externalProjectAssetChanges.push_back(changedPath);
-			}
+        PruneExpiredAssetBrowserUndoWatcherSuppressions(m_assetBrowserUndoWatcherSuppressions, now);
+        std::vector<std::filesystem::path> externalProjectAssetChanges;
+        externalProjectAssetChanges.reserve(projectAssetChanges.size());
+        for (const auto& changedPath : projectAssetChanges)
+        {
+            if (IsSelfIssuedAssetBrowserWatcherChange(m_assetBrowserUndoWatcherSuppressions, changedPath, now))
+                continue;
 
-			auto relative = changedPath.lexically_relative(projectRoot);
-			if (relative.empty() || relative.is_absolute())
-				relative = changedPath;
-			relativeChanges.push_back(relative.lexically_normal());
-		}
-		auto externalWatcherScopeKeys = CollectExternalAssetWatcherUndoScopeKeys(
-			m_projectAssetFolder,
-			m_projectAssetSubAssetSnapshotIndex,
-			externalProjectAssetChanges);
-		ScheduleProjectAssetPreimport({
-			NLS::Editor::AssetPreimportReason::FileWatcherChanged,
-			std::move(relativeChanges)
-		}, std::move(externalWatcherScopeKeys));
-	}
-	if (csharpSourceChanged && EDITOR_CONTEXT(managedScriptDebugSession) != nullptr)
-	{
+            externalProjectAssetChanges.push_back(changedPath);
+            auto relative = changedPath.lexically_relative(projectRoot);
+            if (relative.empty() || relative.is_absolute())
+                relative = changedPath;
+            relativeChanges.push_back(relative.lexically_normal());
+        }
+        if (!relativeChanges.empty())
+        {
+            auto externalWatcherScopeKeys = CollectExternalAssetWatcherUndoScopeKeys(
+                m_projectAssetFolder,
+                m_projectAssetSubAssetSnapshotIndex,
+                externalProjectAssetChanges);
+            ScheduleProjectAssetPreimport({AssetPreimportReason::FileWatcherChanged, std::move(relativeChanges)}, std::move(externalWatcherScopeKeys));
+        }
+    }
+    if (csharpSourceChanged && EDITOR_CONTEXT(managedScriptDebugSession) != nullptr)
+    {
         EDITOR_CONTEXT(managedScriptDebugSession)->SetEnabled(true);
-		if (!EDITOR_CONTEXT(managedScriptDebugSession)->RequestBuild())
-			NLS_LOG_WARNING("C# source changed, but the managed script build session is disabled or unavailable.");
-	}
-	if (scriptSourceChanged)
-	{
-		// WorkspaceRevision is content-derived. Re-run the generator after a
-		// script add/remove/move so CPS and VS Code see the same project view;
-		// WriteTextIfChanged keeps idle frames free of filesystem writes.
-		const auto editorExecutable = NLS::Platform::GetCurrentExecutablePath();
-		const auto brokerExecutable = editorExecutable.parent_path() /
+        if (!EDITOR_CONTEXT(managedScriptDebugSession)->RequestBuild())
+            NLS_LOG_WARNING("C# source changed, but the managed script build session is disabled or unavailable.");
+    }
+    if (scriptSourceChanged)
+    {
+        // WorkspaceRevision is content-derived. Re-run the generator after a
+        // script add/remove/move so CPS and VS Code see the same project view;
+        // WriteTextIfChanged keeps idle frames free of filesystem writes.
+        const auto editorExecutable = NLS::Platform::GetCurrentExecutablePath();
+        const auto brokerExecutable = editorExecutable.parent_path() /
 #ifdef _WIN32
-			"NullusDebugBroker.exe";
+                                      "NullusDebugBroker.exe";
 #else
-			"NullusDebugBroker";
+                                      "NullusDebugBroker";
 #endif
-		NLS::Scripting::ScriptDebugSettings debugSettings;
-		if (EDITOR_CONTEXT(scriptDebugService) != nullptr)
-			debugSettings = EDITOR_CONTEXT(scriptDebugService)->GetSettings();
-		const auto workspace = NLS::Editor::GenerateProjectDebugWorkspace(
-			ProjectRootFromAssetsFolder(m_projectAssetFolder),
-			editorExecutable,
-			brokerExecutable,
-			debugSettings.luaPandaPort,
-			debugSettings.stopOnEntry);
-		if (!workspace.success)
-			NLS_LOG_WARNING("Script workspace synchronization failed: " + workspace.errorMessage);
-		else if (EDITOR_CONTEXT(editorDebugEndpoint) != nullptr)
-			EDITOR_CONTEXT(editorDebugEndpoint)->PublishEvent({
-				{"type", "WorkspaceChanged"},
-				{"workspaceRevision", workspace.manifest.workspaceRevision},
-				{"visualStudioSolution", workspace.manifest.visualStudioSolution.string()},
-				{"visualStudioProject", workspace.manifest.visualStudioProject.string()}});
-	}
-	if (engineAssetsChanged && !projectAssetsChanged)
-		RequestRefresh();
+        NLS::Scripting::ScriptDebugSettings debugSettings;
+        if (EDITOR_CONTEXT(scriptDebugService) != nullptr)
+            debugSettings = EDITOR_CONTEXT(scriptDebugService)->GetSettings();
+        const auto workspace = NLS::Editor::GenerateProjectDebugWorkspace(
+            ProjectRootFromAssetsFolder(m_projectAssetFolder),
+            editorExecutable,
+            brokerExecutable,
+            debugSettings.luaPandaPort,
+            debugSettings.stopOnEntry);
+        if (!workspace.success)
+            NLS_LOG_WARNING("Script workspace synchronization failed: " + workspace.errorMessage);
+        else if (EDITOR_CONTEXT(editorDebugEndpoint) != nullptr)
+            EDITOR_CONTEXT(editorDebugEndpoint)->PublishEvent({{"type", "WorkspaceChanged"}, {"workspaceRevision", workspace.manifest.workspaceRevision}, {"visualStudioSolution", workspace.manifest.visualStudioSolution.string()}, {"visualStudioProject", workspace.manifest.visualStudioProject.string()}});
+    }
+    if (engineAssetsChanged && !projectAssetsChanged)
+        RequestRefresh();
 }
 
 void AssetBrowser::RequestRefresh()
@@ -3080,7 +3047,10 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
         AssetPreimportScheduler preimportScheduler;
         const auto imported = preimportScheduler.Run(databaseRoots, tracker, request);
         AppendUniqueDiagnostics(diagnostics, NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots));
-        auto complete = [reason = request.reason,
+        auto snapshot = imported ? AssetDatabase::GetPublishedState(databaseRoots) : nullptr;
+        auto complete = [projectRoot,
+                         snapshot = std::move(snapshot),
+                         reason = request.reason,
                          changedPaths = request.changedPaths,
                          externalWatcherScopeKeys = std::move(externalWatcherScopeKeys),
                          imported,
@@ -3105,7 +3075,23 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
             }
             else
             {
-                assetBrowser.RequestRefresh();
+                for (auto* browser : g_assetBrowserInstances)
+                {
+                    if (browser->m_projectAssetDatabaseRoot != projectRoot.lexically_normal())
+                        continue;
+                    if (snapshot)
+                    {
+                        browser->DiscardProjectAssetDatabaseRefresh();
+                        browser->m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
+                        browser->PublishProjectAssetSnapshot(snapshot);
+                    }
+                    else
+                    {
+                        browser->MarkProjectAssetDisplayItemsDirty();
+                    }
+                    browser->m_projectFolderTreeRefreshRequested = true;
+                    browser->MarkContentDirty();
+                }
             }
             if (imported)
             {
@@ -3121,11 +3107,30 @@ void AssetBrowser::ScheduleProjectAssetPreimport(
     };
     const auto queued = EDITOR_EXEC(TrackBackgroundTask(std::move(preimport)));
     if (!queued)
-	{
-		m_projectAssetPreimportRunning = false;
-		NLS_LOG_ERROR("Failed to queue project asset preimport because the editor background task queue is at capacity.");
-		RequestRefresh();
-	}
+    {
+        m_projectAssetPreimportRunning = false;
+        NLS_LOG_ERROR("Failed to queue project asset preimport because the editor background task queue is at capacity.");
+        RequestRefresh();
+    }
+}
+
+void AssetBrowser::PublishProjectAssetSnapshot(std::shared_ptr<const AssetDatabasePublishedState> snapshot)
+{
+    InvalidateObjectReferencePickerEntriesRefresh();
+    RetireCurrentProjectAssetDatabase();
+    m_projectAssetDatabaseSnapshot = std::move(snapshot);
+    m_thumbnailService.SetPreviewAssetSnapshot(m_projectAssetDatabaseSnapshot);
+    ReleasePickerIcons(m_pickerIcons.Clear());
+    PumpSearchTextures(true);
+    m_searchDeliveries.clear();
+    m_projectAssetDatabaseReady = true;
+    m_pendingThumbnailRequestContext.assetDatabaseSnapshot = m_projectAssetDatabaseSnapshot;
+    m_thumbnailGenerationScopeDirty = true;
+    NLS::Editor::CompleteAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
+    RefreshProjectAssetSubAssetSnapshotCache();
+    RequestObjectReferencePickerEntriesRefresh();
+    RebuildProjectAssetPresentation(NLS::Editor::BuildAssetBrowserRefreshPlan(
+        NLS::Editor::AssetBrowserRefreshReason::AssetDatabaseReady));
 }
 
 void AssetBrowser::RefreshPreservingExpandedFolders()
@@ -3152,88 +3157,70 @@ void AssetBrowser::RebuildProjectFolderTreePresentation()
 }
 
 void AssetBrowser::RebuildProjectAssetPresentation(
-	const NLS::Editor::AssetBrowserRefreshPlan refreshPlan)
+    const NLS::Editor::AssetBrowserRefreshPlan refreshPlan)
 {
-	NLS_PROFILE_NAMED_SCOPE("AssetBrowser::RebuildProjectAssetPresentation");
-	++m_projectAssetPresentationGeneration;
-	const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
-	const auto resolved = NLS::Editor::ResolveAssetBrowserFolderSelection(
-		projectRoot,
-		m_selectedProjectFolder);
-	m_selectedProjectFolder = resolved.projectRelativePath;
-	m_currentBreadcrumb = NLS::Editor::BuildAssetBrowserBreadcrumb(m_selectedProjectFolder);
+    NLS_PROFILE_NAMED_SCOPE("AssetBrowser::RebuildProjectAssetPresentation");
+    ++m_projectAssetPresentationGeneration;
+    const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
+    const auto resolved = NLS::Editor::ResolveAssetBrowserFolderSelection(
+        projectRoot,
+        m_selectedProjectFolder);
+    m_selectedProjectFolder = resolved.projectRelativePath;
+    m_currentBreadcrumb = NLS::Editor::BuildAssetBrowserBreadcrumb(m_selectedProjectFolder);
 
-	if (refreshPlan.rebuildFolderTree || m_projectFolderTree.projectRelativePath.empty())
-	{
-		RebuildProjectFolderTreePresentation();
-	}
+    if (refreshPlan.rebuildFolderTree || m_projectFolderTree.projectRelativePath.empty())
+    {
+        RebuildProjectFolderTreePresentation();
+    }
 
-	if (projectRoot.empty())
-	{
-		InvalidateObjectReferencePickerEntriesRefresh();
-		RetireCurrentProjectAssetDatabase();
-		m_projectAssetDatabaseRoot.clear();
-		m_projectAssetDatabaseReady = false;
-		m_projectAssetSubAssetSnapshotIndex.reset();
-		DiscardProjectAssetDatabaseRefresh();
-		m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
-		NLS::Editor::SetObjectReferencePickerEntries({});
-		NLS::Editor::AppendObjectReferencePickerAuthoringDocuments();
-		m_objectReferencePickerRefreshRequested = false;
-		NLS::Editor::ResetAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
-		NLS::Editor::ResetAssetBrowserAsyncRefresh(m_currentFolderItemsRefreshState);
-		NLS::Editor::ResetAssetBrowserAsyncRefresh(m_objectReferencePickerRefreshState);
-	}
-	else if (m_projectAssetDatabaseRoot.lexically_normal() != projectRoot.lexically_normal())
-	{
-		InvalidateObjectReferencePickerEntriesRefresh();
-		m_projectAssetDatabaseRoot = projectRoot.lexically_normal();
-		RetireCurrentProjectAssetDatabase();
-		m_projectAssetDatabaseReady = false;
-		m_projectAssetSubAssetSnapshotIndex.reset();
-		DiscardProjectAssetDatabaseRefresh();
-		m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
-		NLS::Editor::SetObjectReferencePickerEntries({});
-		NLS::Editor::AppendObjectReferencePickerAuthoringDocuments();
-		m_objectReferencePickerRefreshRequested = false;
-	}
+    const bool rootChanged = projectRoot.empty() || m_projectAssetDatabaseRoot.lexically_normal() != projectRoot.lexically_normal();
+    if (rootChanged)
+    {
+        InvalidateObjectReferencePickerEntriesRefresh();
+        RetireCurrentProjectAssetDatabase();
+        m_projectAssetDatabaseRoot = projectRoot.lexically_normal();
+        m_projectAssetDatabaseReady = false;
+        m_projectAssetSubAssetSnapshotIndex.reset();
+        DiscardProjectAssetDatabaseRefresh();
+        m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
+        NLS::Editor::SetObjectReferencePickerEntries({});
+        NLS::Editor::AppendObjectReferencePickerAuthoringDocuments();
+        m_objectReferencePickerRefreshRequested = false;
+        NLS::Editor::ResetAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
+        NLS::Editor::ResetAssetBrowserAsyncRefresh(m_currentFolderItemsRefreshState);
+        NLS::Editor::ResetAssetBrowserAsyncRefresh(m_objectReferencePickerRefreshState);
+        m_selectedProjectItem.reset();
+        m_unfilteredCurrentFolderItems.clear();
+        m_currentFolderItems.clear();
+        m_projectDisplayItems.clear();
+        MarkProjectAssetDisplayItemsDirty();
+        m_visibleThumbnailItems.clear();
+        m_visibleThumbnailItemKeys.clear();
+        m_visibleThumbnailImagePaths.clear();
+        m_prefetchThumbnailItems.clear();
+        m_prefetchThumbnailImagePaths.clear();
+        m_visibleThumbnailItemsKnown = false;
+        m_thumbnailResultsByItemKey.clear();
+        m_thumbnailItemKeyByCacheKey.clear();
+        m_thumbnailItemKeyByPresentationKey.clear();
+        m_assetThumbnailsByCacheKey.clear();
+        m_thumbnailService.ClearQueuedRequests();
+    }
 
-	const auto refreshScheduling = NLS::Editor::PlanAssetDatabaseRefreshScheduling(
-		projectRoot.empty(),
-		refreshPlan.refreshAssetDatabase,
-		m_projectAssetDatabaseReady,
-		m_projectAssetDatabaseRefresh.has_value() &&
-			m_projectAssetDatabaseRefresh->root.lexically_normal() == projectRoot.lexically_normal());
+    const auto refreshScheduling = NLS::Editor::PlanAssetDatabaseRefreshScheduling(
+        projectRoot.empty(),
+        refreshPlan.refreshAssetDatabase,
+        m_projectAssetDatabaseReady,
+        m_projectAssetDatabaseRefresh.has_value() && m_projectAssetDatabaseRefresh->root.lexically_normal() == projectRoot.lexically_normal());
     if (refreshScheduling.queueRefreshAfterInFlight)
     {
         m_projectAssetDatabaseRefreshQueuedAfterInFlight = true;
+        if (!m_projectAssetDatabaseReady)
+            MarkProjectAssetDisplayItemsDirty();
         return;
     }
     if (refreshScheduling.startRefresh)
     {
-        m_selectedProjectItem.reset();
-        if (!refreshScheduling.retainPublishedPresentation)
-        {
-            InvalidateObjectReferencePickerEntriesRefresh();
-            NLS::Editor::SetObjectReferencePickerEntries({});
-            NLS::Editor::AppendObjectReferencePickerAuthoringDocuments();
-            m_objectReferencePickerRefreshRequested = false;
-            NLS::Editor::ResetAssetBrowserAsyncRefresh(m_objectReferencePickerRefreshState);
-            m_projectAssetSubAssetSnapshotIndex.reset();
-            m_unfilteredCurrentFolderItems.clear();
-            m_currentFolderItems.clear();
-            m_projectDisplayItems.clear();
-            MarkProjectAssetDisplayItemsDirty();
-            m_visibleThumbnailItems.clear();
-            m_prefetchThumbnailItems.clear();
-            m_prefetchThumbnailImagePaths.clear();
-            m_visibleThumbnailItemsKnown = false;
-            m_thumbnailResultsByItemKey.clear();
-            m_thumbnailItemKeyByCacheKey.clear();
-            m_thumbnailItemKeyByPresentationKey.clear();
-            m_assetThumbnailsByCacheKey.clear();
-            m_thumbnailService.ClearQueuedRequests();
-        }
         NLS::Editor::BeginAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
         try
         {
@@ -3295,8 +3282,12 @@ void AssetBrowser::RebuildProjectAssetPresentation(
             NLS::Editor::FailAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState, diagnostic);
             NLS_LOG_ERROR(diagnostic);
         }
-        if (refreshScheduling.retainPublishedPresentation)
+        if (!rootChanged && refreshScheduling.retainPublishedPresentation)
+        {
+            if (!m_projectAssetDatabaseReady)
+                MarkProjectAssetDisplayItemsDirty();
             return;
+        }
     }
 
     if (refreshPlan.rebuildCurrentFolderItems)

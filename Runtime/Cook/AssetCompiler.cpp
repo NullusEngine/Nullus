@@ -959,7 +959,7 @@ bool CookTexture(
         false);
     if (!texture.has_value())
     {
-        error = "texture could not be decoded by the cook decoders (png/jpg/tga/bmp/hdr)";
+        error = "texture data is invalid or its encoding is unsupported by this build";
         return false;
     }
     if (texture->format == NLS::Render::TextureFormat::RGBA16F)

@@ -54,6 +54,8 @@ Mesh simplification happens during import. The runtime only selects a level; see
 
 ## Texture import settings
 
+Windows builds with DirectXTex can import single 2D DDS textures in BC1 (DXT1), BC3 (DXT5) and BC5 (ATI2) UNORM formats. When dragging a model and its DDS textures into the Asset Browser, preserve the relative paths used by the model. The importer reads the highest resolution image and regenerates mips according to the texture settings. For BC5 normal maps, it reconstructs the positive Z component from X and Y. DDS arrays, volume textures and cubemaps are unsupported.
+
 Defaults for the texture import snapshot:
 
 | Field | Default | Notes |

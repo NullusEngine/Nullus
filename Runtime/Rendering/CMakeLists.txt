@@ -24,6 +24,7 @@ nls_add_runtime_target(DEBUG_RENDER_INLINING
 # declared before NLS_Render links fg::FrameGraph.
 add_subdirectory(FrameGraph)
 target_link_libraries(NLS_Render PUBLIC fg::FrameGraph)
+target_link_libraries(NLS_Render PRIVATE DirectXTex::DirectXTex)
 
 target_sources(NLS_Render PRIVATE
   Assets/MaterialAsset.cpp

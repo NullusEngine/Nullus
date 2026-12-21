@@ -8,6 +8,10 @@
 #include "Assets/ArtifactLoadTelemetry.h"
 #include "Assets/SerializedFile.h"
 
+#if NLS_HAS_DIRECTXTEX
+    #include <DirectXTex.h>
+#endif
+
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define stbi__tga_read_rgb16 nls_texture_artifact_stbi__tga_read_rgb16
@@ -886,6 +890,62 @@ std::optional<TextureArtifactData> DecodeTextureLayout(const ByteView payload, c
     return texture;
 }
 
+#if NLS_HAS_DIRECTXTEX
+std::optional<TextureArtifactData> DecodeDdsTexture(
+    const uint8_t* data,
+    const size_t size,
+    const TextureMipGeneratorSettings& settings,
+    const bool flipVertically)
+{
+    // The importer generates mips after applying the texture's size and filtering settings.
+    constexpr auto flags = DirectX::DDS_FLAGS_IGNORE_MIPS;
+    DirectX::TexMetadata metadata{};
+    if (FAILED(DirectX::GetMetadataFromDDSMemory(data, size, flags, metadata)) || metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.arraySize != 1u || metadata.IsCubemap())
+        return std::nullopt;
+
+    const auto format = DirectX::MakeLinear(metadata.format);
+    if (format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC3_UNORM && format != DXGI_FORMAT_BC5_UNORM)
+        return std::nullopt;
+
+    DirectX::ScratchImage source;
+    if (FAILED(DirectX::LoadFromDDSMemory(data, size, flags, nullptr, source)))
+        return std::nullopt;
+
+    // Preserve encoded channel values. The import settings determine the color space.
+    const auto* base = source.GetImage(0, 0, 0);
+    if (!base)
+        return std::nullopt;
+    auto blockImage = *base;
+    blockImage.format = format;
+    DirectX::ScratchImage decoded;
+    if (FAILED(DirectX::Decompress(blockImage, DXGI_FORMAT_R8G8B8A8_UNORM, decoded)))
+        return std::nullopt;
+
+    const auto* image = decoded.GetImage(0, 0, 0);
+    if (!image)
+        return std::nullopt;
+    const auto rowBytes = image->width * 4u;
+    std::vector<uint8_t> pixels(rowBytes * image->height);
+    for (size_t y = 0; y < image->height; ++y)
+    {
+        const auto srcY = flipVertically ? image->height - 1u - y : y;
+        auto* row = pixels.data() + y * rowBytes;
+        std::memcpy(row, image->pixels + srcY * image->rowPitch, rowBytes);
+        if (format == DXGI_FORMAT_BC5_UNORM && settings.intent == TextureMipIntent::Normal)
+        {
+            // Normal filtering requires XYZ, while BC5 stores only XY.
+            for (size_t offset = 0; offset < rowBytes; offset += 4u)
+            {
+                const auto nx = DecodeTextureNormalChannel(row[offset]);
+                const auto ny = DecodeTextureNormalChannel(row[offset + 1u]);
+                row[offset + 2u] = EncodeTextureNormalChannel(std::sqrt((std::max)(0.0f, 1.0f - nx * nx - ny * ny)));
+            }
+        }
+    }
+    return GenerateTextureMipChain(static_cast<uint32_t>(image->width), static_cast<uint32_t>(image->height), std::move(pixels), settings);
+}
+#endif
+
 std::optional<TextureArtifactData> DecodeTexturePayload(
     const ByteView payload,
     std::shared_ptr<void> backingStorage,
@@ -1324,6 +1384,11 @@ std::optional<TextureArtifactData> DecodeTextureArtifactFromEncodedImage(
     {
         return std::nullopt;
     }
+
+#if NLS_HAS_DIRECTXTEX
+    if (encodedDataSize >= 4u && std::memcmp(encodedData, "DDS ", 4u) == 0)
+        return DecodeDdsTexture(encodedData, encodedDataSize, settings, flipVertically);
+#endif
 
     int width = 0;
     int height = 0;

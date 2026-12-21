@@ -4889,12 +4889,12 @@ void AssetBrowser::SyncContextMenu(MenuBar& popup, const Maths::Vector2 surface,
     BuildOpenContextMenu({rect.x, rect.y}, surface);
     if (IsContextMenuOpen())
     {
+        // The menu belongs to the popup panel from here on, whether the native window was
+        // created or the docked panel draws it. Clearing the flag on a refused window made the
+        // browser rebuild the menu every frame while GenericMenu still reported itself open, so
+        // the rows never refreshed and the menu could not be dismissed.
         m_contextMenuHosted = true;
         popup.ShowContextMenu(m_contextMenuControl);
-        // The popup host may refuse its native window; MenuBar then keeps drawing the menu in
-        // its docked panel, so the browser must not treat the menu as externally hosted.
-        if (!popup.IsHostedNatively())
-            m_contextMenuHosted = false;
     }
 }
 

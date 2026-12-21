@@ -1,4 +1,3 @@
-#include "Rendering/SortingGroupCapture.h"
 #include "Rendering/RenderScene.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Rendering/Assets/DistanceFieldSourceAccess.h"
@@ -24,12 +23,9 @@
 
 #include <Debug/Logger.h>
 
-#include "Components/MeshFilter.h"
 #include "Components/MeshRenderer.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Core/ServiceLocator.h"
-#include "Components/TransformComponent.h"
-#include "GameObject.h"
 #include "Engine/Assets/ModelPrefabBuilder.h"
 #include "TaskGraph/TaskGraphSystem.h"
 #include "Rendering/EngineDrawableDescriptor.h"
@@ -1105,14 +1101,10 @@ void RenderScene::SetProxySceneIdentity(const void* const sceneIdentity)
 RenderScene::RenderScene(RenderScene&& other) noexcept
 	: m_sceneId(other.m_sceneId),
 	  m_primitives(std::move(other.m_primitives)),
-	  m_nextStableObjectIndex(other.m_nextStableObjectIndex),
-	  m_freeStableObjectIndices(std::move(other.m_freeStableObjectIndices)),
-	  m_primitiveIndexByMeshRenderer(std::move(other.m_primitiveIndexByMeshRenderer)),
 	  m_primitiveIndexByProxy(std::move(other.m_primitiveIndexByProxy)),
 	  m_parentByOwnerInstanceId(std::move(other.m_parentByOwnerInstanceId)),
 	  m_trackedMaterialInstanceIds(std::move(other.m_trackedMaterialInstanceIds)),
 	  m_pendingDeclaredTextureProxyKeys(std::move(other.m_pendingDeclaredTextureProxyKeys)),
-	  m_firstFreePrimitiveSlot(other.m_firstFreePrimitiveSlot),
 	  m_livePrimitiveCount(other.m_livePrimitiveCount),
 	  m_lastSceneFastAccessRevision(other.m_lastSceneFastAccessRevision),
 	  m_resolvedSynchronization(other.ReadResolvedSynchronizationState()),
@@ -1156,14 +1148,10 @@ RenderScene& RenderScene::operator=(RenderScene&& other) noexcept
     ClearDistanceFieldObjectCache();
 	m_sceneId = other.m_sceneId;
 	m_primitives = std::move(other.m_primitives);
-	m_nextStableObjectIndex = other.m_nextStableObjectIndex;
-	m_freeStableObjectIndices = std::move(other.m_freeStableObjectIndices);
-	m_primitiveIndexByMeshRenderer = std::move(other.m_primitiveIndexByMeshRenderer);
 	m_primitiveIndexByProxy = std::move(other.m_primitiveIndexByProxy);
 	m_parentByOwnerInstanceId = std::move(other.m_parentByOwnerInstanceId);
 	m_trackedMaterialInstanceIds = std::move(other.m_trackedMaterialInstanceIds);
 	m_pendingDeclaredTextureProxyKeys = std::move(other.m_pendingDeclaredTextureProxyKeys);
-	m_firstFreePrimitiveSlot = other.m_firstFreePrimitiveSlot;
 	m_livePrimitiveCount = other.m_livePrimitiveCount;
 	m_lastSceneFastAccessRevision = other.m_lastSceneFastAccessRevision;
 	PublishResolvedSynchronizationState(other.ReadResolvedSynchronizationState());
@@ -1206,13 +1194,9 @@ void RenderScene::ResetMovedFromState() noexcept
     ClearDistanceFieldObjectCache();
 	m_sceneId = AllocateRenderSceneId();
 	m_primitives.clear();
-	m_nextStableObjectIndex = 0u;
-	m_freeStableObjectIndices.clear();
-	m_primitiveIndexByMeshRenderer.clear();
 	m_primitiveIndexByProxy.clear();
 	m_parentByOwnerInstanceId.clear();
 	m_pendingDeclaredTextureProxyKeys.clear();
-	m_firstFreePrimitiveSlot.reset();
 	m_livePrimitiveCount = 0u;
 	m_lastSceneFastAccessRevision = 0u;
 	m_lastMeshMutationEpoch = 0u;
@@ -1299,14 +1283,11 @@ bool RenderScene::PrimitiveInputStamp::operator==(const PrimitiveInputStamp& oth
 {
 	return proxyHandle == other.proxyHandle &&
 		ownerInstanceId == other.ownerInstanceId &&
-		owner == other.owner &&
-		meshFilter == other.meshFilter &&
 		mesh == other.mesh &&
 		AreSameMatrix(worldMatrix, other.worldMatrix) &&
 		layer == other.layer &&
 			ownerRenderRevision == other.ownerRenderRevision &&
 			transformRenderRevision == other.transformRenderRevision &&
-			meshFilterRenderRevision == other.meshFilterRenderRevision &&
 			meshRendererRenderRevision == other.meshRendererRenderRevision &&
 			meshContentRevision == other.meshContentRevision &&
 			meshLODRevisionDigest == other.meshLODRevisionDigest &&
@@ -1865,41 +1846,11 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		observedChangeSerial != baseStoreChangeSerial;
 	RenderSceneDeclaredTextureLookupCache declaredTextureCache;
 
-	const auto unlinkFreePrimitiveSlot = [this](const size_t primitiveIndex)
-	{
-		if (primitiveIndex >= m_primitives.size())
-			return;
-		if (m_firstFreePrimitiveSlot.has_value() && *m_firstFreePrimitiveSlot == primitiveIndex)
-		{
-			m_firstFreePrimitiveSlot = m_primitives[primitiveIndex].nextFreePrimitiveSlot;
-			m_primitives[primitiveIndex].nextFreePrimitiveSlot.reset();
-			return;
-		}
-
-		auto current = m_firstFreePrimitiveSlot;
-		for (size_t visited = 0u; current.has_value() && visited < m_primitives.size(); ++visited)
-		{
-			auto& slot = m_primitives[*current];
-			if (slot.nextFreePrimitiveSlot.has_value() &&
-				*slot.nextFreePrimitiveSlot == primitiveIndex)
-			{
-				slot.nextFreePrimitiveSlot = m_primitives[primitiveIndex].nextFreePrimitiveSlot;
-				m_primitives[primitiveIndex].nextFreePrimitiveSlot.reset();
-				return;
-			}
-			current = slot.nextFreePrimitiveSlot;
-		}
-	};
-
-	const auto synchronizeProxy = [this,
-		&options,
-		&stats,
-		&declaredTextureCache,
-		&unlinkFreePrimitiveSlot](
-			const SceneProxyHandle proxyHandle,
-			const SceneProxyPayload& payload,
-			const SceneProxyTransformState& transform)
-	{
+    const auto synchronizeProxy = [this, &options, &stats, &declaredTextureCache](
+                                      const SceneProxyHandle proxyHandle,
+                                      const SceneProxyPayload& payload,
+                                      const SceneProxyTransformState& transform)
+    {
 		if (payload.kind != SceneProxyKind::Primitive)
 			return;
 
@@ -1918,14 +1869,8 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		const bool newlyAdded = !primitive.occupied || primitive.tombstoned;
 		if (newlyAdded)
 		{
-			unlinkFreePrimitiveSlot(primitiveIndex);
-			const auto freeStableIndex = std::find(
-				m_freeStableObjectIndices.begin(),
-				m_freeStableObjectIndices.end(),
-				proxyHandle.index);
-			if (freeStableIndex != m_freeStableObjectIndices.end())
-				m_freeStableObjectIndices.erase(freeStableIndex);
-
+            if (primitive.tombstoned)
+                ++stats.primitiveSlotReuseCount;
             // Proxy generations are local to the source scene. This slot survives scene switches.
             const auto generation = IncrementPrimitiveGeneration(primitive.handle.generation);
             primitive = {};
@@ -1962,10 +1907,6 @@ bool RenderScene::SynchronizeProxyPrimitives(
         primitive.sortingGroups=payload.sortingGroups;
 		primitive.hlodScopeMetadata = payload.hlodScopeMetadata;
 		primitive.mesh = payload.resources.mesh;
-		primitive.meshRendererInstanceId = NLS::InstanceID_None;
-		primitive.owner = nullptr;
-		primitive.meshRenderer = nullptr;
-		primitive.meshFilter = nullptr;
 		primitive.worldMatrix = transform.worldMatrix;
 		primitive.worldPosition = transform.worldPosition;
 		primitive.userMatrix = payload.userMatrix;
@@ -2086,15 +2027,16 @@ bool RenderScene::SynchronizeProxyPrimitives(
 			!AreSameMatrix(previousWorldMatrix, primitive.worldMatrix) ||
 			!AreSameMatrix(previousUserMatrix, primitive.userMatrix);
 		const bool changed = newlyAdded || previousStamp != stamp || boundsChanged;
-		if (changed)
-			MarkPrimitiveDirtyForSnapshot(primitive);
+        // Both the full snapshot and the filtered change set visit each live proxy once.
+        if (changed)
+            m_lastDirtySyncHandles.push_back(primitive.handle);
 		if (boundsChanged)
 			++stats.boundsDirtyPrimitiveCount;
 		primitive.lastInputStamp = stamp;
         primitive.materialSnapshot = payload.resources.materialSnapshot;
-	};
+    };
 
-	if (fullResync)
+    if (fullResync)
 	{
 		++stats.syncFullSweepCount;
 		m_parentByOwnerInstanceId.clear();
@@ -3467,109 +3409,6 @@ bool RenderScene::IsPrimitiveHandleLive(const ScenePrimitiveHandle handle) const
 		primitive.handle == handle;
 }
 
-RenderScene::RenderPrimitive& RenderScene::AllocatePrimitiveSlot(
-	MeshRenderer& meshRenderer,
-	RenderSceneSyncStats& stats)
-{
-	const auto allocateStableObjectIndex = [this]()
-	{
-		if (!m_freeStableObjectIndices.empty())
-		{
-			const auto stableObjectIndex = m_freeStableObjectIndices.back();
-			m_freeStableObjectIndices.pop_back();
-			return stableObjectIndex;
-		}
-		if (m_nextStableObjectIndex < NLS::Render::GetMaxObjectDataCount())
-			return m_nextStableObjectIndex++;
-		return NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex;
-	};
-	if (m_firstFreePrimitiveSlot.has_value())
-	{
-		const auto primitiveIndex = m_firstFreePrimitiveSlot.value();
-		auto& primitive = m_primitives[primitiveIndex];
-		m_firstFreePrimitiveSlot = primitive.nextFreePrimitiveSlot;
-		const auto generation = IncrementPrimitiveGeneration(primitive.handle.generation);
-		primitive = {};
-		primitive.stableObjectIndex = allocateStableObjectIndex();
-		primitive.handle = {
-			m_sceneId,
-			static_cast<uint32_t>(primitiveIndex),
-			generation
-		};
-		primitive.meshRenderer = &meshRenderer;
-		primitive.meshRendererInstanceId = meshRenderer.GetInstanceID();
-		primitive.frustumBehaviour = meshRenderer.GetFrustumBehaviour();
-		primitive.occupied = true;
-		primitive.tombstoned = false;
-		++m_livePrimitiveCount;
-		++stats.primitiveSlotReuseCount;
-		MarkCommandOffsetTableDirty();
-		return primitive;
-	}
-
-	const auto primitiveIndex = m_primitives.size();
-	RenderPrimitive primitive;
-	primitive.stableObjectIndex = allocateStableObjectIndex();
-	primitive.handle = {
-		m_sceneId,
-		static_cast<uint32_t>(primitiveIndex),
-		1u
-	};
-	primitive.meshRenderer = &meshRenderer;
-	primitive.meshRendererInstanceId = meshRenderer.GetInstanceID();
-	primitive.frustumBehaviour = meshRenderer.GetFrustumBehaviour();
-	primitive.occupied = true;
-	primitive.tombstoned = false;
-	m_primitives.push_back(std::move(primitive));
-	++m_livePrimitiveCount;
-	MarkCommandOffsetTableDirty();
-	return m_primitives.back();
-}
-
-RenderScene::RenderPrimitive& RenderScene::FindOrCreatePrimitive(
-	MeshRenderer& meshRenderer,
-	RenderSceneSyncStats& stats)
-{
-	const auto found = m_primitiveIndexByMeshRenderer.find(&meshRenderer);
-	if (found != m_primitiveIndexByMeshRenderer.end())
-	{
-		const auto primitiveIndex = found->second;
-		if (primitiveIndex < m_primitives.size())
-		{
-			auto& primitive = m_primitives[primitiveIndex];
-			if (primitive.occupied &&
-				!primitive.tombstoned &&
-				primitive.meshRenderer == &meshRenderer &&
-				primitive.meshRendererInstanceId == meshRenderer.GetInstanceID())
-			{
-				++stats.reusedPrimitiveCount;
-				return primitive;
-			}
-			if (primitive.occupied &&
-				!primitive.tombstoned &&
-				primitive.meshRenderer == &meshRenderer)
-			{
-				TombstonePrimitive(primitiveIndex, stats);
-				m_primitiveIndexByMeshRenderer.erase(&meshRenderer);
-			}
-			else
-			{
-				m_primitiveIndexByMeshRenderer.erase(found);
-			}
-		}
-		else
-		{
-			m_primitiveIndexByMeshRenderer.erase(found);
-		}
-	}
-
-	auto& primitive = AllocatePrimitiveSlot(meshRenderer, stats);
-	m_primitiveIndexByMeshRenderer[&meshRenderer] = primitive.handle.index;
-	m_lastDirtySyncHandles.push_back(primitive.handle);
-	++stats.addedPrimitiveCount;
-	return primitive;
-}
-
 void RenderScene::TombstonePrimitive(const size_t primitiveIndex, RenderSceneSyncStats& stats)
 {
 	if (primitiveIndex >= m_primitives.size())
@@ -3579,12 +3418,6 @@ void RenderScene::TombstonePrimitive(const size_t primitiveIndex, RenderSceneSyn
 	if (!primitive.occupied || primitive.tombstoned)
 		return;
 
-	if (primitive.meshRenderer != nullptr)
-	{
-		const auto found = m_primitiveIndexByMeshRenderer.find(primitive.meshRenderer);
-		if (found != m_primitiveIndexByMeshRenderer.end() && found->second == primitiveIndex)
-			m_primitiveIndexByMeshRenderer.erase(found);
-	}
 	if (primitive.proxyHandle.IsValid())
 	{
 		const uint64_t proxyKey = MakeSceneProxyKey(primitive.proxyHandle);
@@ -3619,334 +3452,16 @@ void RenderScene::TombstonePrimitive(const size_t primitiveIndex, RenderSceneSyn
     primitive.distanceFieldNode.clear();
     primitive.sortingGroups.reset();
 	primitive.hlodScopeMetadata.clear();
-	primitive.meshRenderer = nullptr;
-	primitive.meshRendererInstanceId = NLS::InstanceID_None;
-	primitive.owner = nullptr;
 	primitive.mesh = nullptr;
     primitive.materialSnapshot.reset();
     primitive.lastInputStamp = {};
     if (!primitive.cachedCommands.empty())
 		MarkCommandOffsetTableDirty();
 	primitive.cachedCommands.clear();
-	if (primitive.stableObjectIndex != NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex)
-		m_freeStableObjectIndices.push_back(primitive.stableObjectIndex);
 	primitive.occupied = false;
 	primitive.tombstoned = true;
-	primitive.nextFreePrimitiveSlot = m_firstFreePrimitiveSlot;
-	m_firstFreePrimitiveSlot = primitiveIndex;
 	--m_livePrimitiveCount;
 	++stats.removedPrimitiveCount;
-}
-
-void RenderScene::MarkPrimitiveDirtyForSnapshot(const RenderPrimitive& primitive)
-{
-	if (!primitive.occupied || primitive.tombstoned)
-		return;
-	if (std::find(m_lastDirtySyncHandles.begin(), m_lastDirtySyncHandles.end(), primitive.handle) ==
-		m_lastDirtySyncHandles.end())
-	{
-		m_lastDirtySyncHandles.push_back(primitive.handle);
-	}
-}
-
-void RenderScene::SynchronizePrimitive(
-	RenderPrimitive& primitive,
-	const RenderSceneSyncOptions& options,
-	RenderSceneSyncStats& stats,
-	RenderSceneDeclaredTextureLookupCache& declaredTextureCache)
-{
-	if (!primitive.occupied || primitive.tombstoned)
-		return;
-	++stats.syncTouchedPrimitiveCount;
-
-	auto* meshRenderer = primitive.meshRenderer;
-	if (meshRenderer == nullptr)
-		return;
-
-	const auto previousCommandCount = primitive.cachedCommands.size();
-	const auto* previousOwner = primitive.owner;
-	const auto* previousMesh = primitive.mesh;
-	const auto previousBounds = primitive.modelBoundingSphere;
-	const auto previousModelBounds = primitive.modelBounds;
-    const auto previousDisplacement=primitive.maximumWorldDisplacement;
-	const auto previousWorldMatrix = primitive.worldMatrix;
-	const auto previousUserMatrix = primitive.userMatrix;
-	const auto previousFrustumBehaviour = primitive.frustumBehaviour;
-	const auto previousVisibilitySettings = primitive.visibilitySettings;
-	const bool previousOwnerAlive = primitive.ownerAlive;
-	const bool previousOwnerActive = primitive.ownerActive;
-	primitive.owner = meshRenderer->gameobject();
-	primitive.ownerAlive = primitive.owner != nullptr && primitive.owner->IsAlive();
-	primitive.ownerActive = primitive.owner != nullptr && primitive.owner->IsActive();
-        primitive.sortingGroups=primitive.owner?SortingGroupCaptureContext{}.Capture(*primitive.owner):nullptr;
-	if (auto* transform = primitive.owner != nullptr ? primitive.owner->GetTransform() : nullptr)
-	{
-		primitive.worldMatrix = transform->GetWorldMatrix();
-		primitive.worldPosition = transform->GetWorldPosition();
-	}
-	else
-	{
-		primitive.worldMatrix = Maths::Matrix4::Identity;
-		primitive.worldPosition = {};
-	}
-	primitive.userMatrix = meshRenderer->GetUserMatrix();
-    primitive.affectDistanceField = meshRenderer->GetAffectDistanceField();
-    primitive.distanceFieldMostlyStatic = meshRenderer->GetDistanceFieldMostlyStatic();
-	auto* meshFilter = primitive.owner != nullptr
-		? primitive.owner->GetComponent<MeshFilter>()
-		: nullptr;
-	primitive.meshFilter = meshFilter;
-	auto* resolvedMesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
-	primitive.mesh = resolvedMesh;
-	primitive.frustumBehaviour = meshRenderer->GetFrustumBehaviour();
-	primitive.transientRenderingSuppressed = meshRenderer->IsTransientRenderingSuppressed();
-	const auto layer = primitive.owner != nullptr ? primitive.owner->GetLayer() : 0;
-	primitive.visibilitySettings.layer = static_cast<uint32_t>(std::clamp(layer, 0, 31));
-	primitive.visibilitySettings.distanceCullingEnabled = false;
-	primitive.visibilitySettings.minDrawDistance = 0.0f;
-	primitive.visibilitySettings.maxDrawDistance = 0.0f;
-
-	if (primitive.mesh == nullptr)
-	{
-		const bool becameMissing = previousMesh != nullptr || !primitive.cachedCommands.empty();
-		if (!primitive.cachedCommands.empty())
-			MarkCommandOffsetTableDirty();
-		primitive.cachedCommands.clear();
-		if (becameMissing ||
-			previousOwner != primitive.owner ||
-			previousOwnerAlive != primitive.ownerAlive ||
-			previousOwnerActive != primitive.ownerActive ||
-			previousVisibilitySettings.layer != primitive.visibilitySettings.layer ||
-			!AreSameMatrix(previousWorldMatrix, primitive.worldMatrix))
-		{
-			MarkPrimitiveDirtyForSnapshot(primitive);
-		}
-		return;
-	}
-
-	primitive.modelBoundingSphere =
-		primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::CULL_CUSTOM
-			? meshRenderer->GetCustomBoundingSphere()
-			: primitive.mesh->GetBoundingSphere();
-	primitive.modelBounds = primitive.mesh->GetBounds();
-	if (!AreSameBounds(previousBounds, primitive.modelBoundingSphere) ||
-		!AreSameBounds(previousModelBounds, primitive.modelBounds) ||
-		previousFrustumBehaviour != primitive.frustumBehaviour ||
-		previousOwnerAlive != primitive.ownerAlive ||
-		previousOwnerActive != primitive.ownerActive ||
-		!AreSameMatrix(previousWorldMatrix, primitive.worldMatrix))
-	{
-		++stats.boundsDirtyPrimitiveCount;
-	}
-
-	if (previousCommandCount != 1u)
-		MarkCommandOffsetTableDirty();
-	primitive.cachedCommands.resize(1u);
-	auto* material = ResolveMaterialForMesh(primitive, *primitive.mesh, options, stats, declaredTextureCache);
-    primitive.maximumWorldDisplacement=MaterialWorldDisplacement(material);
-    if(previousDisplacement!=primitive.maximumWorldDisplacement)++stats.boundsDirtyPrimitiveCount;
-	if (material == nullptr || !material->IsValid())
-	{
-		const bool wasValid = primitive.cachedCommands[0].valid;
-		primitive.cachedCommands[0].valid = false;
-		if (wasValid ||
-			previousOwner != primitive.owner ||
-			previousMesh != primitive.mesh ||
-			previousFrustumBehaviour != primitive.frustumBehaviour ||
-			previousOwnerAlive != primitive.ownerAlive ||
-			previousOwnerActive != primitive.ownerActive ||
-			previousVisibilitySettings.layer != primitive.visibilitySettings.layer ||
-			!AreSameBounds(previousBounds, primitive.modelBoundingSphere) ||
-			!AreSameBounds(previousModelBounds, primitive.modelBounds) ||
-			!AreSameMatrix(previousWorldMatrix, primitive.worldMatrix))
-		{
-			MarkPrimitiveDirtyForSnapshot(primitive);
-		}
-		return;
-	}
-
-	auto stamp = BuildCommandInputStamp(primitive, *primitive.mesh, *material);
-	auto& slot = primitive.cachedCommands[0];
-	const bool commandInputChanged = !slot.valid || slot.stamp != stamp;
-	if (!slot.valid || slot.stamp != stamp)
-		RebuildCachedCommand(slot, stamp, stats);
-	if (previousOwner != primitive.owner ||
-		previousMesh != primitive.mesh ||
-		previousFrustumBehaviour != primitive.frustumBehaviour ||
-		previousOwnerAlive != primitive.ownerAlive ||
-		previousOwnerActive != primitive.ownerActive ||
-		previousVisibilitySettings.layer != primitive.visibilitySettings.layer ||
-		previousVisibilitySettings.distanceCullingEnabled != primitive.visibilitySettings.distanceCullingEnabled ||
-		previousVisibilitySettings.minDrawDistance != primitive.visibilitySettings.minDrawDistance ||
-		previousVisibilitySettings.maxDrawDistance != primitive.visibilitySettings.maxDrawDistance ||
-		!AreSameBounds(previousBounds, primitive.modelBoundingSphere) ||
-		!AreSameBounds(previousModelBounds, primitive.modelBounds) || previousDisplacement!=primitive.maximumWorldDisplacement ||
-		!AreSameMatrix(previousWorldMatrix, primitive.worldMatrix) ||
-		!AreSameMatrix(previousUserMatrix, primitive.userMatrix) ||
-		commandInputChanged)
-	{
-		MarkPrimitiveDirtyForSnapshot(primitive);
-	}
-}
-
-RenderScene::PrimitiveInputStamp RenderScene::BuildPrimitiveInputStamp(
-	MeshRenderer& meshRenderer,
-	const RenderPrimitive& primitive,
-	const RenderSceneSyncOptions& options,
-	RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const
-{
-	PrimitiveInputStamp stamp;
-	stamp.owner = meshRenderer.gameobject();
-	stamp.ownerAlive = stamp.owner != nullptr && stamp.owner->IsAlive();
-	stamp.ownerActive = stamp.owner != nullptr && stamp.owner->IsActive();
-	const auto layer = stamp.owner != nullptr ? stamp.owner->GetLayer() : 0;
-	stamp.layer = static_cast<uint32_t>(std::clamp(layer, 0, 31));
-	stamp.ownerRenderRevision = stamp.owner != nullptr ? stamp.owner->GetRenderStateRevision() : 0u;
-	if (auto* transform = stamp.owner != nullptr ? stamp.owner->GetTransform() : nullptr)
-	{
-		stamp.transformRenderRevision = transform->GetRenderRevision();
-		stamp.worldMatrix = transform->GetWorldMatrix();
-	}
-	stamp.meshFilter = stamp.owner != nullptr ? stamp.owner->GetComponent<MeshFilter>() : nullptr;
-	stamp.meshFilterRenderRevision = stamp.meshFilter != nullptr ? stamp.meshFilter->GetRenderRevision() : 0u;
-	stamp.meshRendererRenderRevision = meshRenderer.GetRenderRevision();
-		stamp.mesh = stamp.meshFilter != nullptr ? stamp.meshFilter->ResolveMesh() : primitive.mesh;
-		stamp.meshContentRevision = stamp.mesh != nullptr ? stamp.mesh->GetContentRevision() : 0u;
-		stamp.meshLODRevisionDigest = stamp.mesh != nullptr
-			? GetMeshLODRevisionDigestForSynchronization(*stamp.mesh)
-			: 0u;
-		stamp.requireExplicitMaterialTextures = options.requireExplicitMaterialTextures;
-		stamp.allowDefaultMaterialForUnresolvedExplicitMaterials =
-			options.allowDefaultMaterialForUnresolvedExplicitMaterials;
-
-	NLS::Render::Material* material = nullptr;
-	if (options.overrideMaterial != nullptr && options.overrideMaterial->IsValid())
-	{
-		material = options.overrideMaterial;
-	}
-		else if (stamp.mesh != nullptr)
-		{
-			material = meshRenderer.ResolveMaterialAtIndex(stamp.mesh->GetMaterialIndex());
-		}
-	if (material == nullptr && options.defaultMaterial != nullptr && options.defaultMaterial->IsValid())
-		material = options.defaultMaterial;
-
-	if (material != nullptr)
-	{
-		stamp.material = material;
-		stamp.materialInstanceId = material->GetInstanceId();
-		stamp.materialParameterRevision = material->GetParameterRevision();
-		stamp.materialRenderStateRevision = material->GetRenderStateRevision();
-			if (!material->GetTextureResourcePaths().empty())
-				stamp.explicitMaterialTexturesResolved =
-					HasResolvedDeclaredMaterialTexturesCached(*material, declaredTextureCache);
-		}
-
-	return stamp;
-}
-
-bool RenderScene::CanReuseSynchronizedPrimitive(
-	const RenderPrimitive& primitive,
-	const PrimitiveInputStamp& stamp,
-	RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const
-{
-	if (!primitive.occupied || primitive.tombstoned)
-		return false;
-	if (primitive.owner == nullptr ||
-		primitive.meshRenderer == nullptr ||
-		primitive.mesh == nullptr ||
-		primitive.cachedCommands.empty())
-	{
-		return false;
-	}
-	for (const auto& slot : primitive.cachedCommands)
-	{
-		if (!slot.valid ||
-			slot.stamp.mesh != stamp.mesh ||
-			slot.stamp.material == nullptr ||
-			slot.stamp.material != slot.command.material ||
-			slot.stamp.materialInstanceId != stamp.materialInstanceId ||
-			slot.stamp.materialParameterRevision != stamp.materialParameterRevision ||
-			slot.stamp.materialRenderStateRevision != stamp.materialRenderStateRevision)
-		{
-			return false;
-		}
-	}
-	for (const auto& slot : primitive.cachedCommands)
-	{
-		auto* material = slot.stamp.material;
-		if (material != nullptr &&
-			!material->GetTextureResourcePaths().empty() &&
-			!HasResolvedDeclaredMaterialTexturesCached(*material, declaredTextureCache))
-		{
-			return false;
-		}
-	}
-	if (stamp.requireExplicitMaterialTextures || !stamp.explicitMaterialTexturesResolved)
-		return stamp.explicitMaterialTexturesResolved && primitive.lastInputStamp == stamp;
-	return primitive.lastInputStamp == stamp;
-}
-
-void RenderScene::RemoveMissingPrimitives(
-	const std::unordered_map<MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
-	RenderSceneSyncStats& stats)
-{
-	++stats.syncFullSweepCount;
-	for (size_t primitiveIndex = 0u; primitiveIndex < m_primitives.size(); ++primitiveIndex)
-	{
-		++stats.syncSweepTouchedSlotCount;
-		const auto& primitive = m_primitives[primitiveIndex];
-		if (!primitive.occupied || primitive.tombstoned)
-			continue;
-		if (primitive.meshRenderer == nullptr)
-		{
-			TombstonePrimitive(primitiveIndex, stats);
-			continue;
-		}
-
-		const auto live = liveMeshRenderers.find(primitive.meshRenderer);
-		if (live == liveMeshRenderers.end() || live->second != primitive.meshRendererInstanceId)
-			TombstonePrimitive(primitiveIndex, stats);
-	}
-}
-
-NLS::Render::Material* RenderScene::ResolveMaterialForMesh(
-	RenderPrimitive& primitive,
-	NLS::Render::Mesh& mesh,
-	const RenderSceneSyncOptions& options,
-	RenderSceneSyncStats& stats,
-	RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const
-{
-	if (options.overrideMaterial != nullptr && options.overrideMaterial->IsValid())
-		return options.overrideMaterial;
-
-	if (primitive.meshRenderer != nullptr)
-	{
-		const auto materialPaths = primitive.meshRenderer->GetMaterialPaths();
-		const bool hasExplicitMaterialPath = mesh.GetMaterialIndex() < materialPaths.size() &&
-			!materialPaths[mesh.GetMaterialIndex()].empty();
-
-		if (auto* material = primitive.meshRenderer->ResolveMaterialAtIndex(mesh.GetMaterialIndex());
-			material != nullptr && material->IsValid())
-		{
-			if (hasExplicitMaterialPath)
-				TryBindDeclaredMaterialTexturesFromCache(*material, declaredTextureCache, stats);
-			if (options.requireExplicitMaterialTextures &&
-				hasExplicitMaterialPath &&
-				!HasResolvedDeclaredMaterialTexturesCached(*material, declaredTextureCache))
-			{
-				return nullptr;
-			}
-			return material;
-		}
-
-			if (hasExplicitMaterialPath && !options.allowDefaultMaterialForUnresolvedExplicitMaterials)
-				return nullptr;
-		}
-
-	return options.defaultMaterial != nullptr && options.defaultMaterial->IsValid()
-		? options.defaultMaterial
-		: nullptr;
 }
 
 RenderScene::CachedCommandInputStamp RenderScene::BuildCommandInputStamp(

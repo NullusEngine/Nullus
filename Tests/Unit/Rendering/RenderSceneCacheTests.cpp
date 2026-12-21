@@ -2008,6 +2008,37 @@ TEST(RenderSceneCacheTests, GatherVisibleCommandsAssignsStablePerFrameObjectIndi
     }
 }
 
+TEST(RenderSceneCacheTests, RecapturingSceneReusesProxySlotsWithNewGenerations)
+{
+    QueueSortFixture fixture;
+    fixture.AddObject("First", *fixture.sharedMesh, fixture.opaqueMaterialA, 4.0f);
+    fixture.AddObject("Second", *fixture.otherMesh, fixture.opaqueMaterialB, 8.0f);
+    NLS::Engine::Scene empty;
+    NLS::Engine::RenderScene scene;
+    NLS::Engine::RenderSceneSyncOptions options;
+
+    const auto initial = NLS::Tests::SynchronizeSceneForTest(scene, fixture.scene, options);
+    EXPECT_EQ(initial.primitiveSlotReuseCount, 0u);
+    const auto previous = scene.GetLastDirtyPrimitiveHandles();
+    ASSERT_EQ(previous.size(), 2u);
+    EXPECT_EQ(NLS::Tests::SynchronizeSceneForTest(scene, empty, options).removedPrimitiveCount, 2u);
+
+    const auto restored = NLS::Tests::SynchronizeSceneForTest(scene, fixture.scene, options);
+    EXPECT_EQ(restored.primitiveSlotReuseCount, 2u);
+    const auto& current = scene.GetLastDirtyPrimitiveHandles();
+    ASSERT_EQ(current.size(), 2u);
+    for (const auto& old : previous)
+    {
+        EXPECT_FALSE(scene.IsPrimitiveHandleLiveForTesting(old));
+        const auto slot = std::find_if(current.begin(), current.end(), [&](const auto& handle)
+                                       { return handle.index == old.index; });
+        ASSERT_NE(slot, current.end());
+        EXPECT_NE(slot->generation, old.generation);
+        EXPECT_TRUE(scene.IsPrimitiveHandleLiveForTesting(*slot));
+    }
+    EXPECT_EQ(scene.GatherVisibleCommands({}).opaques.size(), 2u);
+}
+
 TEST(RenderSceneCacheTests, RemovedMeshRendererRemovesPersistentPrimitive)
 {
     RenderableFixture fixture;

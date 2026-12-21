@@ -31,17 +31,6 @@
 
 namespace NLS::Engine
 {
-	class GameObject;
-}
-
-namespace NLS::Engine
-{
-	class MeshFilter;
-	class MeshRenderer;
-}
-
-namespace NLS::Engine
-{
 	class Scene;
 }
 
@@ -61,7 +50,6 @@ namespace NLS::Engine
 	struct LargeSceneSettings;
 	struct HLODClusterRecord;
 	struct LODGroupRecord;
-	struct RenderSceneDeclaredTextureLookupCache;
 	struct RepresentationResidencySnapshot;
 	struct SceneCullReasonDebugSnapshot;
 	struct SceneOcclusionState;
@@ -560,14 +548,11 @@ namespace NLS::Engine
 		{
 				SceneProxyHandle proxyHandle;
 				NLS::InstanceID ownerInstanceId = NLS::InstanceID_None;
-				Engine::GameObject* owner = nullptr;
-				MeshFilter* meshFilter = nullptr;
 				NLS::Render::Mesh* mesh = nullptr;
 				Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 				uint32_t layer = 0u;
 				uint64_t ownerRenderRevision = 0u;
 				uint64_t transformRenderRevision = 0u;
-				uint64_t meshFilterRenderRevision = 0u;
 				uint64_t meshRendererRenderRevision = 0u;
 				uint64_t meshContentRevision = 0u;
 				uint64_t meshLODRevisionDigest = 0u;
@@ -661,10 +646,6 @@ namespace NLS::Engine
 			std::string sourceObjectKey;
                 Render::SpriteSortingScopesPtr sortingGroups;
 			std::string hlodScopeMetadata;
-			MeshRenderer* meshRenderer = nullptr;
-			NLS::InstanceID meshRendererInstanceId = NLS::InstanceID_None;
-			Engine::GameObject* owner = nullptr;
-			MeshFilter* meshFilter = nullptr;
 			NLS::Render::Mesh* mesh = nullptr;
 			PrimitiveInputStamp lastInputStamp;
             std::shared_ptr<NLS::Render::Material> materialSnapshot;
@@ -691,51 +672,20 @@ namespace NLS::Engine
 			bool ownerActive = false;
 			bool occupied = false;
 			bool tombstoned = false;
-			std::optional<size_t> nextFreePrimitiveSlot;
 		};
 
-		RenderPrimitive& AllocatePrimitiveSlot(
-			MeshRenderer& meshRenderer,
-			RenderSceneSyncStats& stats);
-		RenderPrimitive& FindOrCreatePrimitive(
-			MeshRenderer& meshRenderer,
-			RenderSceneSyncStats& stats);
 		void TombstonePrimitive(size_t primitiveIndex, RenderSceneSyncStats& stats);
-		void SynchronizePrimitive(
-			RenderPrimitive& primitive,
-			const RenderSceneSyncOptions& options,
-			RenderSceneSyncStats& stats,
-			RenderSceneDeclaredTextureLookupCache& declaredTextureCache);
-		[[nodiscard]] PrimitiveInputStamp BuildPrimitiveInputStamp(
-			MeshRenderer& meshRenderer,
-			const RenderPrimitive& primitive,
-			const RenderSceneSyncOptions& options,
-			RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const;
-		[[nodiscard]] bool CanReuseSynchronizedPrimitive(
-			const RenderPrimitive& primitive,
-			const PrimitiveInputStamp& stamp,
-			RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const;
 		[[nodiscard]] bool IntrinsicLODGroupRecordMatches(
 			const LODGroupRecord& record,
 			const RenderPrimitive& primitive,
 			const NLS::Render::Mesh& mesh,
 			float hysteresis) const;
-		void MarkPrimitiveDirtyForSnapshot(const RenderPrimitive& primitive);
-		void RemoveMissingPrimitives(
-			const std::unordered_map<MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
-			RenderSceneSyncStats& stats);
 			bool SynchronizeProxyPrimitives(
 				const RenderSceneSyncOptions& options,
 				RenderSceneSyncStats& stats,
 				bool forceFullResync,
 				uint64_t baseStoreChangeSerial,
 				uint64_t& outObservedStoreChangeSerial);
-		NLS::Render::Material* ResolveMaterialForMesh(
-			RenderPrimitive& primitive,
-			NLS::Render::Mesh& mesh,
-			const RenderSceneSyncOptions& options,
-			RenderSceneSyncStats& stats,
-			RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const;
 		CachedCommandInputStamp BuildCommandInputStamp(
 			const RenderPrimitive& primitive,
 			NLS::Render::Mesh& mesh,
@@ -827,14 +777,10 @@ namespace NLS::Engine
 
 		uint64_t m_sceneId = 0u;
 		std::vector<RenderPrimitive> m_primitives;
-		uint32_t m_nextStableObjectIndex = 0u;
-		std::vector<uint32_t> m_freeStableObjectIndices;
-			std::unordered_map<MeshRenderer*, size_t> m_primitiveIndexByMeshRenderer;
 			std::unordered_map<uint64_t, size_t> m_primitiveIndexByProxy;
 			std::unordered_map<NLS::InstanceID, NLS::InstanceID> m_parentByOwnerInstanceId;
 			std::unordered_set<uint64_t> m_trackedMaterialInstanceIds;
 			std::unordered_set<uint64_t> m_pendingDeclaredTextureProxyKeys;
-		std::optional<size_t> m_firstFreePrimitiveSlot;
 		size_t m_livePrimitiveCount = 0u;
 		uint64_t m_lastSceneFastAccessRevision = 0u;
 		uint64_t m_lastMeshMutationEpoch = 0u;

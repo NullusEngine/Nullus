@@ -213,6 +213,10 @@ Launcher 和 Editor 的窗口控件通过 `UIWindowInput` 接收指针、键盘�
 
 列表、树和表格滚动时保留上下边缘露出一部分的行。嵌套视图优先滚动内层，到达边界后外层可继续滚动。虚拟化面板可通过 `BindVerticalScroll` 绑定面板持有的滚动位置，并通过 `UIVisibleRows::Calculate` 获取可见行范围和包含预加载行的构建范围。两个范围都不包含结束索引。
 
+使用 `UIInputRouter` 向控件树分发输入。按采样处理手势时，`PointerRouter` 返回实际按下和松开的目标。把 `PointerRouter::GetFocusManager()` 传给 `KeyboardRouter`，即可将按键和提交的文字发送到同一焦点控件。目标监听器可调用 `PreventDefault()`，在修改编辑缓冲区前拒绝本次输入。
+
+用 `FocusManager::SetFocus` 设置焦点，用 `FocusNext` 和 `FocusPrevious` 按 Tab 顺序移动。重建控件树后调用 `PointerRouter::SetRoot`，独立管理键盘焦点时调用 `FocusManager::Validate`。同类型控件按稳定标识匹配，没有标识时按非空名称匹配。只有唯一匹配的控件能继承焦点。
+
 `UITextInput` 按焦点窗口分发预编辑、取消和上屏事件，顺序与按键和指针事件一致。搜索等业务逻辑监听 `ValueChanged`，只在文本值实际改变时响应。平台的 `GetCommittedText()` 不包含拼音预览。
 
 Launcher 和 Editor 在面板绘制后调用 `UIImeBridge::Sync`。它读取当前窗口中焦点文本框的光标，计入面板偏移和 DPI 缩放，再通过 `SetTextInputRect` 登记光标左上角的屏幕像素坐标和行高。在 Windows 上，候选窗随光标定位，停靠面板和浮动窗口使用各自的客户区。光标闪烁时定位保持稳定，焦点离开输入框后清除定位。

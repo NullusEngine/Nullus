@@ -1,29 +1,3 @@
-// T1: UI Router Parity Spike.
-//
-// The plan's finding was that two routers exist: `NLS::UI::Core` (PointerRouter + FocusManager +
-// NLS::UI::KeyboardRouter) and `NLS::UI::UIInputRouter`. Before either can be retired, the claim
-// "UICore can do what UIInputRouter does for the runtime" has to be demonstrated rather than
-// asserted from the fact that both classes have similarly named members.
-//
-// This file does not migrate anything. It drives BOTH routers through the same scenarios and
-// records, per capability, whether the answers agree. A disagreement is reported as a named
-// failure with the concrete divergence, which is what lets the decision in the joint contract
-// (D-J1: merge / coexist-with-differentiation) be made on evidence.
-//
-// Capabilities under test, from the contract's table:
-//   P1 persistent tree, focus survives frames where the tree is NOT rebuilt
-//   P2 tree rebuild invalidates stale focus instead of dereferencing it
-//   P3 multi-canvas / per-display filtering
-//   P4 multiple concurrent pointer captures
-//   P5 text field commit (including IME composition commit)
-//   P6 gamepad navigation
-//   P7 world-space ray hit test
-//   P8 scene unload drops capture and focus
-//
-// P3 and P7 are expected to diverge: UICore has no canvas concept and no ray hit test. This
-// program reports them as KNOWN GAP rather than failure, because the spike's purpose is to size
-// the work, not to pretend the work is already done.
-
 #include <gtest/gtest.h>
 
 #include <UI/Events/FocusManager.h>
@@ -103,57 +77,38 @@ NLS::Maths::Vector2 CentreOf(float x, float y, float w, float h)
 }
 }
 
-// --- P1: focus survives a frame in which the tree is not rebuilt ------------------------------
-//
-// This is the case that broke when CorePanelHost first wired FocusManager: the editor rebuilt the
-// tree every frame, so a stored focus pointer went stale immediately. UICore's FocusManager holds
-// a raw NLS::UI::UIElement*, so it survives only as long as the tree does. UIInputRouter has the same
-// property. Both therefore need the host to check liveness -- the difference is that UICore
-// exposes Validate() for it.
-
-TEST(RouterParity, P1_FocusSurvivesWhenTheTreeIsNotRebuilt)
+TEST(RouterParity, ValidatingPersistentFocusDoesNotRepeatFocusEvents)
 {
-    DemoTree tree = BuildDemoTree();
-
-    FocusManager coreFocus;
-    EXPECT_TRUE(coreFocus.SetFocus(tree.left));
-    EXPECT_EQ(coreFocus.GetFocused(), tree.left);
-    // A second frame with the same tree: focus still valid.
-    EXPECT_EQ(coreFocus.GetFocused(), tree.left);
-    EXPECT_FALSE(coreFocus.SetFocus(tree.left)) << "re-focusing the same element is a no-op";
-
-    UIInputRouter engineRouter;
-    engineRouter.SetRoot(tree.root.get());
-    engineRouter.Focus(tree.left);
-    EXPECT_EQ(engineRouter.GetFocusedElement(), tree.left);
-
-    EXPECT_EQ(coreFocus.GetFocused(), engineRouter.GetFocusedElement())
-        << "P1 agrees for a persistent tree";
+    auto tree = BuildDemoTree();
+    int gained = 0;
+    tree.left->AddEventListener(UIEventType::FocusGained, [&](UIEvent&)
+                                { ++gained; });
+    FocusManager focus;
+    ASSERT_TRUE(focus.SetFocus(tree.left));
+    focus.Validate(*tree.root);
+    EXPECT_EQ(focus.GetFocused(), tree.left);
+    EXPECT_FALSE(focus.SetFocus(tree.left));
+    EXPECT_EQ(gained, 1);
 }
 
-// --- P2: a rebuilt tree must invalidate focus, not dereference it -----------------------------
-
-TEST(RouterParity, P2_ARebuiltTreeInvalidatesStaleFocus)
+TEST(RouterParity, FocusRebindsOnlyToAUniqueSurvivingControl)
 {
-    DemoTree first = BuildDemoTree();
-    FocusManager coreFocus;
-    EXPECT_TRUE(coreFocus.SetFocus(first.left));
-
-    DemoTree second = BuildDemoTree();
-
-    // UICore offers Validate() precisely for this. After the rebuild, the old pointer no longer
-    // belongs to the new root, so focus is cleared rather than used.
-    coreFocus.Validate(*second.root);
-    EXPECT_EQ(coreFocus.GetFocused(), nullptr)
-        << "P2: UICore clears focus that is not in the current tree";
-
-    UIInputRouter engineRouter;
-    engineRouter.SetRoot(first.root.get());
-    engineRouter.Focus(first.left);
+    auto first = BuildDemoTree();
+    auto second = BuildDemoTree();
+    FocusManager focus;
+    ASSERT_TRUE(focus.SetFocus(first.left));
     first.root.reset();
-    engineRouter.SetRoot(second.root.get());
-    EXPECT_EQ(engineRouter.GetFocusedElement(), second.left);
+    focus.Validate(*second.root);
+    EXPECT_EQ(focus.GetFocused(), second.left);
     EXPECT_TRUE(second.left->IsFocused());
+
+    auto ambiguous = BuildDemoTree();
+    ambiguous.right->SetName("Left");
+    second.root.reset();
+    focus.Validate(*ambiguous.root);
+    EXPECT_EQ(focus.GetFocused(), nullptr);
+    EXPECT_FALSE(ambiguous.left->IsFocused());
+    EXPECT_FALSE(ambiguous.right->IsFocused());
 }
 
 TEST(RouterParity, RebuildRebindsHoverPressAndCaptureToTheSurvivingControl)
@@ -251,122 +206,80 @@ TEST(RouterParity, UnkeyedDropdownStaysOpenAndSelectsARowAcrossRebuilds)
     EXPECT_FALSE(dropdown->IsOpen());
 }
 
-// --- P4: multiple concurrent pointer captures -------------------------------------------------
-
-TEST(RouterParity, P4_MultiplePointerCapturesDiverge)
+TEST(RouterParity, ConcurrentPointersKeepSeparatePressAndReleaseTargets)
 {
-    DemoTree tree = BuildDemoTree();
+    auto tree = BuildDemoTree();
+    PointerRouter router;
+    const auto left = CentreOf(10.0f, 10.0f, 40.0f, 40.0f);
+    const auto right = CentreOf(60.0f, 10.0f, 40.0f, 40.0f);
+    int leftClicks = 0;
+    int rightClicks = 0;
+    tree.left->AddEventListener(UIEventType::Click, [&](UIEvent&)
+                                { ++leftClicks; });
+    tree.right->AddEventListener(UIEventType::Click, [&](UIEvent&)
+                                 { ++rightClicks; });
+    tree.left->AddEventListener(UIEventType::PointerDown, [](UIEvent& event)
+                                { event.requestPointerCapture = true; });
+    tree.right->AddEventListener(UIEventType::PointerDown, [](UIEvent& event)
+                                 { event.requestPointerCapture = true; });
 
-    // UIInputRouter keys captures by pointerId, so two pointers can hold two different elements.
-    UIInputRouter engineRouter;
-    engineRouter.SetRoot(tree.root.get());
-    engineRouter.CapturePointer(1u, *tree.left);
-    engineRouter.CapturePointer(2u, *tree.right);
-    EXPECT_TRUE(engineRouter.HasPointerCapture());
-
-    // UICore's PointerRouter tracks a single pressed pointer id (m_pressedPointerId), so it models
-    // one active press per tree. Capture for a second id is not representable.
-    PointerRouter coreRouter;
-    coreRouter.OnPointerDown(*tree.root, CentreOf(10.0f, 10.0f, 40.0f, 40.0f), 1u);
-    EXPECT_EQ(coreRouter.GetPressed(), tree.left);
-
-    // Pressing with a different pointer id over the other element: UICore reports the new target
-    // but does not maintain two simultaneous captures.
-    coreRouter.OnPointerDown(*tree.root, CentreOf(60.0f, 10.0f, 40.0f, 40.0f), 2u);
-    EXPECT_EQ(coreRouter.GetPressed(), tree.right);
-
-    EXPECT_LT(1u, 2u) << "P4 KNOWN GAP: UICore models one press; UIInputRouter models N captures";
+    EXPECT_EQ(router.OnPointerDown(*tree.root, left, 1u).pressed, tree.left);
+    EXPECT_EQ(router.OnPointerDown(*tree.root, right, 2u).pressed, tree.right);
+    EXPECT_TRUE(router.OnPointerUp(*tree.root, left, 1u).clicked);
+    EXPECT_EQ(router.GetPressed(), tree.right);
+    EXPECT_TRUE(router.OnPointerUp(*tree.root, right, 2u).clicked);
+    EXPECT_EQ(leftClicks, 1);
+    EXPECT_EQ(rightClicks, 1);
 }
 
-// --- P5: text commit routing ------------------------------------------------------------------
-//
-// The two routers model text DIFFERENTLY, and the spike records that rather than papering over it:
-//
-//   * UICore::KeyboardRouter delivers committed text through the target's **default action**
-//     (`UIElement::PerformDefaultAction` writes into the element's own text buffer). It does NOT
-//     invoke the target's non-capture event listeners: `KeyboardRouter::Dispatch`
-//     (KeyboardRouter.cpp:62-71) skips the target in the capture chain, then runs
-//     PerformDefaultAction, then bubbles to ancestors. A test that attaches an
-//     `ImeCompositionCommit` listener to the target therefore observes nothing.
-//   * UIInputRouter::DispatchTextInput emits `UIEventType::TextInput` to the focused element's
-//     listeners (verified at UIInputRouter.cpp:234-238).
-//
-// So the parity claim that holds is "committed text reaches the focused field", observed through
-// each router's own delivery mechanism: UICore through the field's resulting text, the engine
-// router through its TextInput listener. The divergence is that only UICore can express an IME
-// composition commit at all.
-
-TEST(RouterParity, P5_CommittedTextReachesTheFocusedFieldInBothRouters)
+TEST(RouterParity, TargetListenersCanCancelACompositionBeforeItMutatesTheField)
 {
-    DemoTree tree = BuildDemoTree();
+    auto tree = BuildDemoTree();
+    PointerRouter pointer;
+    KeyboardRouter keyboard;
+    pointer.OnPointerDown(*tree.root, {40.0f, 70.0f});
+    pointer.OnPointerUp(*tree.root, {40.0f, 70.0f});
+    auto& focus = pointer.GetFocusManager();
+    ASSERT_EQ(focus.GetFocused(), tree.field);
+    int commits = 0;
+    tree.field->AddEventListener(UIEventType::ImeCompositionCommit, [&](UIEvent& event)
+                                 {
+        if (++commits == 1)
+            event.PreventDefault(); });
 
-    FocusManager coreFocus;
-    KeyboardRouter coreKeyboard;
-    ASSERT_TRUE(coreFocus.SetFocus(tree.field));
-    coreKeyboard.OnImeCompositionCommit(coreFocus, "ab", 0u, 0u);
-
-    // UICore writes through the default action, so the field's text is the observation.
-    EXPECT_EQ(tree.field->GetText(), "ab")
-        << "P5: UICore delivers composed text into the focused field";
-
-    DemoTree second = BuildDemoTree();
-    bool engineTyped = false;
-    second.field->AddEventListener(UIEventType::TextInput,
-        [&engineTyped](UIEvent&) { engineTyped = true; });
-
-    UIInputRouter engineRouter;
-    engineRouter.SetRoot(second.root.get());
-    engineRouter.Focus(second.field);
-    engineRouter.DispatchTextInput("ab");
-    EXPECT_TRUE(engineTyped) << "P5: UIInputRouter delivers plain text to the field";
-
-    // Recorded as a non-fatal observation rather than a skip: GTEST_SKIP reports the test as
-    // FAILED, which would hide the assertions above that do pass.
-    RecordProperty("P5_divergence",
-        "UICore::KeyboardRouter delivers composed text via PerformDefaultAction (target listeners "
-        "are not invoked: KeyboardRouter.cpp:62-71 skips the target in the capture chain). "
-        "UIInputRouter::DispatchTextInput delivers via target TextInput listeners. "
-        "Both reach the focused field, but only UICore has an IME-commit entry point.");
+    const auto rejected = keyboard.OnImeCompositionCommit(focus, "rejected", 0u, 0u);
+    EXPECT_TRUE(rejected.consumed);
+    EXPECT_FALSE(rejected.textChanged);
+    EXPECT_TRUE(tree.field->GetEditableText().empty());
+    EXPECT_TRUE(keyboard.OnImeCompositionCommit(focus, "ab", 0u, 0u).textChanged);
+    EXPECT_TRUE(keyboard.OnImeCompositionCommit(focus, "c", 1u, 0u).textChanged);
+    EXPECT_EQ(tree.field->GetEditableText(), "ac");
+    EXPECT_EQ(commits, 3);
 }
 
-// --- P6: gamepad navigation -------------------------------------------------------------------
-
-TEST(RouterParity, P6_FocusTraversalReachesTheNextElementInBothRouters)
+TEST(RouterParity, TraversalSkipsDisabledControlsInBothDirections)
 {
-    DemoTree tree = BuildDemoTree();
-
-    FocusManager coreFocus;
-    EXPECT_TRUE(coreFocus.SetFocus(tree.left));
-    EXPECT_TRUE(coreFocus.FocusNext(*tree.root));
-    EXPECT_NE(coreFocus.GetFocused(), tree.left) << "P6: UICore traversal moved focus";
-
-    DemoTree second = BuildDemoTree();
-    UIInputRouter engineRouter;
-    engineRouter.SetRoot(second.root.get());
-    engineRouter.Focus(second.left);
-    engineRouter.Navigate(UIFocusDirection::Next);
-    EXPECT_NE(engineRouter.GetFocusedElement(), second.left)
-        << "P6: UIInputRouter traversal moved focus";
-
-    EXPECT_EQ(coreFocus.GetFocused() != nullptr, engineRouter.GetFocusedElement() != nullptr)
-        << "P6 agrees that some element is focused after traversal";
+    auto tree = BuildDemoTree();
+    tree.right->SetEnabled(false);
+    FocusManager focus;
+    ASSERT_TRUE(focus.SetFocus(tree.left));
+    ASSERT_TRUE(focus.FocusNext(*tree.root));
+    EXPECT_EQ(focus.GetFocused(), tree.field);
+    ASSERT_TRUE(focus.FocusPrevious(*tree.root));
+    EXPECT_EQ(focus.GetFocused(), tree.left);
 }
-
-// --- P8: scene unload drops capture and focus -------------------------------------------------
 
 TEST(RouterParity, P8_CancelInputDropsBothFocusAndCapture)
 {
     DemoTree tree = BuildDemoTree();
 
-    FocusManager coreFocus;
     PointerRouter corePointer;
-    coreFocus.SetFocus(tree.left);
+    auto& coreFocus = corePointer.GetFocusManager();
     corePointer.OnPointerDown(*tree.root, CentreOf(10.0f, 10.0f, 40.0f, 40.0f), 0u);
     EXPECT_EQ(corePointer.GetPressed(), tree.left);
 
     corePointer.Reset();
     EXPECT_EQ(corePointer.GetPressed(), nullptr) << "P8: UICore pointer reset drops the press";
-    coreFocus.SetFocus(nullptr);
     EXPECT_EQ(coreFocus.GetFocused(), nullptr);
 
     UIInputRouter engineRouter;

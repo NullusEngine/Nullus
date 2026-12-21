@@ -3,7 +3,7 @@
 #include "UI/Events/ContextualMenuManipulator.h"
 #include "UI/Events/EventBase.h"
 #include "UI/Events/EventGraphDispatcher.h"
-#include "UI/Events/FocusController.h"
+#include "UI/Events/FocusManager.h"
 #include "UI/Events/KeyboardManipulator.h"
 #include "UI/Events/UIInputRouter.h"
 #include "UI/Controls/TextField.h"
@@ -21,7 +21,7 @@ namespace
 {
 using namespace NLS::UI;
 
-TEST(FocusControllerTests, NextAndPreviousWrapAcrossFocusableElements)
+TEST(FocusManagerTests, NextAndPreviousWrapAcrossFocusableElements)
 {
     UIElement root(UIElementType::Panel, "root");
     auto first = std::make_unique<UIElement>(UIElementType::Button, "first");
@@ -37,7 +37,7 @@ TEST(FocusControllerTests, NextAndPreviousWrapAcrossFocusableElements)
     root.AddChild(std::move(second));
     root.AddChild(std::move(third));
 
-    FocusController focus;
+    FocusManager focus;
     EXPECT_TRUE(focus.FocusNext(root));
     EXPECT_EQ(focus.GetFocused(), firstRaw);
     EXPECT_TRUE(firstRaw->IsFocused());
@@ -50,6 +50,24 @@ TEST(FocusControllerTests, NextAndPreviousWrapAcrossFocusableElements)
     EXPECT_EQ(focus.GetFocused(), thirdRaw);
     focus.Validate(root);
     EXPECT_EQ(focus.GetFocused(), thirdRaw);
+}
+
+TEST(FocusManagerTests, ExplicitOptOutSurvivesInteractiveStyleAndDisabledParentsRejectFocus)
+{
+    UIElement root(UIElementType::Panel, "root");
+    auto& optOut = root.AddChild(std::make_unique<UIElement>(UIElementType::Button, "opt-out"));
+    optOut.SetFocusable(false);
+    optOut.SetInteractive(true);
+    auto& field = root.AddChild(std::make_unique<TextField>("field"));
+
+    FocusManager focus;
+    EXPECT_FALSE(focus.SetFocus(&optOut));
+    ASSERT_TRUE(focus.FocusNext(root));
+    EXPECT_EQ(focus.GetFocused(), &field);
+    root.SetEnabled(false);
+    focus.Validate(root);
+    EXPECT_EQ(focus.GetFocused(), nullptr);
+    EXPECT_FALSE(focus.SetFocus(&field));
 }
 
 TEST(ClickableTests, ClickAndDoubleClickAreRecognized)

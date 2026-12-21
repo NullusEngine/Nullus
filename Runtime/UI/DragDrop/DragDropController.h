@@ -110,6 +110,6 @@ private:
     PointerRouter m_router;
     DragSession m_session;
     std::vector<DragTargetRegistration> m_targets;
-    bool m_wasDragging = false;
+    bool m_pointerDown = false;
 };
 } // namespace NLS::UI

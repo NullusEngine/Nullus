@@ -2,6 +2,7 @@
 #include "UI/Core/UIElement.h"
 #include "UI/Documents/UIElementFactory.h"
 #include "UI/Controls/Dropdown.h"
+#include "UI/Controls/ScrollView.h"
 
 namespace NLS::UI
 {
@@ -127,15 +128,17 @@ namespace NLS::UI
             // is clipped on screen even though it still hit tests inside its own rect.
             {sizes.inset + sizes.buttonWidth + sizes.gap, sizes.inset},
             {0.16f, 0.16f, 0.20f, 1.0f});
-        if (scroller == nullptr)
+        auto* scrollView = dynamic_cast<ScrollView*>(scroller.get());
+        if (!scrollView)
             return nullptr;
-        {
-            // Scroll mode is what the wheel handler looks for; the element type alone is not
-            // enough, since a panel can be a ScrollView-shaped container without scrolling.
-            NLS::UI::UILayoutParams layout = scroller->GetLayout();
-            layout.mode = NLS::UI::UILayoutMode::Scroll;
-            scroller->SetLayout(layout);
-        }
+        ScrollViewOptions options;
+        options.region.size = scroller->GetLayout().size;
+        options.region.offset = scroller->GetLayout().offsetMin;
+        options.region.backgroundColor = scroller->GetStyle().backgroundColor;
+        options.region.border = false;
+        options.region.padding = {};
+        scrollView->Synchronize(options);
+        scrollView->SetContentExtent({sizes.scrollWidth, sizes.scrollHeight * 2.0f});
 
         root->AddChild(std::move(label));
         root->AddChild(std::move(button));

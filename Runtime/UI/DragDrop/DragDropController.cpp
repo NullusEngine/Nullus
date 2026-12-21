@@ -99,57 +99,24 @@ bool DragDropController::BeginDrag(DragPayload payload, UIElement* source)
 
 DragOutcome DragDropController::Tick(UIElement& root, NLS::Maths::Vector2 position, bool pointerDown)
 {
-    // Routed first: the router owns the press/release state machine and the drag
-    // threshold, so the session has to read its verdict rather than sample again.
-    const PointerOutcome routed = m_router.OnPointerMove(root, position);
-    if (pointerDown)
+    m_router.OnPointerMove(root, position);
+    if (pointerDown && !m_pointerDown)
         m_router.OnPointerDown(root, position);
-    else if (m_wasDragging || m_router.GetPressed() == nullptr)
+    const bool released = !pointerDown && m_pointerDown;
+    if (released)
         m_router.OnPointerUp(root, position);
+    m_pointerDown = pointerDown;
 
-    const PointerGesture& gesture = m_router.GetGesture();
+    if (!m_session.IsActive())
+        return {};
 
-    // A pending session that the router says never travelled is a click that started
-    // as a drag. Close it as cancelled so the host is told, rather than leaving the
-    // session open across a click.
-    if (m_session.IsActive() && !pointerDown && gesture.clicked)
-    {
-        DragOutcome outcome = m_session.End(gesture.released, false);
-        m_wasDragging = false;
-        return outcome;
-    }
-
-    // While a drag is in flight, feed the pointer's element to the targets so the
-    // highlight follows what is actually under the cursor. Doing this only at release
-    // would mean the drop target was never observed and every drop looked rejected.
-    if (m_session.IsActive())
-    {
-        if (UIElement* hovered = m_router.GetHovered())
-        {
-            DragHit hit = ProbeTargets(hovered, m_session.GetPayload());
-            m_session.ObserveCandidate(hit.target, hit);
-        }
-
-        if (!pointerDown && gesture.dragged)
-        {
-            DragOutcome outcome = m_session.End(gesture.released, gesture.dragged);
-            m_wasDragging = false;
-            return outcome;
-        }
-
-        m_wasDragging = true;
-        return DragOutcome{};
-    }
-
-    // No session: report a drop when the router saw one, so a host that started the
-    // drag through BeginDrag still learns the outcome from the same call.
-    if (gesture.dropped && m_wasDragging)
-    {
-        m_wasDragging = false;
-        return DragOutcome{};
-    }
-
-    return DragOutcome{};
+    // Captured moves belong to the drag source. Drops use the actual hit under the pointer.
+    const auto hit = ProbeTargets(root.HitTest(position), m_session.GetPayload());
+    m_session.ObserveCandidate(hit.target ? hit.target : m_session.GetHoveredTarget(), hit);
+    if (!released)
+        return {};
+    const auto& gesture = m_router.GetGesture();
+    return m_session.End(hit.target, gesture.dragged && !gesture.clicked);
 }
 
 void DragDropController::CancelDrag()

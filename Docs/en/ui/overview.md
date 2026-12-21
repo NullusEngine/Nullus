@@ -211,6 +211,10 @@ In a focused text field, use Ctrl+A to select all, Ctrl+C, Ctrl+X and Ctrl+V to 
 
 Lists, trees and tables keep partially visible rows at both edges when scrolling. In nested views, the inner view uses the wheel first. At its limit, the parent can continue scrolling. Virtualized panels can use `BindVerticalScroll` to bind a panel-owned offset and `UIVisibleRows::Calculate` to obtain the visible and overscan intervals. Both intervals exclude the end index.
 
+Use `UIInputRouter` to route input to a control tree. For sampled gestures, `PointerRouter` reports the actual press and release targets. Pass `PointerRouter::GetFocusManager()` to `KeyboardRouter` to send keys and committed text to the same focused control. A target listener can use `PreventDefault()` to reject an edit before it changes the buffer.
+
+Set focus with `FocusManager::SetFocus` and move in tab order with `FocusNext` and `FocusPrevious`. After rebuilding the tree, call `PointerRouter::SetRoot` or, for standalone keyboard focus, `FocusManager::Validate`. Focus transfers to a unique control of the same type with the same stable identity. Controls without an identity use their nonempty name for matching.
+
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
 After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.

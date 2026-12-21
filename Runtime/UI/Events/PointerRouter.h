@@ -1,7 +1,7 @@
 #pragma once
 
 #include "UI/UIDef.h"
-#include "UI/Core/UIEvent.h"
+#include "UI/Events/FocusManager.h"
 
 #include <cstdint>
 
@@ -49,17 +49,7 @@ namespace NLS::UI
         bool dragged = false;
     };
 
-    // Routes a single pointer sample into a tree.
-    //
-    // This is the shared half of input handling: hit testing, enter/leave, capture on press and
-    // the bubble that delivers the event. What it deliberately does not do is decide where the
-    // pointer came from. The editor host feeds it samples from its platform input and its window
-    // geometry; the runtime host feeds it samples from game input and its viewport. Both then get
-    // the same routing behaviour, which is the point -- a second router per host is what makes
-    // two UI systems drift.
-    //
-    // Coordinates are in the tree's own logical space, the same space Arrange used, so a host must
-    // convert its window-space sample before calling this.
+    /** @brief Exposes press, release and drag outcomes from the shared input router. */
     class NLS_UI_API PointerRouter
     {
     public:
@@ -86,6 +76,20 @@ namespace NLS::UI
         // tree is replaced. Without it a press would stay "held" across those transitions.
         void Reset();
 
+        /** @brief Rebinds held pointers and focus to a rebuilt control tree.
+         * @param root Newly installed tree root.
+         */
+        void SetRoot(UIElement& root);
+
+        /** @brief Shares the focused target with keyboard input.
+         * @return Focus context for the same control tree.
+         */
+        [[nodiscard]] FocusManager& GetFocusManager() { return m_focus; }
+        /** @brief Reads the focused target for the current tree.
+         * @return Focus context for pointer and keyboard input.
+         */
+        [[nodiscard]] const FocusManager& GetFocusManager() const { return m_focus; }
+
         // A wheel sample on the element under the pointer.
         //
         // Scrolling is aimed at what the user is looking at, so it targets the hit-tested element
@@ -98,8 +102,11 @@ namespace NLS::UI
         NLS::UI::UIElement* OnScroll(NLS::UI::UIElement& root,
             NLS::Maths::Vector2 position, float wheel, uint32_t pointerId = 0u);
 
-        [[nodiscard]] NLS::UI::UIElement* GetHovered() const { return m_hovered; }
-        [[nodiscard]] NLS::UI::UIElement* GetPressed() const { return m_pressed; }
+        [[nodiscard]] NLS::UI::UIElement* GetHovered() const { return m_focus.m_router.GetHoveredElement(); }
+        /** @brief Reads the current press for the most recently pressed pointer.
+         * @return Press target or null after release or cancellation.
+         */
+        [[nodiscard]] UIElement* GetPressed() const;
 
         // The gesture the last release completed.
         //
@@ -107,7 +114,7 @@ namespace NLS::UI
         // than carrying it across frames -- a stale gesture is a drop that fires twice.
         [[nodiscard]] const PointerGesture& GetGesture() const { return m_gesture; }
 
-        // The distance the pointer may travel between press and release and still count as a click.
+        // Distance from the original press required to report a drag on release.
         //
         // A drag threshold exists because a hand wobbles: a press and release a pixel apart is a click, and
         // treating it as a drag makes every button feel unresponsive on a high-density display.
@@ -115,17 +122,15 @@ namespace NLS::UI
         [[nodiscard]] float GetDragThreshold() const { return m_dragThreshold; }
 
     private:
-        // Delivers `type` to the element at `position`, bubbling from the target up through each
-        // parent so a container can observe a child's press. Returns true when any handler
-        // reported the event handled.
-        bool Dispatch(NLS::UI::UIElement& root, NLS::UI::UIEventType type,
-            NLS::Maths::Vector2 position, uint32_t pointerId, bool capturePhase);
+        /** @brief Resolves the input owner for a pointer sample.
+         * @param root Current control tree.
+         * @return Router bound to the tree.
+         */
+        UIInputRouter& RouterFor(UIElement& root);
 
+        FocusManager m_focus;
         PointerGesture m_gesture;
-        NLS::Maths::Vector2 m_pressPosition {};
         float m_dragThreshold = 4.0f;
-        NLS::UI::UIElement* m_hovered = nullptr;
-        NLS::UI::UIElement* m_pressed = nullptr;
         uint32_t m_pressedPointerId = 0u;
     };
 }

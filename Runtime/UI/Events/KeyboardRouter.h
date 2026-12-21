@@ -14,25 +14,6 @@ namespace NLS::UI
 namespace NLS::UI
 {
 
-// Keys that act on a whole surface rather than on the focused element.
-//
-// A host reads these outside the router: the router delivers a key to the focused
-// element, which is right for typing and wrong for a shortcut. Naming them in the core
-// keeps every host mapping the same physical keys to the same meanings, which is the
-// difference between Tab moving focus and Tab inserting a character.
-enum class ECommandKey : uint8_t
-{
-    Tab,
-    Enter,
-    Escape,
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-};
-
     class FocusManager;
 
     // What a keyboard sample produced, so a host can act on it without re-implementing delivery.

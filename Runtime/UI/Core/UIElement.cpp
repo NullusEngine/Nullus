@@ -7,6 +7,7 @@
 #include "UI/Rendering/UIRenderKey.h"
 #include "UI/Controls/Toggle.h"
 #include "UI/Core/DisabledScope.h"
+#include "UI/Core/UIControlPolicy.h"
 #include "UI/Core/IdentityScope.h"
 #include "UI/Core/PanelStylePool.h"
 #include "UI/Layout/LayoutNode.h"
@@ -1086,7 +1087,8 @@ namespace NLS::UI
             style.interactive = interactive;
             style.interactiveSpecified = true;
         });
-        m_focusable = interactive;
+        if (!m_focusableSpecified)
+            m_focusable = interactive;
     }
 
     void UIElement::SetOpacity(const float opacity)
@@ -1537,12 +1539,7 @@ namespace NLS::UI
                 }
             }
         }
-        const bool intrinsicControl = m_type == UIElementType::Button ||
-            m_type == UIElementType::Toggle || m_type == UIElementType::Slider ||
-            m_type == UIElementType::TextField || m_type == UIElementType::Dropdown ||
-            m_type == UIElementType::RepeatButton;
-        return (CurrentStyle().interactive || intrinsicControl) && m_pickingMode == UIPickingMode::Position &&
-            AcceptsLocalPick({point.x - m_layoutRect.x, point.y - m_layoutRect.y}) ? this : nullptr;
+        return (CurrentStyle().interactive || IsIntrinsicControl(m_type)) && m_pickingMode == UIPickingMode::Position && AcceptsLocalPick({point.x - m_layoutRect.x, point.y - m_layoutRect.y}) ? this : nullptr;
     }
 
     const UIElement* UIElement::HitTest(const NLS::Maths::Vector2 point) const
@@ -2400,8 +2397,7 @@ namespace NLS::UI
             // rect or its inherited clip should not have to recompute either.
             OnPaint(context);
 
-            if (m_focused && m_focusable && CurrentStyle().focusRingVisible &&
-                surfaceRect.width > 2.0f && surfaceRect.height > 2.0f)
+            if (m_focused && AcceptsFocus(*this) && CurrentStyle().focusRingVisible && surfaceRect.width > 2.0f && surfaceRect.height > 2.0f)
             {
                 const auto focusColor = CurrentStyle().borderColor.a > 0.0f
                     ? CurrentStyle().borderColor

@@ -77,7 +77,20 @@ namespace NLS::UI
         void Clear();
 
     private:
-        bool DispatchPointerEvent(const UIInputEvent& input);
+        friend class PointerRouter;
+        friend class KeyboardRouter;
+
+        /** @brief Routes a pointer sample and optionally reports an actual click.
+         * @param input Sample with pointer identity and position.
+         * @param clicked Set on delivery of a synthetic click.
+         * @return Whether the sample reached a control.
+         */
+        bool DispatchPointerEvent(const UIInputEvent& input, bool* clicked = nullptr);
+        /** @brief Routes a wheel sample, retaining the consumer for gesture reporting.
+         * @param event Wheel input and resulting target.
+         * @return Whether a control received the event.
+         */
+        bool DispatchScrollEvent(UIEvent& event);
         bool DispatchToTarget(UIEvent& event, UIElement* target);
         std::vector<UIElement*> BuildPath(UIElement* target) const;
         void CollectFocusable(UIElement& element, std::vector<UIElement*>& output) const;

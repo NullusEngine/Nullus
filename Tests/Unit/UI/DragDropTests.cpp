@@ -292,41 +292,55 @@ TEST(DragDropControllerTests, UnregisteringClearsTheRegistrationAndTheHover)
     EXPECT_EQ(controller.GetHoveredTarget(), nullptr);
 }
 
-TEST(DragDropControllerTests, TheNearestRegisteredAncestorWins)
+TEST(DragDropControllerTests, AContinuousPressDropsOnTheNearestRegisteredAncestor)
 {
-    DragDropController controller;
     auto list = MakeElement("list");
+    list->SetInteractive(true);
+    auto source = MakeElement("source");
+    source->SetInteractive(true);
+    auto sourceLayout = source->GetLayout();
+    sourceLayout.size = {50, 40};
+    source->SetLayout(sourceLayout);
+    auto& origin = list->AddChild(std::move(source));
     auto row = MakeElement("row");
-    AppendChild(*list, std::move(row));
-
-    UIElement* rowPointer = list->GetChildren().front().get();
-
+    auto layout = row->GetLayout();
+    layout.offsetMin = {50, 0};
+    layout.size = {50, 40};
+    row->SetLayout(layout);
+    row->SetInteractive(true);
+    auto label = MakeElement("label");
+    label->SetInteractive(true);
+    AppendChild(*row, std::move(label));
+    auto& target = list->AddChild(std::move(row));
+    list->LayoutWith({100, 40});
+    int presses = 0;
+    origin.AddEventListener(UIEventType::PointerDown, [&](UIEvent& event)
+                            {
+        ++presses;
+        event.requestPointerCapture = true; });
+    DragDropController controller;
     controller.RegisterTarget(list.get(), {}, [](UIElement&, const DragPayload&)
     {
         DragHit hit{};
         hit.response = EDragTargetResponse::Accepted;
-        hit.insertionIndex = 99;
         return hit;
     });
-    controller.RegisterTarget(rowPointer, {}, [](UIElement&, const DragPayload&)
-    {
+    controller.RegisterTarget(&target, {}, [](UIElement&, const DragPayload&)
+                              {
         DragHit hit{};
         hit.response = EDragTargetResponse::AcceptedAtPosition;
         hit.insertionIndex = 3;
-        return hit;
-    });
-
-    // Probing from the row upward: the row is nearer than the list, so it answers.
-    const auto hit = controller.GetSession().GetPayload().IsEmpty()
-        ? DragHit{}
-        : DragHit{};
-
-    (void)hit;
-    // The walk is exercised through Tick below; here the registration shape is what
-    // matters: both are registered, and the row is a child of the list.
-    EXPECT_EQ(controller.GetTargetCount(), 2u);
-    EXPECT_TRUE(controller.IsTargetRegistered(list.get()));
-    EXPECT_TRUE(controller.IsTargetRegistered(rowPointer));
+        return hit; });
+    ASSERT_TRUE(controller.BeginDrag(DragPayload::From(kSampleTag, SamplePayload{}), &origin));
+    (void)controller.Tick(*list, {10, 10}, true);
+    (void)controller.Tick(*list, {75, 10}, true);
+    EXPECT_EQ(presses, 1);
+    EXPECT_EQ(controller.GetHoveredTarget(), &target);
+    const auto outcome = controller.Tick(*list, {75, 10}, false);
+    EXPECT_EQ(outcome.result, EDragResult::Dropped);
+    EXPECT_EQ(outcome.target, &target);
+    EXPECT_EQ(outcome.insertionIndex, 3);
+    EXPECT_FALSE(controller.IsDragging());
 }
 
 TEST(DragDropControllerTests, PruneUnreachableTargetsDropsElementsNotInTheTree)

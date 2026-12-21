@@ -1,5 +1,4 @@
 #include "UI/Documents/XmlSyntaxTree.h"
-#include "UI/Events/FocusController.h"
 #include "UI/Events/FocusManager.h"
 #include "UI/Events/UIInputRouter.h"
 #include "UI/Documents/UIDocument.h"
@@ -558,13 +557,13 @@ TEST(XmlSyntaxTreeTests, TabOrderSurvivesSourceAndArtifactRoundTrips)
         }
         ASSERT_TRUE(input.Navigate(UIFocusDirection::Previous));
         EXPECT_EQ(input.GetFocusedElement(), root->FindByName("auto"));
-        FocusController controller;
-        ASSERT_TRUE(controller.SetFocused(root->FindByName("direct")));
-        controller.Validate(*root);
-        EXPECT_EQ(controller.GetFocused(), root->FindByName("direct"));
-        ASSERT_TRUE(controller.FocusNext(*root));
-        EXPECT_EQ(controller.GetFocused(), root->FindByName("first"));
+        input.ClearFocus();
         FocusManager manager;
+        ASSERT_TRUE(manager.SetFocus(root->FindByName("direct")));
+        manager.Validate(*root);
+        EXPECT_EQ(manager.GetFocused(), root->FindByName("direct"));
+        ASSERT_TRUE(manager.FocusNext(*root));
+        EXPECT_EQ(manager.GetFocused(), root->FindByName("first"));
         ASSERT_TRUE(manager.FocusPrevious(*root));
         EXPECT_EQ(manager.GetFocused(), root->FindByName("auto"));
     }

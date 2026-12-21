@@ -343,10 +343,7 @@ int main()
     std::printf("sliderBefore=%.3f sliderAfter=%.3f\n",
         static_cast<double>(sliderValueBefore), static_cast<double>(sliderValueAfter));
 
-    // Focus is what a keyboard user has instead of a pointer, so it belongs to the shared core. Two
-    // properties make it checkable without a keyboard: only one element holds it at a time, and
-    // navigation wraps instead of dead-ending inside the panel.
-    NLS::UI::FocusManager focus;
+    auto& focus = router.GetFocusManager();
     bool focusSingleOk = false;
     bool focusWrapOk = false;
     // The panel owns the tree by now, so focus is driven through the root the panel holds rather
@@ -373,13 +370,10 @@ int main()
         countFocused(countFocused, *focusRoot);
         focusSingleOk = focusedCount == 1;
 
-        // Tab past the last focusable element has to come back to the first.
         focus.SetFocus(nullptr);
         const bool firstStep = focus.FocusNext(*focusRoot);
-        const bool stepped = firstStep && focus.GetFocused() != nullptr;
-        for (int i = 0; i < 8 && stepped; ++i)
-            focus.FocusNext(*focusRoot);
-        focusWrapOk = stepped && focus.GetFocused() != nullptr;
+        const auto* first = focus.GetFocused();
+        focusWrapOk = firstStep && first && focus.FocusPrevious(*focusRoot) && focus.GetFocused() != first && focus.FocusNext(*focusRoot) && focus.GetFocused() == first;
     }
     std::printf("focusSingle=%d focusWrap=%d\n", focusSingleOk ? 1 : 0,
         focusWrapOk ? 1 : 0);

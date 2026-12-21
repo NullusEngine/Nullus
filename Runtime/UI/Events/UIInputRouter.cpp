@@ -2,6 +2,7 @@
 
 #include <string>
 #include "UI/Events/UIEventBridge.h"
+#include "UI/Core/UIControlPolicy.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Events/VisualElementFocusRing.h"
 #include "UI/Controls/ScrollView.h"
@@ -151,7 +152,7 @@ namespace NLS::UI
         return DispatchPointerEvent(input);
     }
 
-    bool UIInputRouter::DispatchPointerEvent(const UIInputEvent& input)
+    bool UIInputRouter::DispatchPointerEvent(const UIInputEvent& input, bool* clicked)
     {
         const auto type = input.type;
         const auto position = input.position;
@@ -267,7 +268,7 @@ namespace NLS::UI
             pressed.pressPosition = position;
             if (event.requestPointerCapture) CapturePointer(pointerId, *target);
             target->SetPressed(true);
-            Focus(target->IsFocusable() ? target : nullptr);
+            Focus(AcceptsFocus(*target) ? target : nullptr);
         }
         if (type == UIEventType::PointerUp)
         {
@@ -280,28 +281,15 @@ namespace NLS::UI
             if (pressedTarget)
             {
                 pressedTarget->SetPressed(false);
-                const auto isInteractiveControl = [](const UIElement* element)
-                {
-                    switch (element->GetElementType())
-                    {
-                    case UIElementType::Button:
-                    case UIElementType::Toggle:
-                    case UIElementType::Slider:
-                    case UIElementType::TextField:
-                    case UIElementType::Dropdown:
-                    case UIElementType::RepeatButton:
-                        return true;
-                    default:
-                        return false;
-                    }
-                };
 
                 // Text, image and decoration children can become the deepest hit after a focus/style update even
                 // though the pointer is still over the pressed control. Let that control receive the click. A
                 // different nested control remains an independent target and must not activate its parent.
-                const bool releasedOnPressedControl = pressedTarget == releasedOver || (releasedOver && pressedTarget->ContainsElement(releasedOver) && !isInteractiveControl(releasedOver));
+                const bool releasedOnPressedControl = pressedTarget == releasedOver || (releasedOver && pressedTarget->ContainsElement(releasedOver) && !IsIntrinsicControl(releasedOver->GetElementType()));
                 if (releasedOnPressedControl)
                 {
+                    if (clicked)
+                        *clicked = true;
                     UIEvent click = event;
                     click.type = UIEventType::Click;
                     DispatchToTarget(click, pressedTarget);
@@ -332,7 +320,7 @@ namespace NLS::UI
         {
             auto* target = HitTest(input.position);
             if (!target) return false;
-            Focus(target->IsFocusable() ? target : nullptr);
+            Focus(AcceptsFocus(*target) ? target : nullptr);
             UIEvent event;
             event.type = input.type;
             event.position = input.position;
@@ -425,16 +413,20 @@ namespace NLS::UI
 
     bool UIInputRouter::DispatchScroll(const NLS::Maths::Vector2 position, const float wheel, const uint64_t timestamp, const uint32_t modifiers)
     {
-        auto* target = HitTest(position);
-        // Static labels and empty space are not pointer targets, but they still sit inside a scroll view.
-        UIElement* scrollTarget = target != nullptr ? target : FindScrollContainerAt(m_root, position);
         UIEvent event;
         event.type = UIEventType::Scroll;
         event.position = position;
         event.wheel = wheel;
         event.modifiers = modifiers;
         event.timestamp = timestamp;
-        return DispatchToTarget(event, scrollTarget);
+        return DispatchScrollEvent(event);
+    }
+
+    bool UIInputRouter::DispatchScrollEvent(UIEvent& event)
+    {
+        auto* target = HitTest(event.position);
+        // Static labels and empty space can still sit inside a scroll view.
+        return DispatchToTarget(event, target ? target : FindScrollContainerAt(m_root, event.position));
     }
 
     bool UIInputRouter::DispatchKey(
@@ -687,7 +679,10 @@ namespace NLS::UI
             {
                 // A collection can rebuild its children while scrolling, invalidating the original hit target.
                 if (event.consumed || current->ApplyWheel(event.wheel))
+                {
+                    event.consumed = true;
                     return true;
+                }
             }
         }
         if (event.type == UIEventType::Scroll)
@@ -722,15 +717,7 @@ namespace NLS::UI
     {
         if (!element.IsVisible() || !element.GetStyle().enabled)
             return;
-        const auto type = element.GetElementType();
-        const bool intrinsicControl = type == UIElementType::Button ||
-            type == UIElementType::Toggle ||
-            type == UIElementType::Slider ||
-            type == UIElementType::TextField ||
-            type == UIElementType::Dropdown ||
-            type == UIElementType::RepeatButton;
-        const bool automatic = !element.HasExplicitFocusPolicy() && (element.GetStyle().interactive || intrinsicControl);
-        if (automatic || element.IsFocusable())
+        if (AcceptsFocus(element))
             output.push_back(&element);
         for (const auto& child : element.GetChildren())
             if (child)

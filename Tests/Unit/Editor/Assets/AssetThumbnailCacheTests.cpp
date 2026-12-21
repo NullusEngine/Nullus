@@ -5244,13 +5244,53 @@ TEST(AssetThumbnailCacheTests, GpuPumpImmediatelyContinuesResourcePendingPreview
         << "Resource-pending prefab previews should not re-enter full GPU render while resources are still pending.";
 
     const auto freshnessChecksAfterSecondPump = GetAssetThumbnailFreshnessInputCheckCountForTesting();
+    ResetAssetThumbnailCacheEvaluationCountForTesting();
     const auto retriedAgain = service.GenerateNextThumbnail(renderer, true);
     ASSERT_TRUE(retriedAgain.has_value());
     EXPECT_EQ(retriedAgain->status, AssetThumbnailServiceStatus::Pending);
     EXPECT_EQ(renderer.pumpCount, 3u);
+    EXPECT_EQ(GetAssetThumbnailCacheEvaluationCountForTesting(), 0u);
+    ASSERT_TRUE(retriedAgain->cacheEntry.has_value());
+    ASSERT_TRUE(retried->cacheEntry.has_value());
+    EXPECT_EQ(retriedAgain->cacheEntry->cacheKey, retried->cacheEntry->cacheKey);
+    EXPECT_EQ(retriedAgain->imagePath, retried->imagePath);
     EXPECT_EQ(GetAssetThumbnailFreshnessInputCheckCountForTesting(), freshnessChecksAfterSecondPump)
         << "A short resource-pending retry must reuse its freshness result instead of rescanning every dependency.";
 
+    std::filesystem::remove_all(root);
+}
+
+TEST(AssetThumbnailCacheTests, ReadyResourcePumpRejectsChangedArtifactAndReleasesPendingRequest)
+{
+    const ScopedAssetThumbnailCacheJobSystem jobSystem;
+    using namespace NLS::Editor;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    auto request = MakeThumbnailRequest(root, "prefab:Building");
+    request.kind = AssetThumbnailKind::PrefabPreview;
+    request.priority = ThumbnailRequestPriority::Visible;
+    request.artifactPath = "Library/Artifacts/71/building";
+    const auto artifact = root / request.artifactPath;
+    WriteBinaryFile(artifact, {'a'});
+    request.freshnessInputs = {{"artifact-file", FileStampForTest(artifact)}};
+
+    AssetThumbnailService service;
+    ResourcesPendingThumbnailPreviewRenderer waiting;
+    ASSERT_EQ(service.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Pending);
+    ASSERT_TRUE(service.GenerateNextThumbnail(waiting, true).has_value());
+    ASSERT_TRUE(service.GenerateNextThumbnail(waiting, true).has_value());
+    ASSERT_EQ(service.GetThumbnailState(request), ThumbnailState::WaitingForResources);
+
+    WriteBinaryFile(artifact, {'a', 'b'});
+    ResetAssetThumbnailCacheEvaluationCountForTesting();
+    PreparedSubmissionThumbnailPreviewRenderer ready;
+    const auto result = service.GenerateNextThumbnail(ready, true);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->diagnostic, "thumbnail-request-stale");
+    EXPECT_EQ(GetAssetThumbnailCacheEvaluationCountForTesting(), 1u);
+    EXPECT_EQ(ready.preparedSubmitCount + ready.ordinarySubmitCount + ready.renderCount, 0u);
+    service.MaintainPendingThumbnailRequests();
+    EXPECT_FALSE(service.HasQueuedGpuPreviewResourceContinuation());
+    EXPECT_EQ(service.GetQueuedRequestCount(), 0u);
     std::filesystem::remove_all(root);
 }
 

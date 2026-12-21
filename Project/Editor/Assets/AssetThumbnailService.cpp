@@ -9085,27 +9085,49 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         };
 
         std::optional<AssetThumbnailCacheEvaluation> pumpedEvaluation;
-        bool pumpedFreshnessVerified = false;
         if (pumpingPendingResources)
         {
-            pumpedEvaluation = EvaluateAssetThumbnailCache(request);
-            const auto& evaluation = *pumpedEvaluation;
-            if (!evaluation.entry.has_value())
+            const auto validateInputs = [&]() -> std::optional<AssetThumbnailServiceResult>
             {
-                m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
+                if (!pumpedEvaluation)
+                    pumpedEvaluation = EvaluateAssetThumbnailCache(request);
+                const auto& evaluation = *pumpedEvaluation;
+                const bool validEntry = evaluation.entry.has_value();
+                if (validEntry && IsThumbnailRequestStillFresh(request))
+                    return std::nullopt;
+
+                m_thumbnailStatesByCacheKey[*cacheKey] = validEntry ? ThumbnailState::Cancelled : ThumbnailState::Failed;
+                m_queuedRequestsByCacheKey.erase(*cacheKey);
+                m_queuedThumbnailLaneByCacheKey.erase(*cacheKey);
                 m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
                 m_gpuDeferredHeavyPreviewCacheKeys.erase(*cacheKey);
+                ClearGpuPreviewResourcePending(*cacheKey);
+                ClearVisibleThumbnailRequestStart(request);
+                ReleaseImportedPrefabThumbnailContinuationOwner(request);
                 RestoreDeferredCacheKeys(deferredCacheKeys);
+                if (validEntry)
+                    return BuildStaleThumbnailRequestResult(request, evaluation);
                 return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
-            }
-            if (!IsGpuPreviewResourceRequestFresh(*cacheKey, request, false))
+            };
+
+            auto& deferral = m_gpuPreviewResourcePendingDeferralsByCacheKey[*cacheKey];
+            const auto now = std::chrono::steady_clock::now();
+            const bool reuseEvaluation = deferral.verifiedEvaluation.has_value()
+                                         && deferral.freshnessRequestRevision == request.requestRevision
+                                         && deferral.freshnessRequestSessionId == request.requestSessionId
+                                         && now - deferral.lastFreshnessCheckAt < kGpuPreviewResourceFreshnessRecheckInterval;
+            if (reuseEvaluation)
+                pumpedEvaluation = deferral.verifiedEvaluation;
+            else
             {
-                m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Cancelled;
-                m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
-                m_gpuDeferredHeavyPreviewCacheKeys.erase(*cacheKey);
-                RestoreDeferredCacheKeys(deferredCacheKeys);
-                return BuildStaleThumbnailRequestResult(request, evaluation);
+                if (auto invalid = validateInputs())
+                    return invalid;
+                deferral.lastFreshnessCheckAt = now;
+                deferral.freshnessRequestRevision = request.requestRevision;
+                deferral.freshnessRequestSessionId = request.requestSessionId;
+                deferral.verifiedEvaluation = pumpedEvaluation;
             }
+
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
             if (pump.supported && (pump.resourcesPending || pump.diagnostic.empty()))
@@ -9117,33 +9139,22 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                 0u,
                 BuildThumbnailGpuPreviewRenderTelemetryPath(previewRequest, {}) + "|pump-resources-call"
             });
-            if (auto failed = completeTerminalResourcePumpFailure(pump, evaluation);
-                failed.has_value())
+            if (auto pending = buildResourcePendingResult(pump, *pumpedEvaluation))
+            {
+                RestoreDeferredCacheKeys(deferredCacheKeys);
+                return pending;
+            }
+
+            // A previous turn's cache entry is only valid while waiting. Check the
+            // current paths and inputs before submitting or recording a failure.
+            if (reuseEvaluation)
+                pumpedEvaluation.reset();
+            if (auto invalid = validateInputs())
+                return invalid;
+            if (auto failed = completeTerminalResourcePumpFailure(pump, *pumpedEvaluation))
             {
                 RestoreDeferredCacheKeys(deferredCacheKeys);
                 return failed;
-            }
-            if (auto resourcePending = buildResourcePendingResult(pump, evaluation);
-                resourcePending.has_value())
-            {
-                pumpedFreshnessVerified = true;
-                RestoreDeferredCacheKeys(deferredCacheKeys);
-                return resourcePending;
-            }
-            if (pump.supported && pump.diagnostic.empty())
-            {
-                // Resources became available during this pump. Recheck
-                // synchronously before admitting the render, even if the
-                // pending-frame check was served from the short-lived cache.
-                if (!IsGpuPreviewResourceRequestFresh(*cacheKey, request, true))
-                {
-                    m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Cancelled;
-                    m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
-                    m_gpuDeferredHeavyPreviewCacheKeys.erase(*cacheKey);
-                    RestoreDeferredCacheKeys(deferredCacheKeys);
-                    return BuildStaleThumbnailRequestResult(request, evaluation);
-                }
-                pumpedFreshnessVerified = true;
             }
         }
 
@@ -9207,7 +9218,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             RestoreDeferredCacheKeys(deferredCacheKeys);
             return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
         }
-        if (!pumpedFreshnessVerified && !IsThumbnailRequestStillFresh(request))
+        if (!pumpingPendingResources && !IsThumbnailRequestStillFresh(request))
         {
             m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Cancelled;
             m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
@@ -12861,30 +12872,6 @@ bool AssetThumbnailService::IsGpuPreviewResourceContinuationState(
         state == ThumbnailState::Preparing ||
         state == ThumbnailState::WaitingForResources ||
         state == ThumbnailState::Rendering;
-}
-
-bool AssetThumbnailService::IsGpuPreviewResourceRequestFresh(
-    const std::string& cacheKey,
-    const AssetThumbnailRequest& request,
-    const bool force)
-{
-    const auto now = std::chrono::steady_clock::now();
-    auto& deferral = m_gpuPreviewResourcePendingDeferralsByCacheKey[cacheKey];
-    const bool sameRequest =
-        deferral.freshnessRequestRevision == request.requestRevision &&
-        deferral.freshnessRequestSessionId == request.requestSessionId;
-    if (!force && sameRequest &&
-        deferral.lastFreshnessCheckAt != std::chrono::steady_clock::time_point {} &&
-        now - deferral.lastFreshnessCheckAt < kGpuPreviewResourceFreshnessRecheckInterval)
-    {
-        return deferral.freshnessCurrent;
-    }
-
-    deferral.freshnessRequestRevision = request.requestRevision;
-    deferral.freshnessRequestSessionId = request.requestSessionId;
-    deferral.lastFreshnessCheckAt = now;
-    deferral.freshnessCurrent = IsThumbnailRequestStillFresh(request);
-    return deferral.freshnessCurrent;
 }
 
 void AssetThumbnailService::ClearGpuPreviewResourcePending(const std::string& cacheKey)

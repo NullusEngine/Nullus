@@ -638,7 +638,7 @@ private:
         uint64_t freshnessRequestRevision = 0u;
         uint64_t freshnessRequestSessionId = 0u;
         bool resourceWorkActive = false;
-        bool freshnessCurrent = false;
+        std::optional<AssetThumbnailCacheEvaluation> verifiedEvaluation;
     };
 
     struct GpuPreviewReadbackPendingDeferral
@@ -705,10 +705,6 @@ private:
     bool TryPublishResidentCompletionPromotion(
         const std::string& cacheKey,
         const AssetThumbnailRequest& request);
-    bool IsGpuPreviewResourceRequestFresh(
-        const std::string& cacheKey,
-        const AssetThumbnailRequest& request,
-        bool force);
     void ClearGpuPreviewResourcePending(const std::string& cacheKey);
     bool IsGpuPreviewEmptyFrameRetryReady(
         const GpuPreviewEmptyFrameDeferral& deferral) const;

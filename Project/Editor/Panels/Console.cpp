@@ -9,6 +9,7 @@
 #include <UI/Controls/TextField.h>
 #include <UI/Controls/StatusBarContent.h>
 #include <UI/Core/IdentityScope.h>
+#include <UI/Layout/UIScrollRegion.h>
 #include <UI/Text/TextLayoutEngine.h>
 
 #include <algorithm>
@@ -570,8 +571,9 @@ std::unique_ptr<UI::UIElement> Console::BuildContent(float width, float height)
     const float detailHeight = available * m_options.detailRatio;
     const float listHeight = available - detailHeight;
     const float rowHeight = 18.0f * m_options.lineCount + gap;
-    const float listLimit = (std::max)(0.0f, m_rows.size() * rowHeight - listHeight);
-    if (m_followBottom) m_listScroll = listLimit;
+    const UI::UIScrollRange listRange{static_cast<float>(m_rows.size()) * rowHeight, listHeight};
+    if (m_followBottom)
+        m_listScroll = listRange.Maximum();
     if (m_scrollToSelection)
     {
         const auto selected = std::find_if(m_rows.begin(), m_rows.end(), [](const auto& row) { return row.containsSelection; });
@@ -579,20 +581,16 @@ std::unique_ptr<UI::UIElement> Console::BuildContent(float width, float height)
             m_listScroll = static_cast<float>(selected - m_rows.begin()) * rowHeight - listHeight * 0.5f;
         m_scrollToSelection = false;
     }
-    m_listScroll = (std::clamp)(m_listScroll, 0.0f, listLimit);
     auto list = Region("log-list", 0, y, width, listHeight);
-    list->AddEventListener(UI::UIEventType::Scroll, [this, rowHeight, listLimit](UI::UIEvent& event) {
-        m_listScroll = (std::clamp)(m_listScroll + event.wheel * rowHeight, 0.0f, listLimit);
-        m_followBottom = m_listScroll >= listLimit;
+    UI::BindVerticalScroll(*list, listRange, m_listScroll, rowHeight, [this, listRange](UI::UIElement&)
+                           {
+        m_followBottom = m_listScroll >= listRange.Maximum();
         m_menuRowId = 0;
-        MarkContentDirty();
-        event.StopPropagation();
-    });
+        MarkContentDirty(); });
     if (m_rows.empty())
         AddPanelMessage(*list, "empty", m_model.Entries().empty() ? "No messages." : "No matching messages.", gap, gap, width - 2 * gap);
-    const size_t first = (std::min)(m_rows.size(), static_cast<size_t>(m_listScroll / rowHeight));
-    const size_t end = (std::min)(m_rows.size(), first + static_cast<size_t>(std::ceil(listHeight / rowHeight)) + 1);
-    for (size_t i = first; i < end; ++i)
+    const auto visibleRows = UI::UIVisibleRows::Calculate(m_rows.size(), rowHeight, m_listScroll, listHeight);
+    for (size_t i = visibleRows.first; i < visibleRows.end; ++i)
     {
         const auto& row = m_rows[i];
         const auto& entry = *row.entry;
@@ -690,14 +688,9 @@ std::unique_ptr<UI::UIElement> Console::BuildContent(float width, float height)
             if (finish == std::string::npos) break;
             start = finish + 1;
         }
-        const float detailLimit = (std::max)(0.0f, detailY - detailHeight);
-        m_detailScroll = (std::clamp)(m_detailScroll, 0.0f, detailLimit);
+        UI::BindVerticalScroll(*details, {detailY, detailHeight}, m_detailScroll, 22.0f, [this](UI::UIElement& viewport)
+                               { viewport.SetScrollOffset({0, m_detailScroll}); });
         details->SetScrollOffset({0, m_detailScroll});
-        details->AddEventListener(UI::UIEventType::Scroll, [this, detailLimit](UI::UIEvent& event) {
-            m_detailScroll = (std::clamp)(m_detailScroll + event.wheel * 22, 0.0f, detailLimit);
-            event.currentTarget->SetScrollOffset({0, m_detailScroll});
-            event.StopPropagation();
-        });
     }
     else AddPanelMessage(*details, "no-selection", "Select a message to see details.", gap, gap, width - 2 * gap);
     root->AddChild(std::move(details));

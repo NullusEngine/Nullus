@@ -39,7 +39,5 @@ private:
     bool m_missingOnly = false;
     float m_scrollY = 0.0f;
     float m_rasterScale = 1.0f;
-    float m_scrollLimit = 0.0f;
-    float m_rowHeight = 0.0f;
 };
 }

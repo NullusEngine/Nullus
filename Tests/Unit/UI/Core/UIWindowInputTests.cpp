@@ -1,4 +1,5 @@
 #include <UI/Controls/Button.h>
+#include <UI/Controls/ScrollView.h>
 #include <UI/Events/UIInputRouter.h>
 #include <UI/Events/UIWindowInput.h>
 #include <Input/InputSystem.h>
@@ -80,6 +81,35 @@ TEST(UIWindowInputTests, ShiftTabAndTabMoveFocusAcrossControls)
     ASSERT_TRUE(previous);
     EXPECT_TRUE(fields.router.Dispatch(*previous));
     EXPECT_EQ(fields.router.GetFocusedElement(), left);
+}
+
+TEST(UIWindowInputTests, InnerPanelGetsWheelBeforeParentAndHandsOffAtItsLimit)
+{
+    float offset = 0.0f;
+    UI::ScrollView outer("outer");
+    UI::ScrollViewOptions options;
+    options.region.size = {120, 100};
+    options.region.padding = {};
+    options.region.border = false;
+    outer.Synchronize(options);
+    outer.SetContentExtent({120, 300});
+    auto inner = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "inner");
+    UI::UILayoutParams layout;
+    layout.size = {100, 80};
+    inner->SetLayout(layout);
+    inner->SetInteractive(true);
+    UI::BindVerticalScroll(*inner, {100, 80}, offset, 20.0f, {});
+    outer.AddChild(std::move(inner));
+    outer.LayoutWith({120, 100});
+
+    UI::UIInputRouter router;
+    router.SetRoot(&outer);
+    ASSERT_TRUE(router.DispatchScroll({10, 10}, 1.0f));
+    EXPECT_FLOAT_EQ(offset, 20.0f);
+    EXPECT_FLOAT_EQ(outer.GetScrollOffset().y, 0.0f);
+    ASSERT_TRUE(router.DispatchScroll({10, 10}, 1.0f));
+    EXPECT_FLOAT_EQ(offset, 20.0f);
+    EXPECT_GT(outer.GetScrollOffset().y, 0.0f);
 }
 
 TEST(UIWindowInputTests, ModifiedWheelPreservesShortcutAndUsesTheMappedPointer)

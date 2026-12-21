@@ -89,6 +89,7 @@ namespace NLS::UI
             UIElement* element = nullptr;
             uint64_t identity = 0u;
             uint32_t clickCount = 1u;
+            NLS::Maths::Vector2 pressPosition{};
             UIElementType type{};
             std::string name;
 

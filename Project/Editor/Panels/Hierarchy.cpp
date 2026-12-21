@@ -51,6 +51,7 @@
 #include <UI/Controls/PanelTreeBuilders.h>
 #include <UI/Controls/TextField.h>
 #include <UI/Core/VisualPanel.h>
+#include <UI/Layout/UIScrollRegion.h>
 
 #include <algorithm>
 #include <array>
@@ -538,7 +539,7 @@ void Hierarchy::SetScrollOffset(const float offset)
     if (!std::isfinite(offset))
         return;
     const float contentHeight = static_cast<float>(m_displayedRowCount) * kRowHeight;
-    m_treeState.scrollOffset = std::clamp(offset, 0.0f, std::max(0.0f, contentHeight - m_viewport.height));
+    m_treeState.scrollOffset = UI::UIScrollRange{contentHeight, m_viewport.height}.Clamp(offset);
 }
 
 void Hierarchy::SetExpanded(const uint64_t identity, const bool expanded)
@@ -609,11 +610,8 @@ void Hierarchy::EnsureRowVisible(const uint64_t identity)
     if (it == m_displayIndexByIdentity.end() || m_viewport.height <= 0.0f)
         return;
     const float rowTop = static_cast<float>(it->second) * kRowHeight;
-    const float bottom = rowTop + kRowHeight;
-    if (rowTop < GetScrollOffset())
-        SetScrollOffset(rowTop);
-    else if (bottom > GetScrollOffset() + m_viewport.height)
-        SetScrollOffset(bottom - m_viewport.height);
+    const UI::UIScrollRange range{static_cast<float>(m_displayedRowCount) * kRowHeight, m_viewport.height};
+    SetScrollOffset(range.Reveal(GetScrollOffset(), rowTop, rowTop + kRowHeight));
 }
 
 bool Hierarchy::MoveSelection(const int offset)
@@ -1730,12 +1728,11 @@ std::unique_ptr<UI::UIElement> Hierarchy::BuildContent(const float width, const 
     viewport->SetInteractive(true);
     viewport->SetFocusable(true);
     Place(*viewport, 0.0f, m_viewport.y, rowWidth, m_viewport.height, true);
-    viewport->AddEventListener(UI::UIEventType::Scroll, [this](UI::UIEvent& event) {
+    const UI::UIScrollRange scrollRange{contentHeight, m_viewport.height};
+    UI::BindVerticalScroll(*viewport, scrollRange, m_treeState.scrollOffset, kRowHeight * 3.0f, [this](UI::UIElement&)
+                           {
         if (m_renameIdentity)
-            EndRename(true);
-        SetScrollOffset(GetScrollOffset() + event.wheel * kRowHeight * 3.0f);
-        event.StopPropagation();
-    });
+            EndRename(true); });
     viewport->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent& event) {
         if (event.target == event.currentTarget)
             ClearSelection();
@@ -1754,7 +1751,7 @@ std::unique_ptr<UI::UIElement> Hierarchy::BuildContent(const float width, const 
         // A Scroller starts hidden until BindScrollView reveals it; this bar is driven manually.
         scrollbar->SetVisible(true);
         scrollbar->SetPageSize(m_viewport.height / contentHeight);
-        const float maxOffset = std::max(0.0f, contentHeight - m_viewport.height);
+        const float maxOffset = scrollRange.Maximum();
         scrollbar->SetFieldValue(maxOffset > 0.0f ? m_drawnScrollOffset / maxOffset : 0.0f);
         scrollbar->OnValueChanged = [this, maxOffset](float value)
         {
@@ -1812,7 +1809,7 @@ void Hierarchy::UpdateContent(UI::UIElement& root, float, float)
 
     m_drawnScrollOffset = GetScrollOffset();
     PopulateViewport(*viewport);
-    const float maxOffset = static_cast<float>(m_displayedRowCount) * kRowHeight - m_viewport.height;
+    const float maxOffset = UI::UIScrollRange{static_cast<float>(m_displayedRowCount) * kRowHeight, m_viewport.height}.Maximum();
     scrollbar->SetFieldValue(maxOffset > 0.0f ? m_drawnScrollOffset / maxOffset : 0.0f);
 }
 
@@ -1844,9 +1841,9 @@ void Hierarchy::PopulateViewport(UI::UIElement& viewport)
         ? Core::ServiceLocator::Get<EditorActions>().GetPanelsManager().TryGetPanelAs<SceneView>("Scene View")
         : nullptr;
     const std::unordered_set<uint64_t> selected(m_treeState.selectedIds.begin(), m_treeState.selectedIds.end());
-    const auto count = rows.size();
-    const auto first = std::min(count, static_cast<size_t>(m_drawnScrollOffset / kRowHeight));
-    const auto end = std::min(count, static_cast<size_t>(std::ceil((m_drawnScrollOffset + m_viewport.height) / kRowHeight)));
+    const auto visibleRows = UI::UIVisibleRows::Calculate(rows.size(), kRowHeight, m_drawnScrollOffset, m_viewport.height);
+    const auto first = visibleRows.first;
+    const auto end = visibleRows.end;
     const auto& children = viewport.GetChildren();
     for (size_t index = children.size(); index > 0u; --index)
     {

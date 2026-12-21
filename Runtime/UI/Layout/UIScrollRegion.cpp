@@ -6,6 +6,23 @@
 
 namespace NLS::UI
 {
+void BindVerticalScroll(UIElement& viewport, const UIScrollRange range, float& offset, const float step,
+                        std::function<void(UIElement&)> changed)
+{
+    offset = range.Clamp(offset);
+    const auto scroll = [range, &offset, step, changed = std::move(changed)](UIEvent& event)
+    {
+        const auto next = range.Advance(offset, event.wheel, step);
+        if (offset == next)
+            return;
+        offset = next;
+        event.StopPropagation();
+        if (changed)
+            changed(*event.currentTarget);
+    };
+    viewport.AddEventListener(UIEventType::Scroll, scroll);
+}
+
     std::unique_ptr<UIElement> BuildScrollRegion(
         const UIScrollRegionSpec& spec,
         NLS::Maths::Vector2* outContentOffset,

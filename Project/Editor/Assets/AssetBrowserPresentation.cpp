@@ -1,4 +1,5 @@
 #include "Assets/AssetBrowserPresentation.h"
+#include <UI/Layout/UIScrollRange.h>
 #include "Scripting/EditorScriptHost.h"
 #include "Core/Filesystem/FileSystemQuery.h"
 
@@ -1367,8 +1368,7 @@ float AssetBrowserGridLayout::Reveal(size_t index, float offset, float viewportH
     const float padding = (std::min)(verticalSpacing, (std::max)(0.0f, (viewportHeight - cellHeight) * 0.5f));
     const float top = rect.min.y - padding;
     const float bottom = rect.max.y + padding;
-    const float next = (std::min)(top, (std::max)(offset, bottom - viewportHeight));
-    return (std::clamp)(next, 0.0f, (std::max)(0.0f, contentHeight - viewportHeight));
+    return UI::UIScrollRange{contentHeight, viewportHeight}.Reveal(offset, top, bottom);
 }
 
 float AssetBrowserGridLayout::ReflowOffset(const AssetBrowserGridLayout& previous, float offset, size_t itemCount) const

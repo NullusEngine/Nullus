@@ -138,6 +138,7 @@
 #include "GameObject.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "SceneSystem/SceneManager.h"
+#include <UI/Layout/UIScrollRange.h>
 #include <UI/Rendering/UiDrawDataSnapshot.h>
 #include <Rendering/RHI/Core/RHIRenderSurfaceConvention.h>
 #include "Rendering/Context/Driver.h"
@@ -6002,11 +6003,12 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     const float gridPitchY = gridLayout.RowPitch();
     const size_t columns = gridLayout.columns;
     const size_t rows = gridLayout.rows;
-    const float maximum = (std::max)(0.0f, gridLayout.contentHeight - gridHeight);
+    const UI::UIScrollRange scrollRange{gridLayout.contentHeight, gridHeight};
+    const float maximum = scrollRange.Maximum();
     m_gridOffset = gridLayout.ReflowOffset(m_gridLayout, m_gridOffset, m_projectDisplayItems.size());
     m_gridLayout = gridLayout;
     m_gridViewportHeight = gridHeight;
-    m_gridOffset = (std::clamp)(m_gridOffset, 0.0f, maximum);
+    m_gridOffset = scrollRange.Clamp(m_gridOffset);
     if (m_revealSelectedItem && m_selectedProjectItem && gridHeight > 0.0f && !m_currentFolderItemsRefresh && !m_pendingCurrentFolderItemsRefresh)
     {
         const auto selected = std::find_if(m_projectDisplayItems.begin(), m_projectDisplayItems.end(), [&](const auto& entry)
@@ -6018,7 +6020,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         }
         m_revealSelectedItem = false;
     }
-    grid->AddEventListener(UI::UIEventType::Scroll, [this, maximum, saveThumbnailSize](UI::UIEvent& event)
+    grid->AddEventListener(UI::UIEventType::Scroll, [this, scrollRange, saveThumbnailSize](UI::UIEvent& event)
                            {
         if ((event.modifiers & (UI::UIInputModifierControl | UI::UIInputModifierSuper)) != 0u && event.wheel != 0.0f &&
             (m_twoColumnLayout || HasActiveSearch()))
@@ -6032,15 +6034,18 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         }
         else
         {
-            m_gridOffset = (std::clamp)(m_gridOffset + event.wheel * 45.0f, 0.0f, maximum);
+            const auto next = scrollRange.Advance(m_gridOffset, event.wheel, 45.0f);
+            if (next == m_gridOffset)
+                return;
+            m_gridOffset = next;
         }
         m_assetBrowserInteractiveUntil = BrowserSeconds() + kAssetBrowserScrollIdleDelaySeconds;
         event.StopPropagation(); });
     std::vector<AssetBrowserItem> visible;
     std::vector<AssetBrowserItem> prefetch;
-    const size_t first = static_cast<size_t>((std::max)(0.0f, m_gridOffset - gridLayout.margin) / gridPitchY);
-    const float visibleExtent = (std::max)(0.0f, m_gridOffset + gridHeight - gridLayout.margin);
-    const size_t limit = (std::min)(rows, static_cast<size_t>(std::ceil(visibleExtent / gridPitchY)));
+    const auto visibleRows = UI::UIVisibleRows::Calculate(rows, gridPitchY, m_gridOffset - gridLayout.margin, gridHeight);
+    const auto first = visibleRows.first;
+    const auto limit = visibleRows.end;
     if (!listMode && gridHeight > 0.0f && first < limit)
     {
         const auto addAdjacentRow = [&](size_t rowIndex)

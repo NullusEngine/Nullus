@@ -231,6 +231,7 @@ namespace NLS::UI
         event.timestamp = timestamp;
         event.modifiers = modifiers;
         event.clickCount = input.clickCount;
+        auto* releasedOver = target;
         if (type == UIEventType::PointerDown)
         {
             if (event.clickCount > 1u && m_previousPress.element)
@@ -244,12 +245,15 @@ namespace NLS::UI
         else if (type == UIEventType::PointerUp)
         {
             if (const auto pressed = m_pointerDownTargets.find(pointerId); pressed != m_pointerDownTargets.end())
+            {
                 event.clickCount = pressed->second.clickCount;
+                // A captured control can move during a rebuild while the pointer stays still.
+                if (capture != m_pointerCapture.end() && pressed->second.pressPosition != position)
+                    releasedOver = HitTest(position);
+            }
         }
         else if (type == UIEventType::PointerCancel)
             m_previousPress = {};
-        // Capture delivers the release to the owner even when the pointer left it.
-        auto* releasedOver = type == UIEventType::PointerUp && capture != m_pointerCapture.end() ? HitTest(position) : target;
         const bool dispatched = DispatchToTarget(event, target);
 
         if (type == UIEventType::PointerDown)
@@ -260,6 +264,7 @@ namespace NLS::UI
             auto& pressed = m_pointerDownTargets[pointerId];
             pressed.Bind(target);
             pressed.clickCount = event.clickCount;
+            pressed.pressPosition = position;
             if (event.requestPointerCapture) CapturePointer(pointerId, *target);
             target->SetPressed(true);
             Focus(target->IsFocusable() ? target : nullptr);
@@ -423,21 +428,13 @@ namespace NLS::UI
         auto* target = HitTest(position);
         // Static labels and empty space are not pointer targets, but they still sit inside a scroll view.
         UIElement* scrollTarget = target != nullptr ? target : FindScrollContainerAt(m_root, position);
-        // Nearest scrolling ancestor owns the wheel gesture. A row inside a
-        // region is the hit target, so asking only the target would leave the
-        // region inert while the wheel appeared to do nothing.
-        for (auto* element = scrollTarget; element != nullptr; element = element->GetParent())
-        {
-            if (element->ApplyWheel(wheel))
-                return true;
-        }
         UIEvent event;
         event.type = UIEventType::Scroll;
         event.position = position;
         event.wheel = wheel;
         event.modifiers = modifiers;
         event.timestamp = timestamp;
-        return target ? (DispatchToTarget(event, target) || event.consumed) : false;
+        return DispatchToTarget(event, scrollTarget);
     }
 
     bool UIInputRouter::DispatchKey(
@@ -679,12 +676,22 @@ namespace NLS::UI
         }
         for (auto iterator = path.rbegin(); iterator != path.rend() && !event.propagationStopped; ++iterator)
         {
-            if (*iterator == target)
-                continue;
-            event.phase = UIEventPhase::Bubble;
-            event.currentTarget = *iterator;
-            (*iterator)->InvokeEventListeners(event, false);
+            auto* current = *iterator;
+            if (current != target)
+            {
+                event.phase = UIEventPhase::Bubble;
+                event.currentTarget = current;
+                current->InvokeEventListeners(event, false);
+            }
+            if (event.type == UIEventType::Scroll && !event.defaultPrevented)
+            {
+                // A collection can rebuild its children while scrolling, invalidating the original hit target.
+                if (event.consumed || current->ApplyWheel(event.wheel))
+                    return true;
+            }
         }
+        if (event.type == UIEventType::Scroll)
+            return true;
         if (!event.defaultPrevented)
         {
             event.phase = UIEventPhase::DefaultAction;

@@ -2,7 +2,9 @@
 
 #include "UI/UIDef.h"
 #include "UI/Layout/UICommon.h"
+#include "UI/Layout/UIScrollRange.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -79,4 +81,15 @@ class UIElement;
         const UIScrollRegionSpec& spec,
         NLS::Maths::Vector2* outContentOffset = nullptr,
         NLS::Maths::Vector2* outExtent = nullptr);
+
+    /**
+     * @brief Routes vertical wheel travel for a panel that owns a virtual viewport.
+     * @param viewport Element receiving scroll events.
+     * @param range Current content and viewport extents.
+     * @param offset Panel-owned position that must outlive the element.
+     * @param step Logical units per wheel unit.
+     * @param changed Updates the panel after the position changes.
+     */
+    NLS_UI_API void BindVerticalScroll(UIElement& viewport, UIScrollRange range, float& offset, float step,
+                                       std::function<void(UIElement&)> changed);
 }

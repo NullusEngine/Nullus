@@ -8,6 +8,7 @@
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Core/IdentityScope.h"
+#include "UI/Layout/UIScrollRegion.h"
 
 #include <algorithm>
 #include <array>
@@ -250,9 +251,7 @@ std::unique_ptr<UI::UIElement> IconBrowser::BuildContent(float width, float heig
 
     const auto rows = (visible.size() + columns - 1) / columns;
     const float gridHeight = static_cast<float>(rows) * cellHeight;
-    m_scrollLimit = std::max(0.0f, gridHeight + gap + static_cast<float>(details.size()) * lineHeight - available);
-    m_rowHeight = cellHeight;
-    m_scrollY = std::clamp(m_scrollY, 0.0f, m_scrollLimit);
+    const UI::UIScrollRange scrollRange{gridHeight + gap + static_cast<float>(details.size()) * lineHeight, available};
     auto scroll = std::make_unique<UI::ScrollView>("results");
     scroll->SetIdentity(identity("results"));
     UI::UILayoutParams region;
@@ -261,15 +260,10 @@ std::unique_ptr<UI::UIElement> IconBrowser::BuildContent(float width, float heig
     region.offsetMin = {0, y};
     region.clipChildren = true;
     scroll->SetLayout(region);
-    // The view virtualizes rows using m_scrollY. Consume wheel travel here and keep the viewport itself fixed.
-    scroll->AddEventListener(UI::UIEventType::Scroll, [this](UI::UIEvent& event) {
-        m_scrollY = std::clamp(m_scrollY + event.wheel * m_rowHeight, 0.0f, m_scrollLimit);
-        event.currentTarget->SetScrollOffset({});
-        event.StopPropagation();
-    });
-    const size_t first = std::min(rows, static_cast<size_t>(m_scrollY / cellHeight));
-    const size_t end = std::min(rows, first + static_cast<size_t>(std::ceil(available / cellHeight)) + 1);
-    for (size_t row = first; row < end; ++row)
+    UI::BindVerticalScroll(*scroll, scrollRange, m_scrollY, cellHeight, [](UI::UIElement& viewport)
+                           { viewport.SetScrollOffset({}); });
+    const auto visibleRows = UI::UIVisibleRows::Calculate(rows, cellHeight, m_scrollY, available);
+    for (size_t row = visibleRows.first; row < visibleRows.end; ++row)
     {
         const float top = row * cellHeight - m_scrollY;
         for (size_t column = 0; column < columns && row * columns + column < visible.size(); ++column)

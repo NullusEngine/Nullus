@@ -209,6 +209,8 @@ Windowed controls in Launcher and Editor receive pointer, keyboard and text even
 
 In a focused text field, use Ctrl+A to select all, Ctrl+C, Ctrl+X and Ctrl+V to copy, cut and paste, and Ctrl+Z to undo the last edit. Ctrl+Backspace and Ctrl+Delete remove a word. Text typed, pasted or committed by an IME follows the same character filter and UTF-8 byte limit. Each accepted replacement counts as one undo step. Committing or cancelling the edit ends its undo history. Masked fields block copying and cutting. Launcher, Editor and Game use `UIClipboardSystem::BindWindow` to connect the host clipboard on Windows.
 
+Lists, trees and tables keep partially visible rows at both edges when scrolling. In nested views, the inner view uses the wheel first. At its limit, the parent can continue scrolling. Virtualized panels can use `BindVerticalScroll` to bind a panel-owned offset and `UIVisibleRows::Calculate` to obtain the visible and overscan intervals. Both intervals exclude the end index.
+
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
 After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.

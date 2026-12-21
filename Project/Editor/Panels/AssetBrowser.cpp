@@ -2995,8 +2995,6 @@ void AssetBrowser::ConsumeWatcherChangesAndSchedulePreimport()
 
 void AssetBrowser::RequestRefresh()
 {
-    if (m_folderMoves.empty())
-        m_preparedMove = {};
     m_refreshRequested = true;
     const double now = BrowserSeconds();
     m_refreshRequestedAfter = (std::max)(

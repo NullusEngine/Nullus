@@ -484,10 +484,30 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
         entry->input.Dispatch(inputSystem, text, entry->windowId, {{scale, scale}}, deliver, stateChange);
         if (dismissed)
         {
+            // The press that closed the menu is still a menu click. Swallow the matching release
+            // so the panel under the pointer does not see a completed click of its own.
+            m_swallowClickUntilRelease = true;
+            m_swallowClickReleaseSeen = false;
             Dismiss(*entry);
             continue;
         }
         ++index;
+    }
+    // Clear the guard once the button that dismissed the menu has been released, but only on the
+    // frame after the release: the scene reads raw mouse state while it paints, which happens
+    // later in this same frame, so clearing immediately would re-arm the click for the panel
+    // underneath.
+    if (m_swallowClickUntilRelease)
+    {
+        const auto buttons = inputSystem.GetDirectButtons(NLS::Input::DeviceKind::Mouse);
+        const bool held = !buttons.empty() && buttons[0];
+        if (!held)
+        {
+            if (m_swallowClickReleaseSeen)
+                m_swallowClickUntilRelease = false;
+            else
+                m_swallowClickReleaseSeen = true;
+        }
     }
 #else
     (void)inputSystem;

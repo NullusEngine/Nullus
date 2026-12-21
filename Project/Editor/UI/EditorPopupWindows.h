@@ -80,6 +80,14 @@ public:
     [[nodiscard]] bool IsPopupPanel(const NLS::UI::Panel& panel) const;
     [[nodiscard]] bool IsShowing() const;
     [[nodiscard]] bool HasWindowFor(const NLS::UI::Panel& panel) const;
+    /**
+     * @brief Reports whether the current mouse gesture started on a popup surface.
+     * @return True from the press that dismissed a menu until the button is released.
+     * @note The menu closes on the press, but the matching release still belongs to the menu
+     *       click: the panel underneath must not read the completed press-and-release pair as its
+     *       own click, or a menu click selects whatever sits behind the menu.
+     */
+    [[nodiscard]] bool SwallowsCurrentClick() const { return m_swallowClickUntilRelease; }
 
 private:
     struct Entry
@@ -134,5 +142,11 @@ private:
     std::vector<RefusedPanel> m_refusedPanels;
     uint64_t m_syncSerial = 0u;
     static constexpr uint64_t kRefusedPanelRetrySyncs = 120u;
+    // Set when a popup dismisses itself on a press. The release that follows belongs to that
+    // press, not to whatever panel lies under the menu, so the scene must not act on it.
+    bool m_swallowClickUntilRelease = false;
+    // The release has been observed; the guard is dropped on the next dispatch so the frame that
+    // paints the release still sees it.
+    bool m_swallowClickReleaseSeen = false;
 };
 } // namespace NLS::Editor

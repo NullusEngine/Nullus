@@ -3973,7 +3973,8 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
     }
     if (auto* topBar = m_panelsManager.TryGetPanelAs<EditorTopBar>("Editor Top Bar"))
         topBar->DrainMenuActions();
-    if (auto* popup = m_panelsManager.TryGetPanelAs<MenuBar>("Editor Menu"))
+    auto* popup = m_panelsManager.TryGetPanelAs<MenuBar>("Editor Menu");
+    if (popup != nullptr)
     {
         auto& registry = m_panelsManager.GetRegistry();
         for (const auto& panel : registry.GetPanels())
@@ -3995,10 +3996,15 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         const EditorCameraPerformanceStageScope stageScope(EditorCameraPerformanceStage::SceneViewUpdate);
         if (auto* sceneView = m_panelsManager.TryGetPanelAs<SceneView>("Scene View"))
         {
-            // The popup lives in its own HWND, so its clicks never reach the panel; the physical
-            // pointer still lands inside the viewport, and without this the menu click would also
-            // pick and select the object behind it.
-            const bool popupOwnsPointer = m_popupWindows != nullptr && m_popupWindows->IsShowing();
+            // A menu is a separate HWND, so its clicks never reach the panel, but the physical
+            // pointer still sits inside the viewport; the selection gesture and the picking
+            // readback both read raw mouse state, so the object behind the menu would be picked
+            // too. The press that closes the menu still belongs to the menu click, so the guard
+            // has to cover the release as well: the menu is already gone by then.
+            const bool menuOpen = popup != nullptr && popup->IsOpened();
+            const bool menuClickInFlight = m_popupWindows != nullptr && m_popupWindows->SwallowsCurrentClick();
+            const bool popupOwnsPointer = menuOpen || menuClickInFlight ||
+                (m_popupWindows != nullptr && m_popupWindows->IsShowing());
             sceneView->SetPopupCoversViewport(popupOwnsPointer);
             const bool nativeConsumed = m_nativeDockAreas != nullptr && m_nativeDockAreas->ConsumedPointerInput();
             const bool uiConsumedPointer = popupOwnsPointer || m_canvasInput.ConsumedPointerInput() || nativeConsumed;

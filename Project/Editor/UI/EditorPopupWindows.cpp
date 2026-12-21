@@ -4,7 +4,6 @@
 
 #include "UI/EditorUiOverlayPresenter.h"
 #include "UI/Events/InputEventQueue.h"
-#include "UI/Events/UITextInput.h"
 #include "UI/Layout/UICommon.h"
 #include "UI/Panels/Panel.h"
 #include "UI/Rendering/UIDrawSnapshot.h"
@@ -15,7 +14,6 @@
 #include "Rendering/Context/DriverAccess.h"
 #include "Windowing/Inputs/PlatformInputBackend.h"
 #include "Windowing/Inputs/TextInputService.h"
-#include "Windowing/Inputs/WindowKeyToUiKey.h"
 #include "Windowing/Settings/WindowSettings.h"
 #include "Windowing/Window.h"
 
@@ -182,11 +180,8 @@ void EditorPopupWindows::UpdateWindow(Entry& entry)
     const float dpiScale = EditorUiScale::FromWindow(m_mainWindow).clientPerPoint;
     const auto previousRect = entry.hostRect;
     entry.hostRect = entry.panel != nullptr ? entry.panel->GetRect() : entry.hostRect;
-    if (entry.hasPointer)
-    {
-        entry.pointer.x += previousRect.x - entry.hostRect.x;
-        entry.pointer.y += previousRect.y - entry.hostRect.y;
-    }
+    if (const auto& pointer = entry.input.Pointer())
+        entry.input.SetPointer(*pointer + NLS::Maths::Vector2{previousRect.x - entry.hostRect.x, previousRect.y - entry.hostRect.y});
     entry.logicalWidth = (std::max)(1.0f, entry.hostRect.width);
     entry.logicalHeight = (std::max)(1.0f, entry.hostRect.height);
     const uint32_t width = PhysicalExtent(entry.logicalWidth, dpiScale);
@@ -268,9 +263,7 @@ bool EditorPopupWindows::Show(NLS::UI::Panel& panel, const NLS::Maths::Rect host
     entry->open = true;
     // A reused window starts the new opening with no pointer history: the position the last
     // opening ended on would otherwise be dispatched as this menu's first hover.
-    entry->hasPointer = false;
-    entry->primaryDown = false;
-    entry->lastInputSequence = m_inputSystem.GetEventPumpSequence();
+    entry->input.Reset(m_inputSystem.GetEventPumpSequence());
     UpdateWindow(*entry);
     return true;
 }
@@ -314,8 +307,6 @@ void EditorPopupWindows::Dismiss(Entry& entry)
     // ContainerWindow keeps a popup menu window alive across openings for the same reason, and
     // recreating an HWND plus its DXGI swapchain costs far more than one ShowWindow.
     entry.open = false;
-    entry.primaryDown = false;
-    entry.hasPointer = false;
     ReleaseCaptureFor(entry);
     if (entry.window != nullptr)
         entry.window->Hide();
@@ -436,7 +427,6 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
 {
 #ifdef _WIN32
     const float dpiScale = EditorUiScale::FromWindow(m_mainWindow).clientPerPoint;
-    const uint64_t through = inputSystem.GetEventPumpSequence();
     for (size_t index = 0u; index < m_entries.size();)
     {
         Entry* entry = m_entries[index].get();
@@ -447,128 +437,43 @@ void EditorPopupWindows::DispatchInput(const NLS::Input::InputSystem& inputSyste
             continue;
         }
         bool dismissed = false;
-        bool focused = UI::UITextInput::WasFocused(inputSystem, entry->windowId, entry->lastInputSequence);
-        UI::UITextInput textInput(text, entry->windowId, entry->lastInputSequence);
-        const auto dispatch = [entry](const UI::UIInputEvent& event)
-        { entry->panel->DispatchAt(event); };
-        for (const auto& raw : inputSystem.GetEvents())
+        const auto deliver = [&](const UI::UIInputEvent& event)
         {
-            if (raw.window != entry->windowId || raw.sequence <= entry->lastInputSequence)
-                continue;
-            if (raw.sequence > through)
-                break;
-            textInput.DispatchThrough(raw.sequence, focused, dispatch);
-            if (raw.type == NLS::Input::InputEventType::FocusGained)
+            if (event.device == UI::UIInputDevice::Mouse)
             {
-                focused = true;
-                continue;
-            }
-            if (raw.type == NLS::Input::InputEventType::FocusLost)
-            {
-                Dismiss(*entry);
-                dismissed = true;
-                break;
-            }
-            const auto* device = inputSystem.FindDevice(raw.device);
-            if (device == nullptr || device->descriptor.kind == NLS::Input::DeviceKind::Gamepad)
-                continue;
-            const bool pointer = device->descriptor.kind == NLS::Input::DeviceKind::Mouse;
-            NLS::UI::UIInputEvent event;
-            event.device = pointer ? NLS::UI::UIInputDevice::Mouse : NLS::UI::UIInputDevice::Keyboard;
-            event.timestamp = raw.sequence;
-            event.deviceId = raw.device.value;
-            event.modifiers = raw.modifiers;
-            if (pointer)
-            {
-                if (raw.type == NLS::Input::InputEventType::PointerMove)
-                {
-                    entry->pointer = { static_cast<float>(raw.x) / dpiScale,
-                        static_cast<float>(raw.y) / dpiScale };
-                    entry->hasPointer = true;
-                }
-                event.position = entry->pointer;
-                if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                    entry->primaryDown = true;
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                    entry->primaryDown = false;
-                if (raw.type == NLS::Input::InputEventType::PointerMove)
-                    event.type = NLS::UI::UIEventType::PointerMove;
-                else if (raw.type == NLS::Input::InputEventType::Wheel)
-                {
-                    event.type = NLS::UI::UIEventType::Scroll;
-                    event.wheel = -static_cast<float>(raw.y);
-                }
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                {
-                    event.type = NLS::UI::UIEventType::PointerDown;
-                    event.mouseButton = 0u;
-                }
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                {
-                    event.type = NLS::UI::UIEventType::PointerUp;
-                    event.mouseButton = 0u;
-                }
-                else if (raw.control == 1 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                    event.type = NLS::UI::UIEventType::ContextMenu;
-                else if (raw.control == 2 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                {
-                    event.type = NLS::UI::UIEventType::PointerDown;
-                    event.mouseButton = 2u;
-                }
-                else if (raw.control == 2 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                {
-                    event.type = NLS::UI::UIEventType::PointerUp;
-                    event.mouseButton = 2u;
-                }
-                else
-                    continue;
-
                 const bool pressed = event.type == NLS::UI::UIEventType::PointerDown
                                      || event.type == NLS::UI::UIEventType::ContextMenu;
-                const bool outside = entry->pointer.x < 0.0f || entry->pointer.y < 0.0f
-                                     || entry->pointer.x >= entry->logicalWidth || entry->pointer.y >= entry->logicalHeight;
+                const bool outside = event.position.x < 0.0f || event.position.y < 0.0f
+                                     || event.position.x >= entry->logicalWidth || event.position.y >= entry->logicalHeight;
                 const auto* menu = pressed ? dynamic_cast<const MenuBar*>(entry->panel) : nullptr;
-                const auto point = entry->pointer + NLS::Maths::Vector2{entry->hostRect.x, entry->hostRect.y};
+                const auto point = event.position + NLS::Maths::Vector2{entry->hostRect.x, entry->hostRect.y};
                 const bool outsideMenu = menu && std::none_of(menu->GetPopupRects().begin(), menu->GetPopupRects().end(), [point](const auto& rect)
                                                               { return NLS::UI::ContainsPoint(rect, point); });
-                if (pressed && (outside || outsideMenu))
-                {
-                    Dismiss(*entry);
-                    dismissed = true;
-                    break;
-                }
+                dismissed = pressed && (outside || outsideMenu);
             }
-            else
+            else if (event.type == NLS::UI::UIEventType::KeyDown && event.keyCode == 27u)
             {
-                if (raw.type == NLS::Input::InputEventType::ButtonUp)
-                    event.type = NLS::UI::UIEventType::KeyUp;
-                else if (raw.type == NLS::Input::InputEventType::ButtonDown ||
-                    raw.type == NLS::Input::InputEventType::ButtonRepeat)
-                {
-                    event.type = NLS::UI::UIEventType::KeyDown;
-                    event.isRepeat = raw.type == NLS::Input::InputEventType::ButtonRepeat;
-                }
-                else
-                    continue;
-                event.keyCode = NLS::Windowing::WindowKeyToUiKey(raw.control);
-                if (event.type == NLS::UI::UIEventType::KeyDown && event.keyCode == 27u)
-                {
-                    const auto* menu = dynamic_cast<const MenuBar*>(entry->panel);
-                    if (menu == nullptr || menu->GetPopupRects().size() <= 1u)
-                    {
-                        Dismiss(*entry);
-                        dismissed = true;
-                        break;
-                    }
-                }
+                const auto* menu = dynamic_cast<const MenuBar*>(entry->panel);
+                dismissed = !menu || menu->GetPopupRects().size() <= 1u;
             }
-            dispatch(event);
-        }
+            if (!dismissed)
+                entry->panel->DispatchAt(event);
+            return !dismissed && entry->open;
+        };
+        const auto stateChange = [&](Input::InputEventType type, uint64_t)
+        {
+            dismissed = type == Input::InputEventType::FocusLost;
+            if (!dismissed && type != Input::InputEventType::FocusGained)
+                entry->panel->CancelInputAt();
+            return !dismissed;
+        };
+        const float scale = 1.0f / dpiScale;
+        entry->input.Dispatch(inputSystem, text, entry->windowId, {{scale, scale}}, deliver, stateChange);
         if (dismissed)
+        {
+            Dismiss(*entry);
             continue;
-
-        textInput.DispatchThrough(through, focused, dispatch);
-        entry->lastInputSequence = through;
+        }
         ++index;
     }
 #else

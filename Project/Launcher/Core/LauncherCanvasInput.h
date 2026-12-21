@@ -2,7 +2,7 @@
 
 #include <Input/InputTypes.h>
 #include <UI/Panels/UiViewScale.h>
-#include <Windowing/Inputs/PointerClickTracker.h>
+#include <UI/Events/UIWindowInput.h>
 #include <Windowing/Inputs/TextInputService.h>
 #include <span>
 
@@ -42,10 +42,7 @@ public:
     [[nodiscard]] bool ConsumedPointerInput() const { return m_consumedPointer; }
 
 private:
-    uint64_t m_lastSequence = 0;
-    Maths::Vector2 m_pointer{};
-    bool m_hasPointer = false;
-    Windowing::PointerClickTracker m_pointerClicks;
+    UI::UIWindowInput m_input;
     bool m_consumedKeyboard = false;
     bool m_consumedPointer = false;
 };

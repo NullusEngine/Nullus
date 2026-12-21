@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PlatformDef.h"
 #include <Math/Vector2.h>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,15 @@ namespace NLS::Windowing
 class PointerClickTracker final
 {
 public:
+    /**
+     * @brief Counts native presses using the system's double-click settings.
+     * @param seconds Timestamp of the original input sample in seconds.
+     * @param position Pointer in native client coordinates.
+     * @param button Native mouse button.
+     * @return Consecutive press count from one to three.
+     */
+    NLS_PLATFORM_API uint32_t Press(double seconds, Maths::Vector2 position, uint32_t button);
+
     uint32_t Press(uint64_t timeMs, Maths::Vector2 position, uint32_t button,
         uint64_t intervalMs, Maths::Vector2 distance)
     {

@@ -1100,7 +1100,7 @@ bool DockArea::UpdateTabDrag(const NLS::Maths::Vector2 point)
         if (dx * dx + dy * dy <= 99.0f)
             return true;
         m_draggingTab = true;
-        m_lastTabPress = {};
+        m_lastTabPressPane = static_cast<std::size_t>(-1);
         if (m_tabDraggingHandler && m_dragView != nullptr)
             m_tabDraggingHandler(*m_dragView);
         if (!m_draggingTab || m_dragView == nullptr)
@@ -1709,14 +1709,10 @@ bool DockArea::Dispatch(const UIInputEvent& input)
             const bool onHeader = PointInside(bounds, input.position) && input.position.y < bounds.y + contentTop;
             if (onHeader && input.mouseButton == 0u)
             {
-                const auto now = std::chrono::steady_clock::now();
-                const bool doubleClick = input.clickCount >= 2u
-                                         || (pane == m_lastTabPressPane && now - m_lastTabPress < std::chrono::milliseconds(400));
+                const bool doubleClick = input.clickCount == 2u && (m_lastTabPressPane == static_cast<std::size_t>(-1) || m_lastTabPressPane == pane);
                 m_lastTabPressPane = pane;
-                m_lastTabPress = now;
                 if (doubleClick)
                 {
-                    m_lastTabPress = {};
                     ResetDragState();
                     auto* selected = pane < m_panes.size() ? m_panes[pane] : GetSelected();
                     if (selected)

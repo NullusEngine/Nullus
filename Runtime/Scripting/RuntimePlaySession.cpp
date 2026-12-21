@@ -164,7 +164,7 @@ ScriptStatus RuntimePlaySession::Begin(ScriptRuntime& scripts, Engine::SceneMana
     m_focused=false;
     m_endStarted=false;
     m_stepInputActive = false;
-    m_hasUiPointer = false;
+    m_windowInput.Reset();
     m_compositionSequence = 0;
     m_inputFrame = UINT64_MAX;
     if (m_inputSystem)
@@ -286,7 +286,9 @@ void RuntimePlaySession::TickFrame(float unscaledDeltaTime, bool singleStep)
         };
         if (input->hasOrderedEvents && m_inputSystem)
         {
-            auto pointerPosition = m_hasUiPointer ? m_uiPointer : NLS::Maths::Vector2{input->position.x, input->position.y};
+            if (!m_windowInput.Pointer())
+                m_windowInput.SetPointer({input->position.x, input->position.y});
+            const UI::UIWindowMapping mapping{{input->pointerScale.x, input->pointerScale.y}, {}, Maths::Vector2{input->pointerOrigin.x, input->pointerOrigin.y}};
             for (const auto& raw : currentText ? input->orderedEvents : std::span<const Input::InputEvent>{})
             {
                 // Text and physical controls share the host sequence. Keep a
@@ -296,34 +298,12 @@ void RuntimePlaySession::TickFrame(float unscaledDeltaTime, bool singleStep)
                 if (!device || device->descriptor.kind == Input::DeviceKind::Gamepad) continue;
                 const bool pointer = device->descriptor.kind == Input::DeviceKind::Mouse;
                 if (pointer && !input->pointerAvailable) continue;
-                NLS::UI::UIInputEvent event{};
-                event.device = pointer ? NLS::UI::UIInputDevice::Mouse : NLS::UI::UIInputDevice::Keyboard;
-                event.position = pointerPosition; event.keyCode = pointer ? raw.control : Windowing::WindowKeyToUiKey(raw.control);
-                event.timestamp = raw.sequence; event.modifiers = raw.modifiers; event.deviceId = raw.device.value;
-                if (pointer && (static_cast<uint8_t>(raw.flags) & static_cast<uint8_t>(Input::InputEventFlags::ScreenPosition)))
+                if (auto event = m_windowInput.Translate(raw, pointer, mapping))
                 {
-                    event.position = {float((raw.screenX - input->pointerOrigin.x) * input->pointerScale.x),
-                        float((raw.screenY - input->pointerOrigin.y) * input->pointerScale.y)};
-                    pointerPosition = event.position;
+                    const bool consumed = m_ui.DispatchInput(*event);
+                    (pointer ? uiPointerConsumed : uiKeyboardConsumed) |= consumed;
                 }
-                if ((static_cast<uint8_t>(raw.flags) & static_cast<uint8_t>(Input::InputEventFlags::FocusReset)) != 0) continue;
-                if (raw.type == Input::InputEventType::ButtonDown || raw.type == Input::InputEventType::ButtonRepeat)
-                    event.type = pointer ? NLS::UI::UIEventType::PointerDown : NLS::UI::UIEventType::KeyDown;
-                else if (raw.type == Input::InputEventType::ButtonUp) event.type = pointer ? NLS::UI::UIEventType::PointerUp : NLS::UI::UIEventType::KeyUp;
-                else if (raw.type == Input::InputEventType::PointerMove)
-                {
-                    event.type = NLS::UI::UIEventType::PointerMove;
-                    const bool screen = (static_cast<uint8_t>(raw.flags) & static_cast<uint8_t>(Input::InputEventFlags::ScreenPosition)) != 0;
-                    event.position = {float((screen ? raw.screenX - input->pointerOrigin.x : raw.x) * input->pointerScale.x),
-                        float((screen ? raw.screenY - input->pointerOrigin.y : raw.y) * input->pointerScale.y)};
-                    pointerPosition = event.position;
-                }
-                else if (raw.type == Input::InputEventType::Wheel) { event.type = NLS::UI::UIEventType::Scroll; event.wheel = float(raw.y); }
-                else continue;
-                const bool consumed = m_ui.DispatchInput(event);
-                (pointer ? uiPointerConsumed : uiKeyboardConsumed) |= consumed;
             }
-            m_uiPointer = pointerPosition; m_hasUiPointer = true;
             if (!input->pointerAvailable) m_ui.CancelInput(false);
         }
         else if(input->pointerAvailable)

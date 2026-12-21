@@ -2,6 +2,7 @@
 #include "ScriptRuntime.h"
 #include <Engine/UI/UIRuntimeService.h>
 #include <UI/Events/GamepadUIInput.h>
+#include <UI/Events/UIWindowInput.h>
 #include <Engine/SceneSystem/SceneManager.h>
 #include <Engine/Audio/AudioDevice.h>
 #include <Input/InputDomain.h>
@@ -66,8 +67,7 @@ private:
     std::shared_ptr<Input::InputUser> m_inputUser;
     uint64_t m_inputFrame = UINT64_MAX;
     bool m_stepInputActive = false;
-    NLS::Maths::Vector2 m_uiPointer;
-    bool m_hasUiPointer = false;
+    NLS::UI::UIWindowInput m_windowInput;
     void RunPhase(ScriptCallback callback, const ScriptFrameContext& frame, const std::function<void()>& body);
     void DispatchEvent(Engine::GameObject* owner, ScriptCallback callback, const ScriptFrameContext& frame,
         NativeObjectHandle other = {}, bool value = false);

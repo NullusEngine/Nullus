@@ -9,7 +9,6 @@
 #include "UI/Panels/Panel.h"
 #include "UI/Panels/PanelView.h"
 #include "UI/Events/InputEventQueue.h"
-#include "UI/Events/UITextInput.h"
 #include "UI/Text/UIImeBridge.h"
 
 #include "Rendering/Context/Driver.h"
@@ -17,7 +16,6 @@
 #include "Windowing/Context/Device.h"
 #include "Windowing/Window.h"
 #include "Windowing/Inputs/PlatformInputBackend.h"
-#include "Windowing/Inputs/WindowKeyToUiKey.h"
 #if defined(_WIN32)
 #include <Windowing/Backends/Win32/Win32Monitor.h>
     #ifndef WIN32_LEAN_AND_MEAN
@@ -129,7 +127,6 @@ bool EditorFloatingWindows::Show(NLS::UI::Panel& panel, const NLS::Maths::Vector
     entry.presenter = std::make_unique<EditorUiOverlayPresenter>();
     entry.width = clientSize.x;
     entry.height = clientSize.y;
-    entry.focused = window->IsFocused();
     entry.creationPosition = window->GetPosition();
     entry.window = std::move(window);
 #ifdef _WIN32
@@ -227,7 +224,6 @@ bool EditorFloatingWindows::ShowDockWindow(NLS::UI::DockWindow& dock, const std:
     entry.presenter = std::make_unique<EditorUiOverlayPresenter>();
     entry.width = clientSize.x;
     entry.height = clientSize.y;
-    entry.focused = window->IsFocused();
     entry.creationPosition = window->GetPosition();
     entry.window = std::move(window);
 #ifdef _WIN32
@@ -489,7 +485,6 @@ void EditorFloatingWindows::RenderFrames(NLS::Render::Driver& driver, const uint
 void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSystem,
     const NLS::Windowing::Window& mainWindow)
 {
-    const auto through = inputSystem.GetEventPumpSequence();
     const auto now = std::chrono::steady_clock::now();
     for (auto& entry : m_windows)
     {
@@ -497,7 +492,6 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
             (entry.panel == nullptr && entry.dock == nullptr))
             continue;
         const auto operations = m_inputBackend ? m_inputBackend->GetTextInput().GetOperations() : std::span<const Windowing::TextInputOperation>{};
-        UI::UITextInput textInput(operations, entry.windowId, entry.lastInputSequence);
         const auto dispatch = [&](const UI::UIInputEvent& event)
         {
             if (entry.dock != nullptr)
@@ -509,141 +503,51 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
             else if (entry.panel->DispatchAt(event))
                 entry.nextPresent = now;
         };
-        for (const auto& raw : inputSystem.GetEvents())
+        const auto stateChange = [&](Input::InputEventType type, uint64_t sequence)
         {
-            if (raw.sequence <= entry.lastInputSequence)
-                continue;
-            if (raw.sequence > through)
-                break;
-            if (!(raw.window == entry.windowId))
-                continue;
-            textInput.DispatchThrough(raw.sequence, entry.focused, dispatch);
-            switch (raw.type)
+            if (type == Input::InputEventType::FocusGained)
             {
-            case NLS::Input::InputEventType::FocusGained:
-                entry.focused = true;
-                entry.lastActivation = raw.sequence;
-                continue;
-            case NLS::Input::InputEventType::FocusLost:
-            case NLS::Input::InputEventType::CaptureLost:
-            case NLS::Input::InputEventType::DeviceReset:
-            case NLS::Input::InputEventType::DeviceRemoved:
-                if (raw.type == NLS::Input::InputEventType::FocusLost)
-                    entry.focused = false;
-                entry.primaryDown = false;
-                if (entry.dock != nullptr)
-                {
-                    // As in the main window: focus loss resets pane input but must not kill a
-                    // tab/splitter drag that still holds the button (the frame watchdog owns
-                    // that decision), matching the hot-control behavior of the native host.
-                    if (auto* area = entry.dock->FindPointerInteractionArea(0u))
-                        if (auto* selected = area->GetSelected())
-                            selected->CancelInput();
-                }
-                else
-                    entry.panel->CancelInputAt();
-                continue;
-            default:
-                break;
+                entry.lastActivation = sequence;
+                return true;
             }
-            const auto* device = inputSystem.FindDevice(raw.device);
-            if (device == nullptr || device->descriptor.kind == NLS::Input::DeviceKind::Gamepad)
-                continue;
-            if ((static_cast<uint8_t>(raw.flags) & static_cast<uint8_t>(NLS::Input::InputEventFlags::FocusReset)) != 0u)
-                continue;
-
-            const bool pointer = device->descriptor.kind == NLS::Input::DeviceKind::Mouse;
-            if (!entry.focused && !pointer)
-                continue;
-            NLS::UI::UIInputEvent event;
-            event.device = pointer ? NLS::UI::UIInputDevice::Mouse : NLS::UI::UIInputDevice::Keyboard;
-            event.timestamp = raw.sequence;
-            event.deviceId = raw.device.value;
-            event.modifiers = raw.modifiers;
-            if (pointer)
+            entry.primaryDown = false;
+            if (entry.dock != nullptr)
             {
-                const bool positioned = (static_cast<uint8_t>(raw.flags) & static_cast<uint8_t>(NLS::Input::InputEventFlags::ScreenPosition)) != 0u;
-                if (raw.type == NLS::Input::InputEventType::PointerMove || (positioned && raw.type != NLS::Input::InputEventType::Wheel))
-                {
-                    entry.pointer = {static_cast<float>(raw.x) / m_clientPerPoint, static_cast<float>(raw.y) / m_clientPerPoint};
-                    entry.hasPointer = true;
-                }
-                event.position = entry.pointer;
-                if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                    entry.primaryDown = true;
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                    entry.primaryDown = false;
-                if (m_globalDragPointer && entry.window != nullptr)
-                {
-                    const auto mainOrigin = mainWindow.GetClientOriginOnScreen();
-                    const auto floatingOrigin = entry.window->GetClientOriginOnScreen();
-                    m_globalDragPointer(
-                        {(floatingOrigin.x - mainOrigin.x) / m_clientPerPoint + event.position.x,
-                         (floatingOrigin.y - mainOrigin.y) / m_clientPerPoint + event.position.y},
-                        entry.primaryDown,
-                        event.modifiers,
-                        false);
-                }
-                if (raw.type == NLS::Input::InputEventType::PointerMove)
-                    event.type = NLS::UI::UIEventType::PointerMove;
-                else if (raw.type == NLS::Input::InputEventType::Wheel)
-                {
-                    event.type = NLS::UI::UIEventType::Scroll;
-                    event.wheel = -static_cast<float>(raw.y);
-                }
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                {
-                    event.type = NLS::UI::UIEventType::PointerDown;
-                    event.mouseButton = 0u;
-                }
-                else if (raw.control == 0 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                {
-                    event.type = NLS::UI::UIEventType::PointerUp;
-                    event.mouseButton = 0u;
-                }
-                else if (raw.control == 1 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                    event.type = NLS::UI::UIEventType::ContextMenu;
-                else if (raw.control == 2 && raw.type == NLS::Input::InputEventType::ButtonDown)
-                {
-                    event.type = NLS::UI::UIEventType::PointerDown;
-                    event.mouseButton = 2u;
-                }
-                else if (raw.control == 2 && raw.type == NLS::Input::InputEventType::ButtonUp)
-                {
-                    event.type = NLS::UI::UIEventType::PointerUp;
-                    event.mouseButton = 2u;
-                }
-                else
-                    continue;
+                // As in the main window: focus loss resets pane input but must not kill a
+                // tab/splitter drag that still holds the button (the frame watchdog owns
+                // that decision), matching the hot-control behavior of the native host.
+                if (auto* area = entry.dock->FindPointerInteractionArea(0u))
+                    if (auto* selected = area->GetSelected())
+                        selected->CancelInput();
             }
             else
+                entry.panel->CancelInputAt();
+            return true;
+        };
+        const auto deliver = [&](UI::UIInputEvent event)
+        {
+            const bool mouse = event.device == UI::UIInputDevice::Mouse;
+            if (mouse && event.mouseButton == 0u)
             {
-                if (raw.type == NLS::Input::InputEventType::ButtonUp)
-                    event.type = NLS::UI::UIEventType::KeyUp;
-                else if (raw.type == NLS::Input::InputEventType::ButtonDown || raw.type == NLS::Input::InputEventType::ButtonRepeat)
-                {
-                    event.type = NLS::UI::UIEventType::KeyDown;
-                    event.isRepeat = raw.type == NLS::Input::InputEventType::ButtonRepeat;
-                }
-                else
-                    continue;
-                event.keyCode = NLS::Windowing::WindowKeyToUiKey(raw.control);
-                if (m_globalDragPointer && entry.window != nullptr && event.type == NLS::UI::UIEventType::KeyDown && !event.isRepeat && event.keyCode == 27)
-                {
-                    const auto mainOrigin = mainWindow.GetClientOriginOnScreen();
-                    const auto floatingOrigin = entry.window->GetClientOriginOnScreen();
-                    m_globalDragPointer(
-                        {(floatingOrigin.x - mainOrigin.x) / m_clientPerPoint + entry.pointer.x,
-                         (floatingOrigin.y - mainOrigin.y) / m_clientPerPoint + entry.pointer.y},
-                        entry.primaryDown,
-                        event.modifiers,
-                        true);
-                }
+                if (event.type == UI::UIEventType::PointerDown)
+                    entry.primaryDown = true;
+                if (event.type == UI::UIEventType::PointerUp)
+                    entry.primaryDown = false;
+            }
+            const bool cancel = event.type == UI::UIEventType::KeyDown && !event.isRepeat && event.keyCode == 27;
+            if (m_globalDragPointer && entry.window && (mouse || cancel))
+            {
+                const auto delta = entry.window->GetClientOriginOnScreen() - mainWindow.GetClientOriginOnScreen();
+                const auto point = entry.input.Pointer().value_or(Maths::Vector2{});
+                m_globalDragPointer({delta.x / m_clientPerPoint + point.x, delta.y / m_clientPerPoint + point.y},
+                                    entry.primaryDown,
+                                    event.modifiers,
+                                    cancel);
             }
             if (entry.dock != nullptr)
             {
                 dispatch(event);
-                continue;
+                return true;
             }
             const auto menuItemAt = [this, &entry](const NLS::Maths::Vector2 point) -> int
             {
@@ -673,7 +577,7 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
                     {
                         entry.menuHover = menuItemAt(event.position);
                         entry.nextPresent = now;
-                        continue;
+                        return true;
                     }
                     if (event.type == NLS::UI::UIEventType::PointerDown ||
                         event.type == NLS::UI::UIEventType::ContextMenu)
@@ -690,12 +594,12 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
                         entry.menuOpen = false;
                         entry.menuHover = -1;
                         entry.nextPresent = now;
-                        continue;
+                        return true;
                     }
-                    continue;
+                    return true;
                 }
                 if (HandleFloatingWindowButton(entry, event))
-                    continue;
+                    return true;
                 if (event.type == NLS::UI::UIEventType::ContextMenu &&
                     event.position.y < kFloatingChromeHeight)
                 {
@@ -703,38 +607,22 @@ void EditorFloatingWindows::DispatchInput(const NLS::Input::InputSystem& inputSy
                     entry.menuPosition = event.position;
                     entry.menuHover = -1;
                     entry.nextPresent = now;
-                    continue;
+                    return true;
                 }
                 if (event.position.y < kFloatingChromeHeight)
                 {
-                    if (event.type == NLS::UI::UIEventType::PointerDown)
-                    {
-                        const auto delta = now - entry.lastTabClick;
-                        const float dx = event.position.x - entry.lastTabClickPosition.x;
-                        const float dy = event.position.y - entry.lastTabClickPosition.y;
-                        const bool doubleClick = entry.lastTabClick.time_since_epoch().count() != 0 &&
-                            delta < std::chrono::milliseconds(400) && dx * dx + dy * dy < 64.0f;
-                        if (doubleClick)
-                        {
-                            ToggleMaximize(entry);
-                            entry.lastTabClick = {};
-                        }
-                        else
-                        {
-                            entry.lastTabClick = now;
-                            entry.lastTabClickPosition = event.position;
-                        }
-                    }
+                    if (event.type == UI::UIEventType::PointerDown && event.mouseButton == 0u && event.clickCount == 2u)
+                        ToggleMaximize(entry);
                     entry.nextPresent = now;
-                    continue;
+                    return true;
                 }
-                // The panel content starts below the dock chrome, so its input space is shifted.
                 event.position.y -= kFloatingChromeHeight;
             }
             dispatch(event);
-        }
-        textInput.DispatchThrough(through, entry.focused, dispatch);
-        entry.lastInputSequence = through;
+            return true;
+        };
+        const float scale = 1.0f / m_clientPerPoint;
+        entry.input.Dispatch(inputSystem, operations, entry.windowId, {{scale, scale}}, deliver, stateChange);
     }
 }
 

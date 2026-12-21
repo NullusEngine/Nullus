@@ -3,6 +3,7 @@
 #include <Input/InputTypes.h>
 #include <Math/Rect.h>
 #include <Math/Vector2.h>
+#include <UI/Events/UIWindowInput.h>
 
 #include <array>
 #include <cstdint>
@@ -93,10 +94,7 @@ private:
         uint32_t height = 0u;
         float logicalWidth = 0.0f;
         float logicalHeight = 0.0f;
-        NLS::Maths::Vector2 pointer{};
-        bool hasPointer = false;
-        bool primaryDown = false;
-        uint64_t lastInputSequence = 0u;
+        UI::UIWindowInput input;
         std::function<void()> onDismiss;
         // A popup keeps its window and swapchain between openings, the way the
         // ContainerWindow does: only the visibility changes, so opening a menu never pays for

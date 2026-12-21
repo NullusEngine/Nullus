@@ -95,6 +95,7 @@ namespace NLS::UI
         const auto* previousFocus = m_focused.element;
         m_focused.Rebind(root);
         m_hovered.Rebind(root);
+        m_previousPress.Rebind(root);
         for (auto& [id, target] : m_pointerCapture)
             target.Rebind(root);
         for (auto& [id, target] : m_pointerDownTargets)
@@ -230,6 +231,23 @@ namespace NLS::UI
         event.timestamp = timestamp;
         event.modifiers = modifiers;
         event.clickCount = input.clickCount;
+        if (type == UIEventType::PointerDown)
+        {
+            if (event.clickCount > 1u && m_previousPress.element)
+                event.clickCount = m_previousPointer == pointerId && m_previousPress.element == target ?
+                                       (std::min)(event.clickCount, m_previousPress.clickCount + 1u) :
+                                       1u;
+            m_previousPointer = pointerId;
+            m_previousPress.Bind(target);
+            m_previousPress.clickCount = event.clickCount;
+        }
+        else if (type == UIEventType::PointerUp)
+        {
+            if (const auto pressed = m_pointerDownTargets.find(pointerId); pressed != m_pointerDownTargets.end())
+                event.clickCount = pressed->second.clickCount;
+        }
+        else if (type == UIEventType::PointerCancel)
+            m_previousPress = {};
         const bool dispatched = DispatchToTarget(event, target);
 
         if (type == UIEventType::PointerDown)
@@ -237,7 +255,9 @@ namespace NLS::UI
             // Keep the press target independently from pointer capture. A
             // control may capture later during dispatch, while a normal click
             // still has to finish on that control.
-            m_pointerDownTargets[pointerId].Bind(target);
+            auto& pressed = m_pointerDownTargets[pointerId];
+            pressed.Bind(target);
+            pressed.clickCount = event.clickCount;
             if (event.requestPointerCapture) CapturePointer(pointerId, *target);
             target->SetPressed(true);
             Focus(target->IsFocusable() ? target : nullptr);
@@ -315,7 +335,7 @@ namespace NLS::UI
             return DispatchToTarget(event, target) || event.consumed;
         }
         case UIEventType::Scroll:
-            return DispatchScroll(input.position, input.wheel, input.timestamp);
+            return DispatchScroll(input.position, input.wheel, input.timestamp, input.modifiers);
         case UIEventType::KeyDown:
         case UIEventType::KeyUp:
         case UIEventType::Cancel:
@@ -396,7 +416,7 @@ namespace NLS::UI
         }
     }
 
-    bool UIInputRouter::DispatchScroll(const NLS::Maths::Vector2 position, const float wheel, const uint64_t timestamp)
+    bool UIInputRouter::DispatchScroll(const NLS::Maths::Vector2 position, const float wheel, const uint64_t timestamp, const uint32_t modifiers)
     {
         auto* target = HitTest(position);
         // Static labels and empty space are not pointer targets, but they still sit inside a scroll view.
@@ -413,6 +433,7 @@ namespace NLS::UI
         event.type = UIEventType::Scroll;
         event.position = position;
         event.wheel = wheel;
+        event.modifiers = modifiers;
         event.timestamp = timestamp;
         return target ? (DispatchToTarget(event, target) || event.consumed) : false;
     }
@@ -604,6 +625,7 @@ namespace NLS::UI
             if (target.element)
                 target.element->SetPressed(false);
         m_pointerDownTargets.clear();
+        m_previousPress = {};
         if (m_hovered.element)
             m_hovered.element->SetHovered(false);
         if (m_focused.element)
@@ -617,6 +639,7 @@ namespace NLS::UI
 
     void UIInputRouter::CancelInput(bool clearFocus)
     {
+        m_previousPress = {};
         std::vector<uint32_t> pointers;
         for(const auto& [id,target]:m_pointerDownTargets)pointers.push_back(id);
         for(const auto& [id,target]:m_pointerCapture)

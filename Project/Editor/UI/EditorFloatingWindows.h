@@ -2,6 +2,7 @@
 
 #include <Math/Rect.h>
 #include <Math/Vector2.h>
+#include <UI/Events/UIWindowInput.h>
 #include <UI/Panels/DockArea.h>
 
 #include "Input/InputTypes.h"
@@ -189,12 +190,9 @@ private:
         std::chrono::steady_clock::time_point nextSwapchainRetry{};
         std::chrono::steady_clock::time_point nextPresent{};
         NLS::Input::WindowId windowId{};
-        bool focused = false;
         uint64_t lastActivation = 0u;
+        UI::UIWindowInput input;
         bool primaryDown = false;
-        bool hasPointer = false;
-        NLS::Maths::Vector2 pointer{};
-        uint64_t lastInputSequence = 0u;
 
         // Floating window dock-tab interaction (tab behaviour on the window's own strip).
         bool maximized = false;
@@ -203,8 +201,6 @@ private:
         bool menuOpen = false;
         NLS::Maths::Vector2 menuPosition{};
         int menuHover = -1;
-        std::chrono::steady_clock::time_point lastTabClick{};
-        NLS::Maths::Vector2 lastTabClickPosition{};
     };
 
     NLS::Context::Device& m_device;

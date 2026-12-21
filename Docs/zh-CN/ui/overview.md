@@ -207,6 +207,8 @@ Button { background-color: var(--accent, #808080); }
 
 在 Windows 上，点击 Launcher 的项目搜索框或 Editor 的图标浏览器搜索框，切换到中文拼音输入法，输入 `zhong`。输入框会预览拼音，搜索结果保持不变。选择候选字“中”后，搜索条件只更新一次。取消组合输入会保留原来的搜索词。
 
+Launcher 和 Editor 的窗口控件通过 `UIWindowInput` 接收指针、键盘和文本事件。Tab 和 Shift+Tab 分别向后和向前移动焦点。一次按下、抬起和由此产生的点击共享点击次数。Windows 上使用系统的双击时间和距离设置。滚轮事件保留滚动时按住的修饰键。
+
 `UITextInput` 按焦点窗口分发预编辑、取消和上屏事件，顺序与按键和指针事件一致。搜索等业务逻辑监听 `ValueChanged`，只在文本值实际改变时响应。平台的 `GetCommittedText()` 不包含拼音预览。
 
 Launcher 和 Editor 在面板绘制后调用 `UIImeBridge::Sync`。它读取当前窗口中焦点文本框的光标，计入面板偏移和 DPI 缩放，再通过 `SetTextInputRect` 登记光标左上角的屏幕像素坐标和行高。在 Windows 上，候选窗随光标定位，停靠面板和浮动窗口使用各自的客户区。光标闪烁时定位保持稳定，焦点离开输入框后清除定位。

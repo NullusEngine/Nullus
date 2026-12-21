@@ -1,7 +1,7 @@
 #pragma once
 
 #include <Input/InputTypes.h>
-#include <Windowing/Inputs/PointerClickTracker.h>
+#include <UI/Events/UIWindowInput.h>
 #include <Windowing/Inputs/TextInputService.h>
 #include <Math/Vector2.h>
 #include <span>
@@ -32,19 +32,8 @@ public:
     void SetPointerPosition(Maths::Vector2 position);
 
 private:
-    template<typename Target>
-    void DispatchImpl(Target& target, const Input::InputSystem& input,
-        std::span<const Windowing::TextInputOperation> text, Input::WindowId window,
-        Maths::Vector2 positionOffset, float positionScale, NLS::UI::DockArea* area,
-        bool cancelOnUnfocused);
-    uint64_t m_lastSequence = 0;
-    Maths::Vector2 m_pointer{};
-    bool m_hasPointer = false;
+    UI::UIWindowInput m_input;
     bool m_consumedKeyboard = false;
     bool m_consumedPointer = false;
-    // Counts consecutive presses so a field can tell a double click from two single ones. Without
-    // this every press reached the UI as a click count of one, which made word selection on a
-    // double click unreachable no matter what the control did with it.
-    Windowing::PointerClickTracker m_pointerClicks;
 };
 }

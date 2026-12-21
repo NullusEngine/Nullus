@@ -205,6 +205,8 @@ Caret movement and selection changes repaint in the next retained frame, includi
 
 On Windows, click the project search field in Launcher or the search field in the Editor's Icon Browser. With a Chinese Pinyin IME active, type `zhong`. The field previews the composition while the current search results stay in place. Select `中` to apply the search once, or cancel the composition to retain the previous query.
 
+Windowed controls in Launcher and Editor receive pointer, keyboard and text events through `UIWindowInput`. Tab and Shift+Tab move focus in either direction. A press, its release and the resulting click carry the same click count. On Windows the count uses the system double-click time and distance. Scroll handlers receive the modifier keys held when the wheel moved.
+
 `UITextInput` delivers composition updates, cancellations and committed text in order with key and pointer events for the focused window. Bind searches and other edits to `ValueChanged`. Only committed text changes the value. The platform's `GetCommittedText()` excludes the preview.
 
 After painting a panel, Launcher and Editor call `UIImeBridge::Sync`. It reads the focused field's caret, applies the pane offset and DPI scale, and supplies the screen position of the caret's top-left corner and the line height to `SetTextInputRect`. On Windows, candidate placement follows the caret in the receiving window's client area, including docked and floating panels. The position stays stable while the caret blinks and clears when the field loses focus.

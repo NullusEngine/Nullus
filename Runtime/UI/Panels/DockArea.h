@@ -371,6 +371,5 @@ private:
     GUIView* m_pendingClose = nullptr;
     NLS::Maths::Vector2 m_lastPointer{};
     std::size_t m_lastTabPressPane = static_cast<std::size_t>(-1);
-    std::chrono::steady_clock::time_point m_lastTabPress{};
 };
 } // namespace NLS::UI

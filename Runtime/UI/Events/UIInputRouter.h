@@ -51,7 +51,15 @@ namespace NLS::UI
             UIInputDevice device = UIInputDevice::Unknown,
             uint32_t viewportId = 0u);
         bool Dispatch(const UIInputEvent& event);
-        bool DispatchScroll(NLS::Maths::Vector2 position, float wheel, uint64_t timestamp = 0u);
+        /**
+         * @brief Routes scrolling to the nearest consumer under the pointer.
+         * @param position Pointer position in surface coordinates.
+         * @param wheel Signed scroll distance.
+         * @param timestamp Input sequence.
+         * @param modifiers Modifier keys held during the sample.
+         * @return Whether the scroll was delivered or consumed.
+         */
+        bool DispatchScroll(NLS::Maths::Vector2 position, float wheel, uint64_t timestamp = 0u, uint32_t modifiers = 0u);
         bool DispatchKey(UIEventType type, uint32_t keyCode, uint32_t modifiers = 0u, uint64_t timestamp = 0u);
         // The host installs this to map the hovered element's style cursor to a
         // platform cursor. The router only decides the value; it never touches a window.
@@ -80,6 +88,7 @@ namespace NLS::UI
         {
             UIElement* element = nullptr;
             uint64_t identity = 0u;
+            uint32_t clickCount = 1u;
             UIElementType type{};
             std::string name;
 
@@ -95,6 +104,8 @@ namespace NLS::UI
         UIElement* m_root = nullptr;
         InputTarget m_hovered;
         InputTarget m_focused;
+        InputTarget m_previousPress;
+        uint32_t m_previousPointer = 0u;
         std::unordered_map<uint32_t, InputTarget> m_pointerCapture;
         std::unordered_map<uint32_t, InputTarget> m_pointerDownTargets;
         bool m_dropdownOpen = false;

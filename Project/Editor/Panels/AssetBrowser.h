@@ -61,18 +61,19 @@ namespace NLS::Editor
 {
 class MenuBar;
 class AssetBrowserLayout;
+struct PrefabInstanceRecord;
 // Declared in UI/EditorDragAndDrop.h; the panel only reports the value.
 enum class DragVisualMode;
 
 /**
  * @brief Whether a Hierarchy object may be saved as a new Prefab source asset.
  * @param hasUndoContext Undo service and editor context are both available.
- * @param alreadyConnectedToPrefab The object is the root of an existing Prefab instance.
+ * @param instance Registry entry for the root, including retained unpacked records, or null.
  * @param hasSceneUndoScope The object resolves to a stable scene Undo scope.
  * @return True only when the drop can create a new source asset without forking an instance.
  */
 [[nodiscard]] bool CanSaveHierarchyObjectAsNewPrefab(
-    bool hasUndoContext, bool alreadyConnectedToPrefab, bool hasSceneUndoScope);
+    bool hasUndoContext, const PrefabInstanceRecord* instance, bool hasSceneUndoScope);
 enum class AssetBrowserThumbnailDrawOutcome : uint8_t
 {
     Thumbnail,
@@ -219,6 +220,10 @@ public:
     // leave this panel.
     using AssetDragStarter = std::function<void(const std::vector<NLS::Editor::EditorAssetDragPayload>&)>;
     void SetAssetDragStarter(AssetDragStarter starter) { m_assetDragStarter = std::move(starter); }
+
+    /// @brief Reports the file operation previewed by the browser's own folder drag.
+    /// @return Copy or move for an active target, otherwise no local operation.
+    [[nodiscard]] DragVisualMode GetFolderDragMode() const;
     // Reveals an asset in the browser (select and ping): switches to its folder, selects it and
     // flashes a highlight. `projectRelativePath` is "Assets/...".
     void RevealAsset(std::string projectRelativePath) { RequestAssetPing(std::move(projectRelativePath)); }

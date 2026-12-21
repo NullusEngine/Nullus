@@ -3,7 +3,7 @@
 #include "Core/EditorActions.h"
 #include "UI/EditorUiOverlayPresenter.h"
 #include "UI/EditorCanvasInput.h"
-#include "UI/EditorDragAndDrop.h"
+#include "UI/EditorCursorState.h"
 #include "UI/EditorWindowRoot.h"
 #include "Core/AssetFileWatcher.h"
 #include "Core/PanelsManager.h"
@@ -169,8 +169,8 @@ public:
     void PostUpdate();
 
 private:
-    void ApplyUiCursor(UI::UICursor cursor);
-    void ApplyEditorDragCursor();
+    /// @brief Applies the resolved cursor after all workspace input has been routed.
+    void SyncCursor();
     bool m_closePrepared=false;
 	uint64_t m_elapsedFrames = 0;
 	uint64_t m_sceneSourcePathChangedListener = 0;
@@ -242,9 +242,10 @@ private:
 	EditorCanvasInput m_canvasInput;
 	// One active asset payload shared by the asset browser, the dock and the scene view.
 	EditorDragAndDrop m_editorDragAndDrop;
-	// Last pointer position in main-window host coordinates, fed by both the main window and the
-	// floating windows so a drag that starts in either uses the right origin.
-	Maths::Vector2 m_globalPointerPosition{};
+    EditorCursorState m_cursorState;
+    // Last pointer position in main-window host coordinates, fed by both the main window and the
+    // floating windows so a drag that starts in either uses the right origin.
+    Maths::Vector2 m_globalPointerPosition{};
 	bool m_historyFrozenForPlayMode = false;
     std::unique_ptr<NLS::Editor::EditorAutomationModule> m_aiAutomation;
     bool m_progressiveStartupResources = true;

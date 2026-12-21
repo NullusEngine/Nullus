@@ -49,26 +49,6 @@ struct SceneViewCameraInteractionTransition
     std::optional<NLS::Cursor::ECursorShape> cursorShape;
 };
 
-class SceneViewCameraCursorShapeLease
-{
-public:
-    void CaptureIfNeeded(NLS::Cursor::ECursorShape p_cursorShape)
-    {
-        if (!m_capturedCursorShape.has_value())
-            m_capturedCursorShape = p_cursorShape;
-    }
-
-    std::optional<NLS::Cursor::ECursorShape> Release()
-    {
-        auto capturedCursorShape = m_capturedCursorShape;
-        m_capturedCursorShape.reset();
-        return capturedCursorShape;
-    }
-
-private:
-    std::optional<NLS::Cursor::ECursorShape> m_capturedCursorShape;
-};
-
 class SceneViewCameraInteractionStateMachine
 {
 public:

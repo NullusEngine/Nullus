@@ -1024,64 +1024,19 @@ void NLS::Editor::Context::JobSystemLifetime::Shutdown()
     NLS::Base::ShutdownJobSystem(NLS::Base::JobSystemShutdownMode::DrainAcceptedWork);
 }
 
-void Editor::Editor::ApplyEditorDragCursor()
-{
-    if (!m_context.window || !m_editorDragAndDrop.IsDragging())
-        return;
-
-    switch (m_editorDragAndDrop.GetVisualMode())
-    {
-        case DragVisualMode::Copy:
-            m_context.window->SetCursorShape(NLS::Cursor::ECursorShape::COPY);
-            break;
-        case DragVisualMode::Link:
-            m_context.window->SetCursorShape(NLS::Cursor::ECursorShape::LINK);
-            break;
-        case DragVisualMode::Rejected:
-            m_context.window->SetCursorShape(NLS::Cursor::ECursorShape::NOT_ALLOWED);
-            break;
-        case DragVisualMode::Move:
-        case DragVisualMode::None:
-            m_context.window->SetCursorShape(NLS::Cursor::ECursorShape::ARROW);
-            break;
-    }
-}
-
-void Editor::Editor::ApplyUiCursor(const UI::UICursor cursor)
+void Editor::Editor::SyncCursor()
 {
     if (!m_context.window)
         return;
-    Cursor::ECursorShape shape = Cursor::ECursorShape::ARROW;
-    switch (cursor)
-    {
-        case UI::UICursor::Text:
-            shape = Cursor::ECursorShape::IBEAM;
-            break;
-        case UI::UICursor::Pointer:
-            shape = Cursor::ECursorShape::HAND;
-            break;
-        case UI::UICursor::Move:
-            shape = Cursor::ECursorShape::PAN_VIEW;
-            break;
-        case UI::UICursor::NumericDrag:
-            shape = Cursor::ECursorShape::SLIDE_ARROW;
-            break;
-        case UI::UICursor::ResizeHorizontal:
-            shape = Cursor::ECursorShape::HRESIZE;
-            break;
-        case UI::UICursor::ResizeVertical:
-            shape = Cursor::ECursorShape::VRESIZE;
-            break;
-        case UI::UICursor::NotAllowed:
-            shape = Cursor::ECursorShape::CROSSHAIR;
-            break;
-        case UI::UICursor::Default:
-        default:
-            shape = Cursor::ECursorShape::ARROW;
-            break;
-    }
-    if (m_nativeDockAreas != nullptr)
+    const auto drag = m_editorDragAndDrop.IsDragging() ? std::optional{m_editorDragAndDrop.GetVisualMode()} : std::nullopt;
+    const auto shape = m_cursorState.Resolve(drag);
+    if (shape == Cursor::ECursorShape::ARROW && m_context.window->GetCursorShape() == shape)
+        return;
+
+    if (m_nativeDockAreas)
         m_nativeDockAreas->ApplyCursor(shape);
+    if (m_floatingWindows)
+        m_floatingWindows->ApplyCursor(shape);
     m_context.window->SetCursorShape(shape);
 }
 
@@ -1105,6 +1060,7 @@ Editor::Editor::Editor(Context& p_context, const bool p_progressiveStartupResour
 
     NLS::Core::ServiceLocator::Provide<NLS::Editor::Context>(m_context);
     NLS::Core::ServiceLocator::Provide<NLS::Editor::Editor>(*this);
+    NLS::Core::ServiceLocator::Provide<EditorCursorState>(m_cursorState);
     NLS::Core::ServiceLocator::Provide<NLS::Editor::EditorUndoService>(m_undoService);
     NLS::Core::ServiceLocator::Provide<NLS::Editor::EditorShortcutService>(m_shortcutService);
     m_context.SetDebugControlCallbacks(
@@ -1384,6 +1340,7 @@ Editor::Editor::~Editor()
     NLS::Core::ServiceLocator::Remove<NLS::Editor::EditorUndoService>();
     m_context.sceneManager.UnloadCurrentScene();
     NLS::Core::ServiceLocator::Remove<NLS::Editor::EditorShortcutService>();
+    NLS::Core::ServiceLocator::Remove<EditorCursorState>();
     NLS::Core::ServiceLocator::Remove<NLS::Editor::Editor>();
     if (NLS::Base::CrtAllocHook::IsInstalled())
     {
@@ -1681,6 +1638,11 @@ void Editor::Editor::SetupUI()
         }
         route(m_panelsManager.TryGetPanelAs<MaterialEditor>("Material Editor"));
         route(m_panelsManager.TryGetPanelAs<SpriteEditor>("Sprite Editor"));
+        if (!delivered)
+        {
+            if (auto* browser = dynamic_cast<AssetBrowser*>(hit))
+                return browser->GetFolderDragMode();
+        }
         // A drop lands on the panel under the pointer, so that panel becomes the one the keyboard
         // addresses: dropping a prefab into the Scene View and then pressing Delete must delete the
         // new object, not the asset the drag started from. Focus moves only for an accepted drop;
@@ -1736,7 +1698,12 @@ void Editor::Editor::SetupUI()
                 hit->Focus();
             return acceptedBy(acceptedMode) ? acceptedMode : assetFolderMode;
         }
-        return delivered ? DragVisualMode::Rejected : DragVisualMode::None;
+        if (!delivered)
+        {
+            if (auto* hierarchy = dynamic_cast<Hierarchy*>(hit); hierarchy && hierarchy->HasRowDropTarget())
+                return DragVisualMode::Move;
+        }
+        return targets ? DragVisualMode::Rejected : DragVisualMode::None;
     };
     m_editorDragAndDrop.SetSceneObjectHandlers(
         [routeSceneObjectDrag](const std::vector<InspectorTargetHandle>* targets, Maths::Vector2 position)
@@ -1979,7 +1946,6 @@ void Editor::Editor::SetupFloatingWindows()
         {
             m_globalPointerPosition = hostPoint;
             m_editorDragAndDrop.Update(hostPoint, primaryDown, modifiers, cancelPressed);
-            ApplyEditorDragCursor();
         });
     m_floatingWindows->SetFileDropHandler(
         [this](const std::vector<std::string>& paths)
@@ -3901,7 +3867,7 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         m_floatingWindows->SetClientScale(scale.clientPerPoint);
     m_editorViewHost.GetHost().SetDPI(scale.pixelsPerPoint);
     m_editorViewHost.Sync(m_panelsManager, size, m_elapsedFrames + 1u, [this](const UI::UICursor cursor)
-                          { ApplyUiCursor(cursor); });
+                          { m_cursorState.SetHover(cursor); });
     if (m_context.inputManager && size.x > 0 && size.y > 0)
     {
         const auto& input = *m_context.inputManager;
@@ -3919,13 +3885,11 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         {
             const auto mouse = hostPointer;
             m_globalPointerPosition = mouse;
-            const auto mouseButtons = input.GetInputSystem().GetDirectButtons(NLS::Input::DeviceKind::Mouse);
-            const bool primaryDown = !mouseButtons.empty() && mouseButtons[0];
-            const auto keyboardButtons = input.GetInputSystem().GetDirectButtons(NLS::Input::DeviceKind::Keyboard);
-            const auto keyDown = [&keyboardButtons](const NLS::Windowing::EKey key)
+            const auto& devices = input.GetInputSystem();
+            const bool primaryDown = devices.IsButtonDown(devices.GetMouse(), 0u);
+            const auto keyDown = [&devices](const NLS::Windowing::EKey key)
             {
-                const auto index = static_cast<size_t>(key);
-                return index < keyboardButtons.size() && keyboardButtons[index];
+                return devices.IsButtonDown(devices.GetKeyboard(), static_cast<uint16_t>(key));
             };
             uint32_t dragModifiers = 0u;
             if (keyDown(NLS::Windowing::EKey::KEY_LEFT_SHIFT) || keyDown(NLS::Windowing::EKey::KEY_RIGHT_SHIFT))
@@ -4054,7 +4018,7 @@ void Editor::Editor::RenderEditorUI(float deltaTime)
         if (mainWindow != nullptr)
             m_nativeDockAreas->Sync(*mainWindow, nativeAreas, scale.clientPerPoint, hideAll);
     }
-    ApplyEditorDragCursor();
+    SyncCursor();
     m_uiOverlayPresenter.Render(*m_context.driver, m_editorViewHost, size, framebuffer, m_elapsedFrames + 1u);
     if (const auto* dock = m_editorViewHost.GetHost().GetMainWindow(); dock && m_context.inputManager)
         UI::UIImeBridge(m_context.inputManager->GetPlatformBackend(), *m_context.window, scale.clientPerPoint).Sync(*dock);

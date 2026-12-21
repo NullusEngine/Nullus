@@ -273,7 +273,6 @@ private:
     float m_minCameraSpeed = 0.01f;
     float m_maxCameraSpeed = 2.0f;
     bool m_forcedNoMouseCursorChange = false;
-    SceneViewCameraCursorShapeLease m_cursorShapeLease;
     SceneViewCameraInteractionStateId m_interactionState = SceneViewCameraInteractionStateId::Neutral;
 
     Engine::GameObject* m_lockedGameObject = nullptr;

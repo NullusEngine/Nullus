@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <string_view>
@@ -779,12 +778,26 @@ TEST_F(HierarchyPanelTests, ContextMenuAndDraggingReachTheRealPanel)
     EXPECT_EQ(child.GetParent(), nullptr);
 }
 
+TEST_F(HierarchyPanelTests, EmptySpaceAcceptsPrefabAndClearsPreviewForUnsupportedAssets)
+{
+    Repaint();
+    const Maths::Vector2 point{80.0f, 200.0f};
+    const auto prefab = Editor::MakeEditorAssetDragPayload(
+        "Assets/Cube.prefab", Core::AssetId::New(), "prefab:Cube", Core::ArtifactType::Prefab, false, true);
+    const auto material = Editor::MakeEditorAssetDragPayload(
+        "Assets/Red.mat", Core::AssetId::New(), "material:Red", Core::ArtifactType::Material, false, true);
+    EXPECT_EQ(hierarchy.HandleExternalAssetDrag(&prefab, point, false), Editor::DragVisualMode::Copy);
+    EXPECT_TRUE(hierarchy.HasExternalAssetDropTarget());
+    EXPECT_EQ(hierarchy.HandleExternalAssetDrag(&material, point, false), Editor::DragVisualMode::Rejected);
+    EXPECT_FALSE(hierarchy.HasExternalAssetDropTarget());
+}
+
 TEST_F(HierarchyPanelTests, ExternalAssetHoverUsesTheSameRowDropTarget)
 {
     auto& target = scene.CreateGameObject("Target");
     Repaint();
-    Editor::EditorAssetDragPayload payload{};
-    std::snprintf(payload.assetPath, sizeof(payload.assetPath), "Assets/Prefab.prefab");
+    const auto payload = Editor::MakeEditorAssetDragPayload(
+        "Assets/Prefab.prefab", Core::AssetId::New(), "prefab:Prefab", Core::ArtifactType::Prefab, false, true);
     const auto point = Centre(Identity(target));
     EXPECT_EQ(hierarchy.HandleExternalAssetDrag(&payload, point, false), Editor::DragVisualMode::Copy);
     EXPECT_TRUE(hierarchy.HasExternalAssetDropTarget());
@@ -800,8 +813,8 @@ TEST_F(HierarchyPanelTests, ExternalAssetHoverAutoExpandsParentAfterDelayAndReve
     hierarchy.SetExpanded(Identity(parent), false);
     Repaint();
 
-    Editor::EditorAssetDragPayload payload{};
-    std::snprintf(payload.assetPath, sizeof(payload.assetPath), "Assets/Prefab.prefab");
+    const auto payload = Editor::MakeEditorAssetDragPayload(
+        "Assets/Prefab.prefab", Core::AssetId::New(), "prefab:Prefab", Core::ArtifactType::Prefab, false, true);
     const auto point = Centre(Identity(parent));
 
     EXPECT_EQ(hierarchy.HandleExternalAssetDrag(&payload, point, false), Editor::DragVisualMode::Copy);

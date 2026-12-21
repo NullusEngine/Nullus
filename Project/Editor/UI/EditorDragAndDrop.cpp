@@ -67,7 +67,7 @@ void EditorDragAndDrop::BeginSceneObjects(std::vector<InspectorTargetHandle> tar
     m_payload = {};
     m_payloads.clear();
     m_sceneTargets = std::move(targets);
-    m_dragging = false;
+    m_dragging = true;
     m_start = position;
     m_position = position;
     m_modifiers = 0u;

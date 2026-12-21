@@ -1,11 +1,11 @@
 #include <gtest/gtest.h>
 
 #include "Core/SceneViewCameraInteractionStateMachine.h"
+#include "UI/EditorCursorState.h"
 
 namespace
 {
 using NLS::Cursor::ECursorShape;
-using NLS::Editor::SceneViewCameraCursorShapeLease;
 using NLS::Editor::SceneViewCameraInteractionInputSnapshot;
 using NLS::Editor::SceneViewCameraInteractionStateId;
 using NLS::Editor::SceneViewCameraInteractionStateMachine;
@@ -188,18 +188,15 @@ TEST(SceneViewCameraInteractionStateMachineTests, NavigationStateReleasesToNeutr
     EXPECT_TRUE(transition.shouldResetTransientMouseState);
 }
 
-TEST(SceneViewCameraInteractionStateMachineTests, CursorShapeLeaseRestoresShapeCapturedBeforeCameraNavigation)
+TEST(EditorCursorStateTests, DragOverridesHoverAndRestoresTheLatestControlOnRelease)
 {
-    SceneViewCameraCursorShapeLease lease;
+    NLS::Editor::EditorCursorState cursor;
+    cursor.SetHover(NLS::UI::UICursor::Text);
+    EXPECT_EQ(cursor.Resolve(std::nullopt), ECursorShape::IBEAM);
+    EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Copy), ECursorShape::COPY);
 
-    EXPECT_FALSE(lease.Release().has_value());
-
-    lease.CaptureIfNeeded(ECursorShape::IBEAM);
-    lease.CaptureIfNeeded(ECursorShape::FPS_VIEW);
-
-    const auto restoredShape = lease.Release();
-
-    ASSERT_TRUE(restoredShape.has_value());
-    EXPECT_EQ(*restoredShape, ECursorShape::IBEAM);
-    EXPECT_FALSE(lease.Release().has_value());
+    cursor.SetHover(NLS::UI::UICursor::ResizeHorizontal);
+    EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::Rejected), ECursorShape::NOT_ALLOWED);
+    EXPECT_EQ(cursor.Resolve(NLS::Editor::DragVisualMode::None), ECursorShape::NOT_ALLOWED);
+    EXPECT_EQ(cursor.Resolve(std::nullopt), ECursorShape::HRESIZE);
 }

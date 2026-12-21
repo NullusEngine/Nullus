@@ -132,6 +132,13 @@ public:
     // True while an external asset drag hovers a valid row/scene-root target.
     [[nodiscard]] Engine::GameObject* GetDefaultParentObject() const;
 
+    /// @brief Reports whether the current row drag has a valid reparenting target.
+    /// @return True when release would apply a local move.
+    [[nodiscard]] bool HasRowDropTarget() const
+    {
+        return m_dragging && m_dropTarget.placement != DropPlacement::None;
+    }
+
     [[nodiscard]] bool HasExternalAssetDropTarget() const
     {
         return m_externalAssetDrag && m_dropTarget.placement != DropPlacement::None;

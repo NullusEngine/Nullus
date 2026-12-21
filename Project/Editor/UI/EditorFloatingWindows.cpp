@@ -353,6 +353,18 @@ NLS::Windowing::Window* EditorFloatingWindows::FindNativeWindow(const NLS::UI::P
     return found == m_windows.end() ? nullptr : found->window.get();
 }
 
+void EditorFloatingWindows::ApplyCursor(const NLS::Cursor::ECursorShape shape)
+{
+    for (auto& entry : m_windows)
+    {
+        if (!entry.window)
+            continue;
+        const auto cursor = entry.window->IsCursorInsideWindow() ? shape : NLS::Cursor::ECursorShape::ARROW;
+        if (entry.window->GetCursorShape() != cursor)
+            entry.window->SetCursorShape(cursor);
+    }
+}
+
 void EditorFloatingWindows::ProcessCloseRequests()
 {
     std::vector<std::string> toClose;

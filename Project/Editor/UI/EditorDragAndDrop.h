@@ -63,6 +63,9 @@ public:
     // DragOver still reports the first payload for previews; on release the drop
     // handler is invoked once per payload in order.
     void BeginMany(std::vector<EditorAssetDragPayload> payloads, NLS::Maths::Vector2 position);
+    /// @brief Takes over a row drag that has already crossed the hierarchy's movement threshold.
+    /// @param targets Scene objects selected for this drag.
+    /// @param position Current pointer position in the editor workspace.
     void BeginSceneObjects(std::vector<InspectorTargetHandle> targets, NLS::Maths::Vector2 position);
     // Fed by the editor from the main window's pointer state every frame. `modifiers` uses the
     // UIInputModifier bit layout; `cancelPressed` is Escape held this frame.

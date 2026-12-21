@@ -20,6 +20,7 @@
 #include <Components/TransformComponent.h>
 #include <Rendering/Geometry/BoundingSphereUtils.h>
 #include "ServiceLocator.h"
+#include "UI/EditorCursorState.h"
 using namespace NLS;
 using namespace NLS::Editor;
 namespace
@@ -337,8 +338,8 @@ void CameraController::ResetNavigationInteractionState()
         m_inputManager.SetPointerCapture(false, this);
         m_window.SetCursorMode(Cursor::ECursorMode::NORMAL);
     }
-    if (const auto restoredCursorShape = m_cursorShapeLease.Release())
-        m_window.SetCursorShape(*restoredCursorShape);
+    if (NLS::Core::ServiceLocator::Contains<EditorCursorState>())
+        NLS_SERVICE(EditorCursorState).SetNavigation(*this, std::nullopt);
     m_sceneNavigationButton.reset();
     m_sceneMiddleClick.reset();
     m_interactionState = SceneViewCameraInteractionStateId::Neutral;
@@ -706,10 +707,7 @@ void CameraController::ApplyInteractionTransition(const SceneViewCameraInteracti
     }
 
     if (p_transition.shouldAcquireCursorControl && !m_forcedNoMouseCursorChange)
-    {
-        m_cursorShapeLease.CaptureIfNeeded(m_window.GetCursorShape());
         m_forcedNoMouseCursorChange = true;
-    }
 
     if (p_transition.shouldEnableInfiniteWrap)
     {
@@ -717,17 +715,10 @@ void CameraController::ApplyInteractionTransition(const SceneViewCameraInteracti
         m_inputManager.SetPointerCapture(true, this);
     }
 
-    if (p_transition.cursorShape.has_value())
-    {
+    if (p_transition.cursorShape)
         m_window.SetCursorMode(Cursor::ECursorMode::NORMAL);
-        m_window.SetCursorShape(*p_transition.cursorShape);
-    }
-
-    if (p_transition.shouldReleaseCursorControl)
-    {
-        if (const auto restoredCursorShape = m_cursorShapeLease.Release())
-            m_window.SetCursorShape(*restoredCursorShape);
-    }
+    if ((p_transition.shouldReleaseCursorControl || p_transition.cursorShape) && NLS::Core::ServiceLocator::Contains<EditorCursorState>())
+        NLS_SERVICE(EditorCursorState).SetNavigation(*this, p_transition.shouldReleaseCursorControl ? std::nullopt : p_transition.cursorShape);
 
     if (p_transition.shouldSuppressInitialMouseDelta)
         SuppressMouseDeltaAfterCursorCapture();

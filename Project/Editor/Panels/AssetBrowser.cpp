@@ -1918,6 +1918,11 @@ void MarkPrefabRootSceneDirty(NLS::Engine::GameObject& root)
 	}
 }
 
+bool IsConnectedPrefabRoot(const NLS::Editor::PrefabInstanceRecord* instance)
+{
+    return instance != nullptr && !instance->unpacked && instance->prefabAssetId.IsValid();
+}
+
 class SaveHierarchyPrefabUndoCommand final : public NLS::Editor::IEditorUndoCommand
 {
 public:
@@ -1974,14 +1979,14 @@ public:
 				return NLS::Editor::UndoValidationResult::Conflict(
 					"The GameObject Prefab connection changed outside the Undo timeline.");
 		}
-		else if (instance != nullptr)
-		{
-			return NLS::Editor::UndoValidationResult::Conflict(
-				"The GameObject was connected to a Prefab outside the Undo timeline.");
-		}
+        else if (IsConnectedPrefabRoot(instance))
+        {
+            return NLS::Editor::UndoValidationResult::Conflict(
+                "The GameObject was connected to a Prefab outside the Undo timeline.");
+        }
 
-		return m_fileCommand->Validate(direction, context);
-	}
+        return m_fileCommand->Validate(direction, context);
+    }
 
 	NLS::Editor::UndoStartResult Apply(
 		const NLS::Editor::UndoDirection direction,
@@ -2013,9 +2018,14 @@ public:
 			const auto fileResult = m_fileCommand->Apply(direction, context, {});
 			if (fileResult.state == NLS::Editor::UndoStartState::Completed)
 			{
-				MarkPrefabRootSceneDirty(*root);
-				return fileResult;
-			}
+                if (m_previousInstance)
+                {
+                    editorContext.prefabInstanceRegistry.Register(std::move(*m_previousInstance));
+                    m_previousInstance.reset();
+                }
+                MarkPrefabRootSceneDirty(*root);
+                return fileResult;
+            }
 
 			std::string reconnectError;
 			const bool reconnected = ConnectRoot(*root, editorContext, reconnectError);
@@ -2031,9 +2041,12 @@ public:
 		if (fileResult.state != NLS::Editor::UndoStartState::Completed)
 			return fileResult;
 
-		std::string connectError;
-		if (ConnectRoot(*root, editorContext, connectError))
-		{
+        if (const auto* previous = editorContext.prefabInstanceRegistry.FindRootInstance(*root); previous && !IsConnectedPrefabRoot(previous))
+            m_previousInstance = *previous;
+
+        std::string connectError;
+        if (ConnectRoot(*root, editorContext, connectError))
+        {
 			MarkPrefabRootSceneDirty(*root);
 			return NLS::Editor::UndoStartResult::Completed();
 		}
@@ -2084,7 +2097,8 @@ private:
 	NLS::Core::AssetId m_sceneAssetId;
 	std::string m_prefabSubAssetKey;
 	NLS::Engine::PrefabArtifact m_artifact;
-	NLS::Editor::UndoCommandPtr m_fileCommand;
+    std::optional<NLS::Editor::PrefabInstanceRecord> m_previousInstance;
+    NLS::Editor::UndoCommandPtr m_fileCommand;
 };
 
 NLS::Editor::UndoCommandPtr MakeSaveHierarchyPrefabUndoCommand(
@@ -2138,14 +2152,14 @@ NLS::Editor::UndoCommandPtr MakeSaveHierarchyPrefabUndoCommand(
 		prefabResourcePath.size() + saved.prefabSourceText.size() +
 		rootTarget->GetAffectedKey().size();
 
-	return std::make_unique<SaveHierarchyPrefabUndoCommand>(
-		std::move(info),
-		std::move(*rootTarget),
-		prefabAssetId,
-		sceneAssetId,
-		"prefab:" + gameObject.GetName(),
-		std::move(*saved.artifact),
-		std::move(fileCommand));
+    return std::make_unique<SaveHierarchyPrefabUndoCommand>(
+        std::move(info),
+        std::move(*rootTarget),
+        prefabAssetId,
+        sceneAssetId,
+        "prefab:" + prefabPath.stem().generic_string(),
+        std::move(*saved.artifact),
+        std::move(fileCommand));
 }
 
 
@@ -2166,13 +2180,11 @@ bool AssetBrowser::QueueProjectAssetReimport(const std::string& assetPath)
 }
 
 bool NLS::Editor::CanSaveHierarchyObjectAsNewPrefab(
-	const bool hasUndoContext,
-	const bool alreadyConnectedToPrefab,
-	const bool hasSceneUndoScope)
+    const bool hasUndoContext,
+    const PrefabInstanceRecord* instance,
+    const bool hasSceneUndoScope)
 {
-	// A connected instance already owns its source asset: saving a new Prefab over it would
-	// silently fork the instance, so the drop is refused instead of renamed.
-	return hasUndoContext && !alreadyConnectedToPrefab && hasSceneUndoScope;
+    return hasUndoContext && !IsConnectedPrefabRoot(instance) && hasSceneUndoScope;
 }
 
 namespace
@@ -4021,6 +4033,13 @@ bool AssetBrowser::HasActiveSearch() const
     return !m_effectiveNameQuery.empty() || m_effectiveTypeFilter != AssetBrowserItemType::All || !m_effectiveLabels.empty() || m_effectiveImportLogFilter > 0 || !m_effectivePathGlob.empty() || !m_effectivePackNames.empty() || !m_effectiveReferencedBy.empty();
 }
 
+DragVisualMode AssetBrowser::GetFolderDragMode() const
+{
+    if (!m_assetBrowserDragging || m_dropTargetFolderPath.empty() || m_dragSourceItems.empty())
+        return DragVisualMode::None;
+    return m_dragCopyMode ? DragVisualMode::Copy : DragVisualMode::Move;
+}
+
 DragVisualMode AssetBrowser::HandleExternalSceneObjectDrag(const std::vector<InspectorTargetHandle>* targets,
     const Maths::Vector2 localPosition, const bool delivered)
 {
@@ -4034,34 +4053,26 @@ DragVisualMode AssetBrowser::HandleExternalSceneObjectDrag(const std::vector<Ins
         return DragVisualMode::None;
     }
 
-    const std::string folder = ResolveAssetBrowserDropFolderPath(localPosition.x, localPosition.y);
-    if (m_externalSceneObjectDropFolder != folder)
+    const auto* gameObject = dynamic_cast<const Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(targets->front()));
+    const bool hasUndoContext = Core::ServiceLocator::Contains<EditorUndoService>() && Core::ServiceLocator::Contains<Context>();
+    const auto* instance = gameObject && hasUndoContext ? Core::ServiceLocator::Get<Context>().prefabInstanceRegistry.FindRootInstance(*gameObject) : nullptr;
+    const bool canSave = gameObject && CanSaveHierarchyObjectAsNewPrefab(hasUndoContext, instance, MakeInspectorUndoScope(targets->front()).IsValid());
+    const auto folder = canSave ? ResolveAssetBrowserDropFolderPath(localPosition.x, localPosition.y) : std::string{};
+    const auto hoverFolder = delivered ? std::string{} : folder;
+    if (m_externalSceneObjectDropFolder != hoverFolder)
     {
-        m_externalSceneObjectDropFolder = folder;
+        m_externalSceneObjectDropFolder = hoverFolder;
         MarkContentDirty();
     }
     if (folder.empty())
-        return DragVisualMode::Rejected;
-    if (!delivered)
-        return DragVisualMode::Copy;
-
-    m_externalSceneObjectDropFolder.clear();
-    MarkContentDirty();
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
-    {
-        return DragVisualMode::Rejected;
-    }
-
-    const auto* resolved = NativeReflectionAdapter::ResolveObject(targets->front());
-    const auto* gameObject = dynamic_cast<const Engine::GameObject*>(resolved);
-    if (gameObject == nullptr)
         return DragVisualMode::Rejected;
 
     const auto targetFolder = ProjectBrowserAbsolutePathForResourcePath(m_projectAssetFolder, folder);
     const auto targetResourcePath = NormalizeProjectBrowserPath(folder);
     if (targetResourcePath.empty() || targetFolder.empty())
         return DragVisualMode::Rejected;
+    if (!delivered)
+        return DragVisualMode::Copy;
     return SaveHierarchyObjectAsPrefabIntoFolder(
                const_cast<Engine::GameObject*>(gameObject),
                targetResourcePath,
@@ -10724,22 +10735,13 @@ bool AssetBrowser::SaveHierarchyObjectAsPrefabIntoFolder(
 {
 	if (gameObject == nullptr || targetProjectRelativeFolder.empty() || targetAbsoluteFolder.empty())
 		return false;
-	const bool hasUndoContext = NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() &&
-		NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>();
-	auto* editorContext = hasUndoContext ? &NLS::Core::ServiceLocator::Get<NLS::Editor::Context>() : nullptr;
-	const bool alreadyConnected = editorContext != nullptr &&
-		editorContext->prefabInstanceRegistry.FindRootInstance(*gameObject) != nullptr;
-	const auto sceneTarget = NLS::Editor::InspectorTargetHandle::FromObject(
-		*gameObject,
-		NLS::Editor::InspectorTargetKind::GameObject);
-	const auto sceneScope = NLS::Editor::MakeInspectorUndoScope(sceneTarget);
-	if (!CanSaveHierarchyObjectAsNewPrefab(hasUndoContext, alreadyConnected, sceneScope.IsValid()))
-	{
-		NLS_LOG_WARNING("Save As Prefab was rejected because the object cannot start a new Prefab.");
-		return false;
-	}
+    auto* editorContext = &NLS::Core::ServiceLocator::Get<NLS::Editor::Context>();
+    const auto sceneTarget = NLS::Editor::InspectorTargetHandle::FromObject(
+        *gameObject,
+        NLS::Editor::InspectorTargetKind::GameObject);
+    const auto sceneScope = NLS::Editor::MakeInspectorUndoScope(sceneTarget);
 
-	std::error_code directoryError;
+    std::error_code directoryError;
 	const auto targetFolder = targetAbsoluteFolder.lexically_normal();
 	if (!NLS::Core::FilesystemQuery::IsDirectory(targetFolder).value)
 	{

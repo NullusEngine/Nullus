@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Math/Rect.h>
+#include <Windowing/Cursor/ECursorShape.h>
 #include <Math/Vector2.h>
 #include <UI/Events/UIWindowInput.h>
 #include <UI/Panels/DockArea.h>
@@ -89,6 +90,9 @@ public:
 
     [[nodiscard]] bool IsOpen(const NLS::UI::Panel& panel) const;
     [[nodiscard]] NLS::Windowing::Window* FindNativeWindow(const NLS::UI::Panel& panel) const;
+    /// @brief Synchronizes the active cursor across floating workspace windows.
+    /// @param shape Cursor resolved by the editor for the current frame.
+    void ApplyCursor(NLS::Cursor::ECursorShape shape);
     [[nodiscard]] std::size_t GetWindowCount() const { return m_windows.size(); }
 
     // Paints every floating window's panel into that window's own swapchain and presents it. Called

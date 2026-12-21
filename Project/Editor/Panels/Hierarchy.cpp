@@ -2710,7 +2710,9 @@ Hierarchy::DropTarget Hierarchy::GetExternalAssetDropTarget(const Maths::Vector2
 DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* payload,
                                                   const Maths::Vector2 localPosition, const bool delivered)
 {
-    if (payload == nullptr)
+    const auto payloadType = payload ? GetEditorAssetDragPayloadArtifactType(*payload) : Core::ArtifactType::Unknown;
+    const bool prefab = payloadType == Core::ArtifactType::Prefab || payloadType == Core::ArtifactType::Model;
+    if (!payload || (!prefab && !ResolveSpriteDragPayload(*payload)))
     {
         if (m_externalAssetDrag)
         {
@@ -2726,7 +2728,7 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
         m_externalDragHoverIdentity = 0u;
         m_expandedBeforeExternalDrag.clear();
         m_dragReplaceMenuOpenedForDrag = false;
-        return DragVisualMode::None;
+        return payload ? DragVisualMode::Rejected : DragVisualMode::None;
     }
 
     const auto target = GetExternalAssetDropTarget(localPosition);
@@ -2786,14 +2788,11 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
     }
 
     InvalidateBuild();
+    const bool offerReplace = prefab && target.placement == DropPlacement::Upon && !m_dragReplaceMenuOpenedForDrag && IsHierarchyDragActionKeyDown();
     if (!delivered)
     {
-        if (target.placement == DropPlacement::Upon && !m_dragReplaceMenuOpenedForDrag && IsHierarchyDragActionKeyDown())
-        {
-            const auto payloadType = GetEditorAssetDragPayloadArtifactType(*payload);
-            if (payloadType == NLS::Core::ArtifactType::Prefab || payloadType == NLS::Core::ArtifactType::Model)
-                return DragVisualMode::Link;
-        }
+        if (offerReplace)
+            return DragVisualMode::Link;
         return target.placement != DropPlacement::None ? DragVisualMode::Copy : DragVisualMode::Rejected;
     }
 
@@ -2806,39 +2805,35 @@ DragVisualMode Hierarchy::HandleExternalAssetDrag(const EditorAssetDragPayload* 
     if (target.placement == DropPlacement::None || !NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         return DragVisualMode::Rejected;
 
-    if (target.placement == DropPlacement::Upon && !m_dragReplaceMenuOpenedForDrag && IsHierarchyDragActionKeyDown() && Core::ServiceLocator::Contains<Context>())
+    if (offerReplace && Core::ServiceLocator::Contains<Context>())
     {
-        const auto payloadType = GetEditorAssetDragPayloadArtifactType(*payload);
-        if (payloadType == NLS::Core::ArtifactType::Prefab || payloadType == NLS::Core::ArtifactType::Model)
+        auto* targetObject = ResolveObject(target.identity);
+        auto& context = Core::ServiceLocator::Get<Context>();
+        EditorAssetDragDropBridge bridge(context.projectAssetsPath);
+        auto artifact = targetObject ? bridge.TryLoadImportedPrefabArtifactShared(
+                                           GetEditorAssetDragPayloadPath(*payload),
+                                           GetEditorAssetDragPayloadSubAssetKey(*payload)) :
+                                       nullptr;
+        if (!targetObject || !artifact || artifact->assetId != GetEditorAssetDragPayloadAssetId(*payload))
         {
-            auto* targetObject = ResolveObject(target.identity);
-            auto& context = Core::ServiceLocator::Get<Context>();
-            EditorAssetDragDropBridge bridge(context.projectAssetsPath);
-            auto artifact = targetObject ? bridge.TryLoadImportedPrefabArtifactShared(
-                                               GetEditorAssetDragPayloadPath(*payload),
-                                               GetEditorAssetDragPayloadSubAssetKey(*payload)) :
-                                           nullptr;
-            if (!targetObject || !artifact || artifact->assetId != GetEditorAssetDragPayloadAssetId(*payload))
-            {
-                return DragVisualMode::Rejected;
-            }
-
-            const auto items = PrefabUtilityFacade().GetDragReplaceMenuItems(
-                *targetObject, *artifact, context.prefabInstanceRegistry);
-            if (items.empty())
-                return DragVisualMode::Rejected;
-
-            CloseContextMenu();
-            m_dragReplaceTargetIdentity = target.identity;
-            m_dragReplaceArtifact = std::move(artifact);
-            m_dragReplacePrefabSubAssetKey = GetEditorAssetDragPayloadSubAssetKey(*payload);
-            m_dragReplacePayload = *payload;
-            m_dragReplaceMenuOpenedForDrag = true;
-
-            m_contextMenuIdentity = kDragReplaceMenuIdentity;
-            m_contextMenuAnchor = localPosition;
-            return DragVisualMode::Link;
+            return DragVisualMode::Rejected;
         }
+
+        const auto items = PrefabUtilityFacade().GetDragReplaceMenuItems(
+            *targetObject, *artifact, context.prefabInstanceRegistry);
+        if (items.empty())
+            return DragVisualMode::Rejected;
+
+        CloseContextMenu();
+        m_dragReplaceTargetIdentity = target.identity;
+        m_dragReplaceArtifact = std::move(artifact);
+        m_dragReplacePrefabSubAssetKey = GetEditorAssetDragPayloadSubAssetKey(*payload);
+        m_dragReplacePayload = *payload;
+        m_dragReplaceMenuOpenedForDrag = true;
+
+        m_contextMenuIdentity = kDragReplaceMenuIdentity;
+        m_contextMenuAnchor = localPosition;
+        return DragVisualMode::Link;
     }
 
     Engine::Scene* scene = nullptr;

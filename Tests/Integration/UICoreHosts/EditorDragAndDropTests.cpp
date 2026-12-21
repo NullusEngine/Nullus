@@ -143,7 +143,7 @@ TEST(EditorDragAndDropTests, ASceneObjectDragCommitsTheStableTargets)
     handle.kind = InspectorTargetKind::GameObject;
     handle.instanceId = 4242;
     drag.BeginSceneObjects({handle}, {100.0f, 100.0f});
-    drag.Update({130.0f, 100.0f}, true);
+    drag.Update({100.0f, 100.0f}, true);
     ASSERT_TRUE(drag.IsDragging());
     EXPECT_EQ(drag.GetPayload(), nullptr);
     ASSERT_NE(drag.GetSceneTargets(), nullptr);

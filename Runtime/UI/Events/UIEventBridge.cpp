@@ -160,6 +160,22 @@ std::unique_ptr<EventBase> BuildEventBaseFromUIEvent(const UIEvent& event)
     return semantic;
 }
 
+UIEvent DispatchTargetEvent(UIElement& target, const UIEventType type, const UIEvent& source)
+{
+    UIEvent event = source;
+    event.type = type;
+    event.target = &target;
+    event.currentTarget = &target;
+    event.phase = UIEventPhase::Target;
+    event.consumed = false;
+    event.defaultPrevented = false;
+    event.propagationStopped = false;
+    event.requestPointerCapture = false;
+    target.InvokeEventListeners(event, true);
+    target.InvokeEventListeners(event, false);
+    return event;
+}
+
 bool DispatchUIEventThroughGraph(UIElement& root, UIEvent& event, UIElement* target)
 {
     auto semantic = BuildEventBaseFromUIEvent(event);
@@ -169,6 +185,8 @@ bool DispatchUIEventThroughGraph(UIElement& root, UIEvent& event, UIElement* tar
     semantic->SetTarget(target);
     (void)EventGraphDispatcher::Dispatch(root, *semantic, target);
 
+    if (const auto* pointer = dynamic_cast<const PointerEventBase*>(semantic.get()))
+        event.requestPointerCapture |= pointer->requestPointerCapture;
     if (semantic->IsDefaultPrevented())
         event.PreventDefault();
     if (semantic->IsPropagationStopped())

@@ -1,6 +1,7 @@
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/ControlGeometry.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include <algorithm>
 #include <cstdio>
 #include <array>
@@ -252,7 +253,8 @@ void Dropdown::OnDefaultAction(UIEvent& event)
         const auto chosen = ChooseRow(row);
         event.consumed = true;
         if (chosen.changed) MarkPaintDirtyForElement();
-        if (chosen.completed) NotifyValueChanged(event);
+        if (chosen.completed)
+            DispatchTargetEvent(*this, UIEventType::ValueChanged, event);
         return;
     }
     const auto outcome = ToggleOpen();
@@ -388,20 +390,6 @@ void Dropdown::OnPaint(UiPaintContext& context) const
         row.batchAnchor = static_cast<uint32_t>(context.Snapshot().batches.size());
         context.Snapshot().AddTextRun(std::move(row));
     }
-}
-
-void Dropdown::NotifyValueChanged(UIEvent& source)
-{
-    UIEvent changed = source;
-    changed.type = UIEventType::ValueChanged;
-    changed.target = this;
-    changed.currentTarget = this;
-    changed.phase = UIEventPhase::Target;
-    changed.consumed = false;
-    changed.defaultPrevented = false;
-    changed.propagationStopped = false;
-    InvokeEventListeners(changed, true);
-    InvokeEventListeners(changed, false);
 }
 
 ControlResult Dropdown::Synchronize(const DropdownOptions& options)

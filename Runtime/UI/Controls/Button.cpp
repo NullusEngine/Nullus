@@ -1,5 +1,6 @@
 #include "UI/Controls/Button.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include "UI/Text/UITextMeasure.h"
 
 #include <algorithm>
@@ -154,25 +155,9 @@ void Button::OnDefaultAction(UIEvent& event)
 {
     if (event.type == UIEventType::Submit)
     {
-        // Submit already targets this button. Deliver the same Click listeners as pointer activation.
-        UIEvent click = event;
-        click.type = UIEventType::Click;
-        click.phase = UIEventPhase::Target;
-        click.target = this;
-        click.currentTarget = this;
-        click.consumed = false;
-        click.defaultPrevented = false;
-        click.propagationStopped = false;
-        InvokeEventListeners(click, true);
-        InvokeEventListeners(click, false);
-        if (click.defaultPrevented)
-        {
-            // A listener refused the activation. The event is still consumed, because this control was the one asked
-            // and it has answered -- reporting it as unhandled would let the base's switches act on it too.
-            event.consumed = true;
-            return;
-        }
-        NotifyActivated(click);
+        auto click = DispatchTargetEvent(*this, UIEventType::Click, event);
+        if (!click.defaultPrevented)
+            NotifyActivated(click);
         event.consumed = true;
         return;
     }
@@ -198,21 +183,8 @@ void Button::NotifyActivated(UIEvent& source)
     if (!outcome.changed && !outcome.started)
         return;
 
-    // A toggle's new state is reported as a value change, which is the event a host binds to when it wants to know
-    // what the toggle now is rather than that it was clicked.
     if (outcome.changed)
-    {
-        UIEvent changed = source;
-        changed.type = UIEventType::ValueChanged;
-        changed.target = this;
-        changed.currentTarget = this;
-        changed.phase = UIEventPhase::Target;
-        changed.consumed = false;
-        changed.defaultPrevented = false;
-        changed.propagationStopped = false;
-        InvokeEventListeners(changed, true);
-        InvokeEventListeners(changed, false);
-    }
+        DispatchTargetEvent(*this, UIEventType::ValueChanged, source);
 }
 
 ControlResult Button::OnPointerPress()

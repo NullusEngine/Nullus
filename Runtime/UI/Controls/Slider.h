@@ -152,10 +152,6 @@ private:
     // division reads correct for a horizontal track and is wrong for a vertical one.
     [[nodiscard]] double TrackFractionForPosition(const NLS::Maths::Rect& trackRect, NLS::Maths::Vector2 position) const;
 
-    // Reports the value a gesture produced. Separate from the click because a listener can prevent one, and the value
-    // change is the control's own answer to a gesture.
-    void NotifyValueChanged(UIEvent& source);
-
     SliderOptions m_options{};
     // The value. Serialized, because a slider's position is document state. The drag flag and the controller beside it
     // are not: whether the pointer is currently held down is interaction, and a document that restored it would come

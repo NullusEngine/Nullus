@@ -155,9 +155,6 @@ private:
     /// @param hoveredRow Previously hovered option or -1 if none was hovered.
     void RestorePopup(int32_t hoveredRow);
 
-    // Reports the new selection. Separate from the click because a listener can prevent one.
-    void NotifyValueChanged(UIEvent& source);
-
     // The chosen index, reflected over the options struct the parser does not descend into. SetDropdownSelected already
     // returns void and clamps out-of-range indices, so it is the property's setter as it stands -- no wrapper needed.
     // The open flag beside it is not a property: whether the list is currently showing is interaction state.

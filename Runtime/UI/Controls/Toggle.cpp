@@ -1,5 +1,6 @@
 #include "UI/Controls/Toggle.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include "UI/Controls/Buttons/ButtonAppearance.h"
 #include "UI/Controls/ControlGeometry.h"
 
@@ -225,20 +226,26 @@ void Toggle::OnPaint(UiPaintContext& context) const
         depth);
 }
 
-void Toggle::OnDefaultAction(UIEvent& event)
+void DispatchToggleActivation(UIElement& target, UIEvent& event)
 {
     if (event.type != UIEventType::Click && event.type != UIEventType::Submit)
         return;
 
-    // A Submit reaches a focused toggle through the dialog's confirm key. It means the same thing as a click, so it
-    // is handled the same way rather than being a second path with its own rules.
-    const auto outcome = Flip();
-    if (outcome.changed)
-        NotifyValueChanged(event);
-
-    // Consumed either way: the element was asked what the click means and it answered, including "nothing, it is
-    // disabled". Leaving it unhandled would let the base's type switches act on it as well.
     event.consumed = true;
+    if (event.type == UIEventType::Submit && DispatchTargetEvent(target, UIEventType::Click, event).defaultPrevented)
+        return;
+    if (target.SetChecked(!target.IsChecked()))
+        DispatchTargetEvent(target, UIEventType::ValueChanged, event);
+}
+
+void Toggle::OnDefaultAction(UIEvent& event)
+{
+    if (m_options.control.disabled || m_options.control.readOnly)
+    {
+        event.consumed = event.type == UIEventType::Click || event.type == UIEventType::Submit;
+        return;
+    }
+    DispatchToggleActivation(*this, event);
 }
 
 bool Toggle::TryGetCheckedValue(bool& outValue) const
@@ -285,37 +292,10 @@ ControlResult Toggle::Activate()
 
 ControlResult Toggle::Flip()
 {
-    ControlResult result{};
-
-    // A disabled or read-only toggle flips nothing. It still reports what happened -- nothing -- rather than claiming
-    // a change the host would then publish.
     if (m_options.control.disabled || m_options.control.readOnly)
-        return result;
-
-    // The press has to have been a press, not a slide. A toggle that flipped on pointer-down would fire on a drag
-    // that started elsewhere and passed over it.
-    m_options.isOn = !m_options.isOn;
-    m_options.isMixed = false;
-    result.changed = true;
-    result.active = true;
-
-    // The mark changed and the box did not: a repaint rather than a relayout.
-    MarkPaintDirtyForElement();
-    return result;
-}
-
-void Toggle::NotifyValueChanged(UIEvent& source)
-{
-    UIEvent changed = source;
-    changed.type = UIEventType::ValueChanged;
-    changed.target = this;
-    changed.currentTarget = this;
-    changed.phase = UIEventPhase::Target;
-    changed.consumed = false;
-    changed.defaultPrevented = false;
-    changed.propagationStopped = false;
-    InvokeEventListeners(changed, true);
-    InvokeEventListeners(changed, false);
+        return {};
+    const bool changed = SetOn(!IsOn());
+    return {.active = changed, .changed = changed};
 }
 
 ButtonAppearance Toggle::GetAppearance(const bool enabled) const

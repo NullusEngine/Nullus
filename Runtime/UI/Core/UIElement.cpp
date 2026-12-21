@@ -5,6 +5,7 @@
 
 #include "UI/Rendering/UIDrawSnapshot.h"
 #include "UI/Rendering/UIRenderKey.h"
+#include "UI/Controls/Toggle.h"
 #include "UI/Core/DisabledScope.h"
 #include "UI/Core/IdentityScope.h"
 #include "UI/Core/PanelStylePool.h"
@@ -1295,43 +1296,8 @@ namespace NLS::UI
 
     void UIElement::OnDefaultAction(UIEvent& event)
     {
-        if ((event.type == UIEventType::Submit || event.type == UIEventType::Click) &&
-            m_type == UIElementType::Toggle)
-        {
-            if (event.type == UIEventType::Submit)
-            {
-                UIEvent click = event;
-                click.type = UIEventType::Click;
-                click.phase = UIEventPhase::Target;
-                click.target = this;
-                click.currentTarget = this;
-                click.consumed = false;
-                click.defaultPrevented = false;
-                click.propagationStopped = false;
-                InvokeEventListeners(click, true);
-                InvokeEventListeners(click, false);
-                if (click.defaultPrevented)
-                {
-                    event.consumed = true;
-                    return;
-                }
-            }
-            SetChecked(!IsChecked());
-            UIEvent changed = event;
-            changed.type = UIEventType::ValueChanged;
-            changed.target = this;
-            changed.currentTarget = this;
-            changed.phase = UIEventPhase::Target;
-            changed.consumed = false;
-            changed.defaultPrevented = false;
-            changed.propagationStopped = false;
-            InvokeEventListeners(changed, true);
-            InvokeEventListeners(changed, false);
-            event.consumed = true;
-            return;
-        }
-        // Plain elements have no default action; interactive controls override this and define their own.
-        (void)event;
+        if (m_type == UIElementType::Toggle)
+            DispatchToggleActivation(*this, event);
     }
 
     bool UIElement::ShouldRevealChildren() const

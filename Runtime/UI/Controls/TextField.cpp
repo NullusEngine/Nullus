@@ -5,6 +5,7 @@
 #include "UI/Text/UIFontAtlas.h"
 #include "UI/Text/UITextUnicode.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -260,18 +261,7 @@ void TextField::OnDefaultAction(UIEvent& event)
             else
             {
                 result = Commit();
-                // A committed field reports the submission, which is what a host's "the user pressed Enter" handler
-                // listens for.
-                UIEvent submit = event;
-                submit.type = UIEventType::Submit;
-                submit.target = this;
-                submit.currentTarget = this;
-                submit.phase = UIEventPhase::Target;
-                submit.consumed = false;
-                submit.defaultPrevented = false;
-                submit.propagationStopped = false;
-                InvokeEventListeners(submit, true);
-                InvokeEventListeners(submit, false);
+                DispatchTargetEvent(*this, UIEventType::Submit, event);
             }
         }
         else if (event.keyCode == 27u)
@@ -307,21 +297,7 @@ void TextField::OnDefaultAction(UIEvent& event)
 
     if (result.changed)
     {
-        // The value is what a host binds to, so a change reports it rather than a click. Masked text reports the
-        // buffer position that moved, not the masked characters, because a listener echoing the value back would
-        // otherwise unmask it.
-        UIEvent changed = event;
-        changed.type = UIEventType::ValueChanged;
-        changed.target = this;
-        changed.currentTarget = this;
-        changed.phase = UIEventPhase::Target;
-        changed.consumed = false;
-        changed.defaultPrevented = false;
-        changed.propagationStopped = false;
-        InvokeEventListeners(changed, true);
-        InvokeEventListeners(changed, false);
-
-        // The geometry may have changed with the content, so a longer value is a relayout and not only a repaint.
+        DispatchTargetEvent(*this, UIEventType::ValueChanged, event);
         MarkLayoutDirty();
         MarkPaintDirtyForElement();
     }

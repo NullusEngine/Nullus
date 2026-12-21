@@ -1,5 +1,6 @@
 #include "UI/Controls/Slider.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include "UI/Controls/ControlGeometry.h"
 #include "UI/Core/UIElement.h"
 
@@ -153,7 +154,7 @@ void Slider::OnDefaultAction(UIEvent& event)
     if (previous != m_value)
     {
         MarkPaintDirtyForElement();
-        NotifyValueChanged(event);
+        DispatchTargetEvent(*this, UIEventType::ValueChanged, event);
     }
 
     event.consumed = true;
@@ -265,20 +266,6 @@ void Slider::OnPaint(UiPaintContext& context) const
             { centreX - thumbRadius * 0.28f, centreY - thumbRadius * 0.28f }, thumbRadius * 0.42f,
             { 1.0f, 1.0f, 1.0f, 0.30f * opacity }, 16u, clipIndex, depth + 4u);
     }
-}
-
-void Slider::NotifyValueChanged(UIEvent& source)
-{
-    UIEvent changed = source;
-    changed.type = UIEventType::ValueChanged;
-    changed.target = this;
-    changed.currentTarget = this;
-    changed.phase = UIEventPhase::Target;
-    changed.consumed = false;
-    changed.defaultPrevented = false;
-    changed.propagationStopped = false;
-    InvokeEventListeners(changed, true);
-    InvokeEventListeners(changed, false);
 }
 
 ControlResult Slider::OnPointerDown(const double position)

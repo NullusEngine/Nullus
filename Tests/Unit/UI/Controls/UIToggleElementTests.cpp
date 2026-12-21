@@ -110,6 +110,40 @@ TEST(ToggleElementTests, AClickReportsTheNewValue)
     EXPECT_EQ(valueChanges, 1);
 }
 
+TEST(ToggleElementTests, KeyboardActivationHonoursClickCancellationAndReportsOneChange)
+{
+    Toggle toggle;
+    int clicks = 0;
+    int changes = 0;
+    toggle.AddEventListener(UIEventType::Click, [&clicks](UIEvent& event)
+                            {
+        if (++clicks == 1)
+            event.PreventDefault(); });
+    toggle.AddEventListener(UIEventType::ValueChanged, [&changes](UIEvent&)
+                            { ++changes; });
+    const auto submit = [&toggle]
+    {
+        UIEvent event;
+        event.type = UIEventType::Submit;
+        toggle.PerformDefaultAction(event);
+    };
+
+    submit();
+    EXPECT_FALSE(toggle.IsOn());
+    EXPECT_EQ(changes, 0);
+    submit();
+    EXPECT_TRUE(toggle.IsOn());
+    EXPECT_EQ(clicks, 2);
+    EXPECT_EQ(changes, 1);
+    ToggleOptions options;
+    options.control.readOnly = true;
+    toggle.Synchronize(options);
+    submit();
+    EXPECT_FALSE(toggle.IsOn());
+    EXPECT_EQ(changes, 1);
+    EXPECT_EQ(clicks, 2);
+}
+
 TEST(ToggleElementTests, RowLayoutRetainsItsMarkOptions)
 {
     Toggle toggle;

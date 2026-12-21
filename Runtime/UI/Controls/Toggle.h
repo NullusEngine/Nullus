@@ -67,27 +67,14 @@ struct ToggleOptions
     ControlOptions control{};
 };
 
-// A toggle: an element holding a boolean the user flips.
-//
-// ---- What this used to be ---------------------------------------------------
-//
-// A controller class with no element: a host held the Toggle, a separate UIElement carried the type tag
-// UIElementType::Toggle, and UIElement's own PerformDefaultAction had a `else if (m_type == UIElementType::Toggle)`
-// branch that read a `checked` flag off the shared value payload. Three objects for one checkbox, and a toggle
-// written outside UIElement.cpp could not have behaviour at all.
-//
-// ---- What it is now ---------------------------------------------------------
-//
-// A UIElement subclass. It holds the value, it draws the mark, and its own OnDefaultAction decides what a click
-// means. It still delegates the press state machine to ButtonController rather than reimplementing it: sliding off,
-// cancelling and keyboard activation are right there and tested, and a toggle that wrote its own would drift from
-// the button beside it.
-//
-// ---- Why it is not a button with a mode flag ---------------------------------
-//
-// ButtonOptions already expresses a toggle through EButtonMode::Toggle. What that design does not do is present the
-// toggle as its own thing, and the two differ in what a host asks: a toolbar's sticky button wants to know whether a
-// press fired, a form's checkbox wants to know the value. This is the second one.
+/**
+ * @brief Activates a toggle created from a document tag or a concrete control.
+ * @param target Toggle whose checked property receives the change.
+ * @param event Click or keyboard submission.
+ */
+void DispatchToggleActivation(UIElement& target, UIEvent& event);
+
+/** @brief A checkable control with optional mixed-value presentation. */
 CLASS(NLS_UI_API Toggle, ElementType("Toggle")) : public UIElement
 {
 public:
@@ -168,10 +155,6 @@ private:
     // Applies the flip a completed press means, and reports it. Shared by the pointer path and the keyboard one so
     // the two cannot disagree about when a toggle happens.
     [[nodiscard]] ControlResult Flip();
-
-    // Reports the new value. Separate from the click because a click can be prevented by a listener, and the value
-    // change is the control's own answer to one.
-    void NotifyValueChanged(UIEvent& source);
 
     // The options struct holds the checked value, and the parser does not descend into it -- so the reflected view is
     // defined here over that one field rather than beside it. One storage, two views: the struct a host configures,

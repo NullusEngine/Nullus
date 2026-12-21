@@ -1,5 +1,6 @@
 #include "UI/Controls/TreeNode.h"
 
+#include "UI/Events/UIEventBridge.h"
 #include "UI/Text/UITextPaint.h"
 
 namespace NLS::UI
@@ -41,21 +42,8 @@ void TreeNode::OnDefaultAction(UIEvent& event)
         return;
 
     SetExpanded(!IsExpanded());
-    NotifyValueChanged(event);
+    DispatchTargetEvent(*this, UIEventType::ValueChanged, event);
     event.consumed = true;
 }
 
-void TreeNode::NotifyValueChanged(UIEvent& source)
-{
-    UIEvent changed = source;
-    changed.type = UIEventType::ValueChanged;
-    changed.target = this;
-    changed.currentTarget = this;
-    changed.phase = UIEventPhase::Target;
-    changed.consumed = false;
-    changed.defaultPrevented = false;
-    changed.propagationStopped = false;
-    InvokeEventListeners(changed, true);
-    InvokeEventListeners(changed, false);
-}
 } // namespace NLS::UI

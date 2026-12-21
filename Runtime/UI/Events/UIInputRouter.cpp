@@ -248,6 +248,8 @@ namespace NLS::UI
         }
         else if (type == UIEventType::PointerCancel)
             m_previousPress = {};
+        // Capture delivers the release to the owner even when the pointer left it.
+        auto* releasedOver = type == UIEventType::PointerUp && capture != m_pointerCapture.end() ? HitTest(position) : target;
         const bool dispatched = DispatchToTarget(event, target);
 
         if (type == UIEventType::PointerDown)
@@ -292,7 +294,7 @@ namespace NLS::UI
                 // Text, image and decoration children can become the deepest hit after a focus/style update even
                 // though the pointer is still over the pressed control. Let that control receive the click. A
                 // different nested control remains an independent target and must not activate its parent.
-                const bool releasedOnPressedControl = pressedTarget == target || (pressedTarget->ContainsElement(target) && !isInteractiveControl(target));
+                const bool releasedOnPressedControl = pressedTarget == releasedOver || (releasedOver && pressedTarget->ContainsElement(releasedOver) && !isInteractiveControl(releasedOver));
                 if (releasedOnPressedControl)
                 {
                     UIEvent click = event;

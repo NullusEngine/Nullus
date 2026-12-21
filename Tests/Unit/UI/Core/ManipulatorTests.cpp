@@ -58,7 +58,13 @@ TEST(ClickableTests, ClickAndDoubleClickAreRecognized)
     auto button = std::make_unique<UIElement>(UIElementType::Button, "button");
     button->SetInteractive(true);
     auto* buttonRaw = button.get();
+    UILayoutParams layout;
+    layout.size = {80.0f, 24.0f};
+    button->SetLayout(layout);
     root.AddChild(std::move(button));
+    root.LayoutWith({160.0f, 24.0f});
+    UIInputRouter router;
+    router.SetRoot(&root);
 
     int clicks = 0;
     int doubleClicks = 0;
@@ -67,21 +73,31 @@ TEST(ClickableTests, ClickAndDoubleClickAreRecognized)
     clickable.SetOnDoubleClick([&doubleClicks] { ++doubleClicks; });
     clickable.Attach(*buttonRaw);
 
-    for (int index = 0; index < 2; ++index)
+    UIInputEvent event;
+    event.position = {10.0f, 10.0f};
+    for (const uint32_t count : {1u, 1u, 2u})
     {
-        PointerEventBase down(UIEventClass::PointerDown);
-        down.SetTarget(buttonRaw);
-        EventGraphDispatcher::Dispatch(root, down, buttonRaw);
-
-        PointerEventBase up(UIEventClass::PointerUp);
-        up.SetTarget(buttonRaw);
-        up.position = { 0.0f, 0.0f };
-        EventGraphDispatcher::Dispatch(root, up, buttonRaw);
+        event.type = UIEventType::PointerDown;
+        event.clickCount = count;
+        router.Dispatch(event);
+        EXPECT_TRUE(router.HasPointerCapture(0u));
+        event.type = UIEventType::PointerUp;
+        event.clickCount = 1u;
+        router.Dispatch(event);
+        EXPECT_FALSE(router.HasPointerCapture(0u));
     }
 
-    EXPECT_EQ(clicks, 2);
+    EXPECT_EQ(clicks, 3);
     EXPECT_EQ(doubleClicks, 1);
     EXPECT_EQ(clickable.GetClickCount(), 2u);
+    event.type = UIEventType::PointerDown;
+    router.Dispatch(event);
+    event.position.x = 140.0f;
+    event.type = UIEventType::PointerUp;
+    router.Dispatch(event);
+    EXPECT_EQ(clicks, 3);
+    EXPECT_FALSE(clickable.IsPressed());
+    EXPECT_FALSE(router.HasPointerCapture(0u));
     clickable.Detach();
 }
 

@@ -47,13 +47,6 @@ protected:
     void OnPaint(UiPaintContext& context) const override;
 
 private:
-    // Tells listeners the row's expansion changed.
-    //
-    // A copy of the same small routine Toggle and Slider carry. It duplicates a lambda inside
-    // UIElement::PerformDefaultAction, which is reachable only from the base's own type branches -- the ones this
-    // migration is deleting -- so a control that needs to notify cannot call it. Lifting it to a protected member is
-    // the right fix and belongs with the deletion of those branches, not here.
-    void NotifyValueChanged(UIEvent& source);
     std::string m_label;
 };
 } // namespace NLS::UI

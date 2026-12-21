@@ -22,8 +22,15 @@ void Clickable::Attach(UIElement& element)
     m_target = &element;
     m_handles.push_back(element.AddEventCallback(UIEventClass::PointerDown,
         [this](EventBase& event) { OnPointerDown(static_cast<PointerEventBase&>(event)); }, false));
-    m_handles.push_back(element.AddEventCallback(UIEventClass::PointerUp,
-        [this](EventBase& event) { OnPointerUp(static_cast<PointerEventBase&>(event)); }, false));
+    const auto release = [this](EventBase&)
+    { m_pressed = false; };
+    m_handles.push_back(element.AddEventCallback(UIEventClass::PointerUp, release, false));
+    m_handles.push_back(element.AddEventCallback(UIEventClass::PointerCancel, release, false));
+    m_handles.push_back(element.AddEventCallback(UIEventClass::Click, [this](EventBase& event)
+                                                 {
+        if (auto* click = dynamic_cast<MouseEventBase*>(&event))
+            OnClick(*click); },
+                                                 false));
 }
 
 void Clickable::Detach()
@@ -35,6 +42,7 @@ void Clickable::Detach()
     }
     m_handles.clear();
     m_target = nullptr;
+    m_clickCount = 0u;
     m_pressed = false;
 }
 
@@ -47,23 +55,11 @@ void Clickable::OnPointerDown(PointerEventBase& event)
     event.PreventDefault();
 }
 
-void Clickable::OnPointerUp(PointerEventBase& event)
+void Clickable::OnClick(MouseEventBase& event)
 {
-    if (m_target == nullptr || !m_pressed)
+    if (event.GetTarget() != m_target || !CanStartManipulation(event))
         return;
-
-    m_pressed = false;
-    event.requestPointerCapture = false;
-    if (event.GetTarget() != m_target && m_target->HitTest(event.position) == nullptr)
-        return;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (m_clickCount > 0u && now - m_lastClick <= std::chrono::duration<double>(m_doubleClickSeconds))
-        ++m_clickCount;
-    else
-        m_clickCount = 1u;
-    m_lastClick = now;
-
+    m_clickCount = event.clickCount;
     event.PreventDefault();
     if (m_onClick)
         m_onClick();

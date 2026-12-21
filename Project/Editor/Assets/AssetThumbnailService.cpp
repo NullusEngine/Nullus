@@ -7331,11 +7331,13 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         "thumbnail-gpu-preview-resources-timeout:";
     constexpr std::string_view kVisibleTimeoutDiagnostic =
         "thumbnail-visible-request-timeout";
-    const auto isResidentRecoveryDiagnostic = [=](const std::string& diagnostic)
+    const auto isPreviewTimeout = [=](const std::string& diagnostic)
     {
-        return diagnostic.rfind(kResourceTimeoutDiagnostic, 0u) == 0u ||
-            diagnostic == kVisibleTimeoutDiagnostic ||
-            diagnostic == kLargePrefabPreviewAwaitingResidentDiagnostic;
+        return diagnostic == kVisibleTimeoutDiagnostic || diagnostic.rfind(kResourceTimeoutDiagnostic, 0u) == 0u;
+    };
+    const auto isResidentRecoveryDiagnostic = [&](const std::string& diagnostic)
+    {
+        return isPreviewTimeout(diagnostic) || diagnostic == kLargePrefabPreviewAwaitingResidentDiagnostic;
     };
     bool residentTimeoutNeedsRecovery = false;
     if (needsResidentWork)
@@ -7917,9 +7919,12 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     const bool retryableImportedContinuationFailure =
         importedContinuationMayRecoverCachedFailure &&
         IsImportedPrefabContinuationRecoveryDiagnostic(evaluation.diagnostic);
-    if (evaluation.status == AssetThumbnailCacheStatus::Failed &&
-        !retryableImportedContinuationFailure &&
-        !IsRetryableThumbnailFailureDiagnostic(request, evaluation.diagnostic))
+    // A stall belongs to the renderer session that timed out. Keep its terminal
+    // result for that session so repeated grid lookups cannot start a retry loop.
+    const bool visibleGpuPreview = request.priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(request.kind);
+    const bool previousSessionTimeout = visibleGpuPreview && evaluation.requestSessionId != request.requestSessionId && isPreviewTimeout(evaluation.diagnostic);
+    const bool cachedFailure = evaluation.status == AssetThumbnailCacheStatus::Failed && !previousSessionTimeout && !retryableImportedContinuationFailure;
+    if (cachedFailure && !IsRetryableThumbnailFailureDiagnostic(request, evaluation.diagnostic))
     {
         if (evaluation.entry.has_value())
         {

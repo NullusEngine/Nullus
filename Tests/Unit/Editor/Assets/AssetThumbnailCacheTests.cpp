@@ -6387,6 +6387,43 @@ TEST(AssetThumbnailCacheTests, PendingImportedThumbnailsRetainTopologyUnderInact
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetThumbnailCacheTests, VisiblePreviewRetriesOnlyTimeoutsFromEarlierSessions)
+{
+    using namespace NLS::Editor;
+
+    const auto root = MakeAssetThumbnailCacheRoot();
+    auto request = MakeThumbnailRequest(root, "prefab:Timeout");
+    request.kind = AssetThumbnailKind::PrefabPreview;
+    request.priority = ThumbnailRequestPriority::Visible;
+    request.requestSessionId = 11u;
+    request.artifactPath = "Library/Artifacts/28/timeout-recovery";
+    WriteBinaryFile(root / request.sourceAssetPath, std::vector<uint8_t>{'f'});
+    WriteBinaryFile(root / request.artifactPath, std::vector<uint8_t>{'p'});
+    for (const auto* diagnostic : {"thumbnail-visible-request-timeout", "thumbnail-gpu-preview-resources-timeout:thumbnail-resource-continuation-deadline"})
+    {
+        SCOPED_TRACE(diagnostic);
+        ASSERT_TRUE(WriteAssetThumbnailCacheMetadata(request, AssetThumbnailCacheStatus::Failed, diagnostic));
+        AssetThumbnailService service;
+        EXPECT_EQ(service.GetThumbnail(request).status, AssetThumbnailServiceStatus::Failed);
+        EXPECT_EQ(service.GetQueuedRequestCount(), 0u);
+
+        auto reopened = request;
+        reopened.requestSessionId = 12u;
+        reopened.priority = ThumbnailRequestPriority::Background;
+        EXPECT_EQ(service.GetThumbnail(reopened).status, AssetThumbnailServiceStatus::Failed);
+        reopened.priority = ThumbnailRequestPriority::Visible;
+        EXPECT_EQ(service.RequestAssetPreview(reopened).status, AssetThumbnailServiceStatus::Pending);
+        EXPECT_EQ(service.GetThumbnail(reopened).status, AssetThumbnailServiceStatus::Pending);
+        EXPECT_EQ(service.GetQueuedRequestCount(), 1u);
+    }
+    ASSERT_TRUE(WriteAssetThumbnailCacheMetadata(request, AssetThumbnailCacheStatus::Failed, "thumbnail-gpu-preview-empty-frame"));
+    request.requestSessionId = 13u;
+    AssetThumbnailService reopened;
+    EXPECT_EQ(reopened.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Failed);
+    EXPECT_EQ(reopened.GetQueuedRequestCount(), 0u);
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, NewImportContinuationRetriesOlderResourceTimeoutOnce)
 {
     using namespace NLS::Editor;

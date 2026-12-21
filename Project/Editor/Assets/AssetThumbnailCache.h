@@ -193,6 +193,7 @@ struct AssetThumbnailCacheEvaluation
     std::optional<AssetThumbnailCacheEntry> entry;
     std::optional<bool> freshnessCurrent;
     std::string diagnostic;
+    uint64_t requestSessionId = 0u;
 };
 
 struct AssetThumbnailPresentationIndexEntry

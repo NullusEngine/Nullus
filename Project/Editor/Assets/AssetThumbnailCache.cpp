@@ -2739,6 +2739,7 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
 
     result.status = AssetThumbnailCacheStatusFromStorageToken(selected->statusToken).value_or(AssetThumbnailCacheStatus::Missing);
     result.diagnostic = selected->diagnostic;
+    result.requestSessionId = selected->requestSessionId;
     if (result.status == AssetThumbnailCacheStatus::Fresh || result.status == AssetThumbnailCacheStatus::Failed)
     {
         telemetryBegin = std::chrono::steady_clock::now();

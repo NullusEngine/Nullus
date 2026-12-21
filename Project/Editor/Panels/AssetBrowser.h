@@ -437,6 +437,12 @@ private:
     void MarkProjectAssetDisplayItemsDirty();
     bool ApplyProjectAssetDisclosureImmediately(
         const NLS::Editor::AssetBrowserItem& sourceItem);
+    /// @brief Collects folder, search, and disclosure settings for immediate and asynchronous updates.
+    /// @return The options for the current browser view.
+    AssetBrowserBuildOptions CurrentFolderBuildOptions();
+    /// @brief Applies a committed Prefab change without waiting for preimport.
+    /// @param changedPaths Normalized project paths affected by the command.
+    void ApplyCommittedPrefabChanges(const std::unordered_set<std::string>& changedPaths);
     void RebuildProjectAssetDisplayItemsIfNeeded();
     /**
      * @brief Updates screen residency separately from the adjacent rows to prefetch.
@@ -752,6 +758,9 @@ private:
         std::filesystem::path destination;
         std::string identifier;
     };
+    /// @brief Schedules the read-only part of the move independently of pointer capture.
+    /// @param move Source and destination to validate and scan for references.
+    void PrepareFolderMove(const FolderMove& move);
     std::queue<FolderMove> m_folderMoves;
     std::future<UndoCommandPtr> m_preparedMove;
     EditorTaskHandle m_moveTask;

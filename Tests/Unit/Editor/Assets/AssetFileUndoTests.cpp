@@ -586,9 +586,12 @@ TEST(AssetFileUndoTests, MovingPrefabToAssetsRootPreservesPathConventionsAndUndo
     const auto before = ">Prefabs/0 Cube.prefab< >/Prefabs/0 Cube.prefab< >Assets/Prefabs/0 Cube.prefab< >" + source.generic_string() + "<";
     const auto after = ">0 Cube.prefab< >/0 Cube.prefab< >Assets/0 Cube.prefab< >" + destination.generic_string() + "<";
     WriteText(scene, before);
+    const auto texture = assets / "Image.png";
+    WriteText(texture, before);
 
     EditorUndoService undo;
     ASSERT_TRUE(undo.Execute(MakeProjectAssetMutationCommand(project.root, source, destination)).Succeeded());
+    EXPECT_EQ(ReadText(texture), before);
     EXPECT_EQ(ReadText(scene), after);
     EXPECT_FALSE(std::filesystem::exists(source));
     const auto movedMeta = NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(destination));

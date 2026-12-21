@@ -2348,9 +2348,13 @@ AssetBrowser::AssetBrowser
 				if (!projectPath.empty())
 					changedProjectPaths.insert(NormalizeProjectBrowserPath(projectPath));
 			}
-			for (const auto& projectPath : changedProjectPaths)
-				ScheduleProjectAssetPreimportForPath(projectPath);
-			RequestRefresh();
+            ApplyCommittedPrefabChanges(changedProjectPaths);
+            if (!changedProjectPaths.empty())
+            {
+                ScheduleProjectAssetPreimport({AssetPreimportReason::AssetCopiedOrMoved,
+                                               std::vector<std::filesystem::path>(changedProjectPaths.begin(), changedProjectPaths.end())});
+            }
+            RequestRefresh();
 		});
 	}
 
@@ -3026,11 +3030,13 @@ void AssetBrowser::ConsumeWatcherChangesAndSchedulePreimport()
 
 void AssetBrowser::RequestRefresh()
 {
-	m_refreshRequested = true;
-	const double now = BrowserSeconds();
-	m_refreshRequestedAfter = (std::max)(
-		m_refreshRequestedAfter,
-		now + kAssetBrowserRefreshDebounceSeconds);
+    if (m_folderMoves.empty())
+        m_preparedMove = {};
+    m_refreshRequested = true;
+    const double now = BrowserSeconds();
+    m_refreshRequestedAfter = (std::max)(
+        m_refreshRequestedAfter,
+        now + kAssetBrowserRefreshDebounceSeconds);
 }
 
 void AssetBrowser::ScheduleProjectAssetPreimport(
@@ -3297,27 +3303,7 @@ void AssetBrowser::RebuildProjectAssetPresentation(
 
     if (refreshPlan.rebuildCurrentFolderItems)
     {
-        NLS::Editor::AssetBrowserBuildOptions presentationBuildOptions;
-        presentationBuildOptions.includeGeneratedSubAssets = true;
-        presentationBuildOptions.verifyGeneratedSubAssetManifests = false;
-        presentationBuildOptions.loadSourceAssetMetadataWithoutDatabase = !m_projectAssetDatabaseSnapshot;
-        presentationBuildOptions.expandedSourceAssets = m_expandedProjectAssetItems;
-        RefreshParsedSearch();
-        presentationBuildOptions.searchQuery = m_effectiveNameQuery;
-        presentationBuildOptions.typeFilter = m_effectiveTypeFilter;
-        presentationBuildOptions.searchScope = m_effectiveSearchScope;
-        presentationBuildOptions.twoColumnLayout = m_twoColumnLayout;
-        presentationBuildOptions.selectedFolder = m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets");
-        presentationBuildOptions.expandedFolders = m_expandedProjectFolders;
-        presentationBuildOptions.labels = m_effectiveLabels;
-        presentationBuildOptions.packNames = m_effectivePackNames;
-        presentationBuildOptions.hiddenPackages = m_showHiddenPackages ? std::unordered_set<std::string>{} : m_hiddenPackages;
-        presentationBuildOptions.foldersFirst = m_foldersFirst;
-        presentationBuildOptions.searchResultCap = 3000u;
-        presentationBuildOptions.pathGlob = m_effectivePathGlob;
-        presentationBuildOptions.hasReferenceFilter = !m_effectiveReferencedBy.empty();
-        presentationBuildOptions.referencingSources = ComputeReferencingSources();
-        presentationBuildOptions.importLogFilter = m_effectiveImportLogFilter;
+        auto presentationBuildOptions = CurrentFolderBuildOptions();
         if (refreshPlan.clearCurrentFolderItemsBeforeAsyncRefresh)
         {
             NLS::Editor::AssetBrowserBuildOptions fallbackBuildOptions;
@@ -3781,89 +3767,88 @@ bool AssetBrowser::ApplyProjectAssetDisclosureImmediately(
 	if (source == m_projectDisplayItems.end())
 		return false;
 
-	NLS::Editor::AssetBrowserBuildOptions options;
-	options.includeGeneratedSubAssets = true;
-	options.verifyGeneratedSubAssetManifests = false;
-    options.loadSourceAssetMetadataWithoutDatabase = !m_projectAssetDatabaseSnapshot;
+    auto options = CurrentFolderBuildOptions();
+    const bool expanded = m_expandedProjectAssetItems.contains(sourcePath);
+    auto group = NLS::Editor::BuildAssetBrowserImmediateDisclosureFeedback(
+        *source,
+        expanded);
+
+    const auto sourceIndex = static_cast<size_t>(std::distance(m_projectDisplayItems.begin(), source));
+    size_t groupEnd = sourceIndex + 1u;
+    while (groupEnd < m_projectDisplayItems.size() && m_projectDisplayItems[groupEnd].subAsset)
+        ++groupEnd;
+    auto insertion = m_projectDisplayItems.erase(
+        m_projectDisplayItems.begin() + static_cast<std::ptrdiff_t>(sourceIndex),
+        m_projectDisplayItems.begin() + static_cast<std::ptrdiff_t>(groupEnd));
+    m_projectDisplayItems.insert(
+        insertion,
+        std::make_move_iterator(group.begin()),
+        std::make_move_iterator(group.end()));
+
+    m_currentFolderItems.clear();
+    m_currentFolderItems.reserve(m_projectDisplayItems.size());
+    for (const auto& displayItem : m_projectDisplayItems)
+    {
+        m_currentFolderItems.push_back(displayItem.item);
+    }
+    ++m_projectAssetPresentationGeneration;
+    StartCurrentFolderItemsRefresh(
+        ProjectRootFromAssetsFolder(m_projectAssetFolder),
+        m_selectedProjectFolder,
+        std::move(options));
+    return true;
+}
+
+AssetBrowserBuildOptions AssetBrowser::CurrentFolderBuildOptions()
+{
+    NLS::Editor::AssetBrowserBuildOptions options;
+    options.includeGeneratedSubAssets = true;
+    options.verifyGeneratedSubAssetManifests = false;
     options.expandedSourceAssets = m_expandedProjectAssetItems;
-	RefreshParsedSearch();
-	options.searchQuery = m_effectiveNameQuery;
-	options.typeFilter = m_effectiveTypeFilter;
-	options.searchScope = m_effectiveSearchScope;
-	options.twoColumnLayout = m_twoColumnLayout;
-	options.selectedFolder = m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets");
-	options.expandedFolders = m_expandedProjectFolders;
-	options.labels = m_effectiveLabels;
-	options.packNames = m_effectivePackNames;
-	options.hiddenPackages = m_showHiddenPackages ? std::unordered_set<std::string>{} : m_hiddenPackages;
-	options.pathGlob = m_effectivePathGlob;
-	options.hasReferenceFilter = !m_effectiveReferencedBy.empty();
-	options.referencingSources = ComputeReferencingSources();
-	options.importLogFilter = m_effectiveImportLogFilter;
-	const bool expanded = m_expandedProjectAssetItems.contains(sourcePath);
-	auto group = NLS::Editor::BuildAssetBrowserImmediateDisclosureFeedback(
-		*source,
-		expanded);
+    RefreshParsedSearch();
+    options.searchQuery = m_effectiveNameQuery;
+    options.typeFilter = m_effectiveTypeFilter;
+    options.searchScope = m_effectiveSearchScope;
+    options.twoColumnLayout = m_twoColumnLayout;
+    options.selectedFolder = m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets");
+    options.expandedFolders = m_expandedProjectFolders;
+    options.labels = m_effectiveLabels;
+    options.packNames = m_effectivePackNames;
+    options.hiddenPackages = m_showHiddenPackages ? std::unordered_set<std::string>{} : m_hiddenPackages;
+    options.foldersFirst = m_foldersFirst;
+    options.searchResultCap = 3000u;
+    options.pathGlob = m_effectivePathGlob;
+    options.hasReferenceFilter = !m_effectiveReferencedBy.empty();
+    options.referencingSources = ComputeReferencingSources();
+    options.importLogFilter = m_effectiveImportLogFilter;
+    return options;
+}
 
-	const auto sourceIndex = static_cast<size_t>(std::distance(m_projectDisplayItems.begin(), source));
-	size_t groupEnd = sourceIndex + 1u;
-	while (groupEnd < m_projectDisplayItems.size() && m_projectDisplayItems[groupEnd].subAsset)
-		++groupEnd;
-	auto insertion = m_projectDisplayItems.erase(
-		m_projectDisplayItems.begin() + static_cast<std::ptrdiff_t>(sourceIndex),
-		m_projectDisplayItems.begin() + static_cast<std::ptrdiff_t>(groupEnd));
-	m_projectDisplayItems.insert(
-		insertion,
-		std::make_move_iterator(group.begin()),
-		std::make_move_iterator(group.end()));
+void AssetBrowser::ApplyCommittedPrefabChanges(const std::unordered_set<std::string>& changedPaths)
+{
+    auto options = CurrentFolderBuildOptions();
+    if (!ApplyAssetBrowserPrefabChanges(m_unfilteredCurrentFolderItems, m_projectAssetFolder, changedPaths, options))
+        return;
 
-	m_currentFolderItems.clear();
-	m_currentFolderItems.reserve(m_projectDisplayItems.size());
-	for (const auto& displayItem : m_projectDisplayItems)
-	{
-					m_currentFolderItems.push_back(displayItem.item);
-	}
-	++m_projectAssetPresentationGeneration;
-	StartCurrentFolderItemsRefresh(
-		ProjectRootFromAssetsFolder(m_projectAssetFolder),
-		m_selectedProjectFolder,
-		std::move(options));
-	return true;
+    auto bundle = BuildAssetBrowserPresentationBundle(std::move(m_unfilteredCurrentFolderItems), m_projectAssetSubAssetSnapshotIndex.get(), options);
+    m_unfilteredCurrentFolderItems = std::move(bundle.rootItems);
+    m_currentFolderItems = std::move(bundle.visibleItems);
+    m_projectDisplayItems = std::move(bundle.displayItems);
+    ++m_projectAssetPresentationGeneration;
+    m_thumbnailGenerationScopeDirty = true;
+    MarkContentDirty();
+
+    // Supersede any folder read that could still publish the pre-command file list.
+    if (m_currentFolderItemsRefresh || m_pendingCurrentFolderItemsRefresh)
+        StartCurrentFolderItemsRefresh(ProjectRootFromAssetsFolder(m_projectAssetFolder), m_selectedProjectFolder, std::move(options));
 }
 
 void AssetBrowser::RebuildProjectAssetDisplayItemsIfNeeded()
 {
-	if (!m_projectDisplayItemsDirty)
-		return;
-	NLS_PROFILE_NAMED_SCOPE("AssetBrowser::RebuildProjectAssetDisplayItemsIfNeeded");
-	if (m_projectAssetFolder.empty())
-		return;
-
-	NLS::Editor::AssetBrowserBuildOptions buildOptions;
-	buildOptions.includeGeneratedSubAssets = true;
-	buildOptions.verifyGeneratedSubAssetManifests = false;
-    buildOptions.loadSourceAssetMetadataWithoutDatabase = !m_projectAssetDatabaseSnapshot;
-    buildOptions.expandedSourceAssets = m_expandedProjectAssetItems;
-	RefreshParsedSearch();
-	buildOptions.searchQuery = m_effectiveNameQuery;
-	buildOptions.typeFilter = m_effectiveTypeFilter;
-	buildOptions.searchScope = m_effectiveSearchScope;
-			buildOptions.twoColumnLayout = m_twoColumnLayout;
-			buildOptions.selectedFolder = m_twoColumnLayout ? m_selectedProjectFolder : std::string("Assets");
-			buildOptions.expandedFolders = m_expandedProjectFolders;
-	buildOptions.labels = m_effectiveLabels;
-			buildOptions.packNames = m_effectivePackNames;
-			buildOptions.hiddenPackages = m_showHiddenPackages ? std::unordered_set<std::string>{} : m_hiddenPackages;
-			buildOptions.foldersFirst = m_foldersFirst;
-			buildOptions.searchResultCap = 3000u;
-			buildOptions.pathGlob = m_effectivePathGlob;
-			buildOptions.hasReferenceFilter = !m_effectiveReferencedBy.empty();
-			buildOptions.referencingSources = ComputeReferencingSources();
-	buildOptions.importLogFilter = m_effectiveImportLogFilter;
-	StartCurrentFolderItemsRefresh(
-		ProjectRootFromAssetsFolder(m_projectAssetFolder),
-		m_selectedProjectFolder,
-		std::move(buildOptions));
+    if (!m_projectDisplayItemsDirty || m_projectAssetFolder.empty())
+        return;
+    NLS_PROFILE_NAMED_SCOPE("AssetBrowser::RebuildProjectAssetDisplayItemsIfNeeded");
+    StartCurrentFolderItemsRefresh(ProjectRootFromAssetsFolder(m_projectAssetFolder), m_selectedProjectFolder, CurrentFolderBuildOptions());
 }
 
 void AssetBrowser::SetVisibleThumbnailItems(
@@ -4046,8 +4031,11 @@ void AssetBrowser::UpdateFolderDragTarget(const UI::UIEvent& event)
     m_dragPosition = {event.position.x, event.position.y};
     const bool copy = (event.modifiers & UI::UIInputModifierControl) != 0u;
     auto folder = ResolveAssetBrowserDropFolderPath(event.position.x, event.position.y);
-    if (event.type == UI::UIEventType::PointerMove && copy == m_dragCopyMode && folder == m_dropTargetFolderPath)
+    const bool sameTarget = copy == m_dragCopyMode && folder == m_dropTargetFolderPath;
+    if (event.type == UI::UIEventType::PointerMove && sameTarget)
         return;
+    if (!sameTarget && m_folderMoves.empty())
+        m_preparedMove = {};
 
     m_dragCopyMode = copy;
     m_dropTargetFolderPath.clear();
@@ -4060,6 +4048,12 @@ void AssetBrowser::UpdateFolderDragTarget(const UI::UIEvent& event)
             return;
     }
     m_dropTargetFolderPath = std::move(folder);
+    const auto& source = m_dragSourceItems.front();
+    if (!copy && source.type == AssetBrowserItemType::Prefab && !m_preparedMove.valid())
+    {
+        const auto path = source.absolutePath.lexically_normal();
+        PrepareFolderMove({path, target / path.filename(), source.projectRelativePath});
+    }
 }
 
 DragVisualMode AssetBrowser::GetFolderDragMode() const
@@ -6288,6 +6282,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 }
                 if (item.kind == AssetBrowserItemKind::GeneratedSubAsset)
                     return;
+                if (m_folderMoves.empty())
+                    m_preparedMove = {};
                 m_pressedDragItem = item;
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
@@ -6409,18 +6405,22 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                         }
                     }
                 }
+                if (m_folderMoves.empty())
+                    m_preparedMove = {};
                 m_pressedDragItem.reset();
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
                 m_assetBrowserDragging = false;
                 m_dragCopyMode = false; });
-            card.AddEventListener(UI::UIEventType::PointerCancel, [this](UI::UIEvent&) {
+            card.AddEventListener(UI::UIEventType::PointerCancel, [this](UI::UIEvent&)
+                                  {
+                if (m_folderMoves.empty())
+                    m_preparedMove = {};
                 m_pressedDragItem.reset();
                 m_dragSourceItems.clear();
                 m_dropTargetFolderPath.clear();
                 m_assetBrowserDragging = false;
-                m_dragCopyMode = false;
-            });
+                m_dragCopyMode = false; });
             const bool preferIcon = listMode && EDITOR_CONTEXT(editorResources) && !ResolveAssetBrowserDisplayFallbackIconId(item.type, {}, item.sourceAssetPath).empty();
             const float previewTop = yPos + previewInset;
             const bool previewVisible = listMode || (previewTop < gridHeight && previewTop + previewSize > 0.0f);
@@ -10669,6 +10669,19 @@ bool AssetBrowser::CopyProjectBrowserItemToFolder(
 	return true;
 }
 
+void AssetBrowser::PrepareFolderMove(const FolderMove& move)
+{
+    try
+    {
+        m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareMove", [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move]
+                                                       { return PrepareProjectRename(project, move.source, move.destination, move.identifier); });
+    }
+    catch (const std::exception& error)
+    {
+        NLS_LOG_WARNING("Failed to schedule asset move for " + move.identifier + ": " + error.what());
+    }
+}
+
 void AssetBrowser::PumpFolderMoves()
 {
     if (m_folderMoves.empty())
@@ -10678,11 +10691,14 @@ void AssetBrowser::PumpFolderMoves()
     try
     {
         // Each command must see reference edits made by the preceding move.
+        if (!m_moveTask.IsRunning())
+            m_moveTask = TryBeginEditorTask("Move Asset", move.identifier);
+        if (!m_preparedMove.valid())
+            PrepareFolderMove(move);
         if (!m_preparedMove.valid())
         {
-            m_moveTask = TryBeginEditorTask("Move Asset", move.identifier);
-            m_preparedMove = ScheduleAssetBrowserJobFuture("AssetBrowser.PrepareMove", [project = ProjectRootFromAssetsFolder(m_projectAssetFolder), move]
-                                                           { return PrepareProjectRename(project, move.source, move.destination, move.identifier); });
+            m_moveTask.Finish(EditorTaskState::Failed, move.identifier);
+            m_folderMoves.pop();
             return;
         }
         if (m_preparedMove.wait_for(std::chrono::seconds(0)) != std::future_status::ready)

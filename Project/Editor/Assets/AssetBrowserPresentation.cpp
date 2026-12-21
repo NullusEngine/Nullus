@@ -2333,6 +2333,54 @@ AssetBrowserFolderNode BuildProjectAssetFolderTree(
     return root;
 }
 
+bool ApplyAssetBrowserPrefabChanges(
+    std::vector<AssetBrowserItem>& items,
+    const std::filesystem::path& assetsRoot,
+    const std::unordered_set<std::string>& changedPaths,
+    const AssetBrowserBuildOptions& options)
+{
+    const bool search = AssetBrowserSearchQueryIsActive(options);
+    if (search && options.searchScope == AssetBrowserSearchScope::Packages)
+        return false;
+
+    const bool recursive = search || !options.twoColumnLayout;
+    const bool allAssets = search && options.searchScope != AssetBrowserSearchScope::CurrentFolder;
+    const std::string prefix = options.selectedFolder + "/";
+    bool changed = false;
+    for (const auto& path : changedPaths)
+    {
+        if (TypeFromExtension(path) != AssetBrowserItemType::Prefab || !path.starts_with("Assets/"))
+            continue;
+        if (!allAssets && (!path.starts_with(prefix) || (!recursive && path.find('/', prefix.size()) != std::string::npos)))
+            continue;
+        const auto absolute = AbsolutePathForProjectRelative(assetsRoot, path);
+        if (absolute.empty() || IsHiddenAssetBrowserFile(absolute))
+            continue;
+        if (!IsPhysicalRegularFilePath(absolute))
+        {
+            changed |= std::erase_if(items, [&](const auto& item)
+                                     { return item.projectRelativePath == path || item.sourceAssetPath == path; })
+                       != 0u;
+            continue;
+        }
+        if (!IsPhysicalPathInsideAssetsRoot(absolute, assetsRoot))
+            continue;
+        if (std::any_of(items.begin(), items.end(), [&](const auto& item)
+                        { return item.projectRelativePath == path; }))
+            continue;
+
+        auto source = MakeSourceAssetItem(assetsRoot, absolute, nullptr, true);
+        const auto position = std::find_if(items.begin(), items.end(), [&](const auto& entry)
+                                           {
+            if (recursive)
+                return AssetBrowserNaturalLess(path, entry.projectRelativePath);
+            return entry.kind == AssetBrowserItemKind::SourceAsset && source.displayName < entry.displayName; });
+        items.insert(position, std::move(source));
+        changed = true;
+    }
+    return changed;
+}
+
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,

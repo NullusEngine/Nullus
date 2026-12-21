@@ -7,6 +7,7 @@
 #include <UI/Controls/ScrollView.h>
 #include <UI/Controls/TextField.h>
 #include "Guid.h"
+#include <Assets/AssetMeta.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -448,6 +449,43 @@ TEST(AssetBrowserPresentationTests, SearchRootsDedupeByPathSegment)
     ASSERT_EQ(roots.size(), 2u);
     EXPECT_EQ(roots[0], "Assets/Art");
     EXPECT_EQ(roots[1], "Assets/Art2");
+}
+
+TEST(AssetBrowserPresentationTests, CommittedPrefabAppearsAndMovesBeforeDatabasePublication)
+{
+    const auto assets = std::filesystem::temp_directory_path() / ("nullus_prefab_commit_" + NLS::Guid::New().ToString()) / "Assets";
+    const auto prefabs = assets / "Prefabs";
+    std::filesystem::create_directories(prefabs);
+    std::ofstream(prefabs / "Other.prefab") << "other";
+    auto items = BuildCurrentFolderAssetItems(assets, "Assets/Prefabs");
+    ASSERT_EQ(items.size(), 1u);
+    items.front().artifactPath = "cached-preview";
+
+    const auto source = prefabs / "Cube.prefab";
+    const auto destination = assets / source.filename();
+    std::ofstream(source) << "cube";
+    const auto meta = NLS::Core::AssetMeta::CreateForAsset(source);
+    ASSERT_TRUE(meta.Save(NLS::Core::GetAssetMetaPath(source)));
+    AssetBrowserBuildOptions options;
+    options.selectedFolder = "Assets/Prefabs";
+    const std::unordered_set<std::string> changes{"Assets/Prefabs/Cube.prefab", "Assets/Cube.prefab"};
+    ASSERT_TRUE(ApplyAssetBrowserPrefabChanges(items, assets, changes, options));
+    ASSERT_EQ(ItemPaths(items), (std::vector<std::string>{"Assets/Prefabs/Cube.prefab", "Assets/Prefabs/Other.prefab"}));
+    EXPECT_EQ(items.front().assetId, meta.id);
+    EXPECT_EQ(items.back().artifactPath, "cached-preview");
+    EXPECT_FALSE(ApplyAssetBrowserPrefabChanges(items, assets, changes, options));
+
+    std::filesystem::rename(source, destination);
+    std::filesystem::rename(NLS::Core::GetAssetMetaPath(source), NLS::Core::GetAssetMetaPath(destination));
+    EXPECT_TRUE(ApplyAssetBrowserPrefabChanges(items, assets, changes, options));
+    EXPECT_EQ(ItemPaths(items), std::vector<std::string>{"Assets/Prefabs/Other.prefab"});
+    options.selectedFolder = "Assets";
+    std::vector<AssetBrowserItem> rootItems;
+    ASSERT_TRUE(ApplyAssetBrowserPrefabChanges(rootItems, assets, changes, options));
+    ASSERT_EQ(rootItems.size(), 1u);
+    EXPECT_EQ(rootItems.front().assetId, meta.id);
+    EXPECT_EQ(rootItems.front().dragResourcePath, "Assets/Cube.prefab");
+    std::filesystem::remove_all(assets.parent_path());
 }
 
 TEST(AssetBrowserPresentationTests, FolderDropRejectsTheSourceDirectoryAndOccupiedDestinations)

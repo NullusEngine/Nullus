@@ -19,6 +19,7 @@
 #include <Assets/AssetMeta.h>
 #include <Assets/SerializedFile.h>
 #include <Serialize/AssetDefinitionSerializer.h>
+#include <Utils/PathParser.h>
 #include "Core/Filesystem/FileSystemQuery.h"
 
 namespace NLS::Editor
@@ -488,8 +489,12 @@ struct ReferenceFileSnapshot
         if (!entry.is_regular_file(error) || error)
             return std::nullopt;
         const auto beforePath = Normalize(entry.path());
-        // Metadata carries the stable AssetId, not serialized ObjectRef paths.
-        if (beforePath.extension() == ".meta")
+        // ObjectRef text must not be rewritten inside imported media or binary buffers.
+        if (beforePath.extension() == ".meta" || beforePath.extension() == ".bin")
+            continue;
+        using FileType = Utils::PathParser::EFileType;
+        const auto type = Utils::PathParser::GetFileType(beforePath.generic_string());
+        if (type == FileType::TEXTURE || type == FileType::MODEL || type == FileType::SOUND || type == FileType::FONT)
             continue;
         // A deleted tree disappears entirely. Snapshot only durable files that
         // remain after the command.

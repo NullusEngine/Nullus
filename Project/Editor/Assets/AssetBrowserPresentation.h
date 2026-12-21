@@ -1286,6 +1286,20 @@ AssetBrowserFolderNode BuildProjectAssetFolderTree(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const AssetBrowserFolderTreeBuildOptions& options);
 
+/**
+ * @brief Reconciles committed Prefab paths with the current folder before the database rescan.
+ * @param items Unfiltered entries for the current view.
+ * @param assetsRoot Project Assets directory.
+ * @param changedPaths Project-relative paths affected by the file command.
+ * @param options Current folder and search scope.
+ * @return Whether the visible list needs rebuilding.
+ */
+[[nodiscard]] bool ApplyAssetBrowserPrefabChanges(
+    std::vector<AssetBrowserItem>& items,
+    const std::filesystem::path& assetsRoot,
+    const std::unordered_set<std::string>& changedPaths,
+    const AssetBrowserBuildOptions& options);
+
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,

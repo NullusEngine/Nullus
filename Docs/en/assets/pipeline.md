@@ -91,7 +91,9 @@ The Asset Browser provides:
 - Object reference pickers
 - Preview in the Asset View panel
 
-For example, drag `Assets/Prefabs/Cube 3.prefab` onto the `Assets` row in the folder tree to move it to `Assets/Cube 3.prefab`. The **Move Asset** task scans references in the background. Dropping back into the source folder is disabled even with `Ctrl`, and the cursor shows a prohibited symbol. When you drag a scene object into a folder to create a Prefab, existing thumbnails stay visible while the browser refreshes.
+For example, drag `Assets/Prefabs/Cube 3.prefab` onto the `Assets` row in the folder tree to move it to `Assets/Cube 3.prefab`. Reference scanning starts in the background when you hover over a valid folder. The file moves only after you release the mouse and validation succeeds. Dropping back into the source folder is disabled even with `Ctrl`, and the cursor shows a prohibited symbol.
+
+When you create a Prefab by dragging a scene object into a folder or move an existing Prefab, the grid updates as soon as the file operation succeeds. Existing thumbnails stay visible while the browser imports the changes.
 
 Thumbnails are generated per type: textures, material spheres, model previews, Prefab previews, and a generic icon. A generation failure records a reason and falls back to the type icon instead of leaving a blank entry.
 

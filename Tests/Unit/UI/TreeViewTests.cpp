@@ -369,6 +369,23 @@ TEST(TreeViewTests, StatsReportTheWindowAndTheProjectedTotal)
     EXPECT_FALSE(stats.allRowsFit);
 }
 
+TEST(TreeViewTests, FractionalScrollIncludesBothPartiallyVisibleRowsWithoutOverscan)
+{
+    TreeView tree;
+    FixedTreeModel model({1u, 100u, 2u});
+    tree.SetModel(&model);
+    auto settings = MakeSettings(400.0f, 44.0f, 22.0f);
+    settings.overscanRows = 0u;
+    tree.SetSettings(settings);
+    (void)tree.Expand(model.RootId(0));
+    tree.SetScrollOffset(23.0f);
+    TreeViewFrameStats stats;
+    (void)tree.BuildFrame(&stats);
+    EXPECT_EQ(stats.firstVisibleRow, 1u);
+    EXPECT_EQ(stats.lastVisibleRow, 3u);
+    EXPECT_EQ(stats.rowsBuilt, 3u);
+}
+
 TEST(TreeViewTests, ScrollingChangesTheVisibleWindow)
 {
     TreeView tree;

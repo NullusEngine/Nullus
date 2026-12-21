@@ -4,6 +4,7 @@
 #include "UI/Core/UIEvent.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/DisclosureArrow.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 #include <climits>
@@ -134,22 +135,13 @@ float TableView::GetScrollRange() const
     const float headerHeight = m_settings.headerMode == ETableHeaderMode::Pinned
         ? m_settings.headerHeight
         : 0.0f;
-    const float viewport = m_settings.height - headerHeight;
-
-    // A viewport with no height is not scrollable: there is nowhere to scroll to and
-    // no row that could become visible. Reporting the whole content height here would
-    // let a host park the scroll at the bottom of a table it is not showing.
-    if (viewport <= 0.0f)
-        return 0.0f;
-
-    return std::max(0.0f, contentHeight - viewport);
+    return UIScrollRange{contentHeight, m_settings.height - headerHeight}.Maximum();
 }
 
 
 void TableView::SetScrollOffset(float offset)
 {
-    const float range = GetScrollRange();
-    const float clamped = std::min(std::max(0.0f, offset), range);
+    const float clamped = (std::clamp)(offset, 0.0f, GetScrollRange());
     if (clamped == m_scrollOffset)
         return;
     m_scrollOffset = clamped;
@@ -476,32 +468,12 @@ UIElement* TableView::BuildFrame(TableFrameStats* outStats)
     (void)ResolveColumnWidths(available);
     stats.columnsResolved = columnsResolved;
 
-    const bool hasPinnedHeader = m_settings.headerMode == ETableHeaderMode::Pinned;
     if (m_settings.headerMode != ETableHeaderMode::None)
         RebuildHeader(*m_root, columnsResolved);
     stats.headerRebuilt = m_settings.headerMode != ETableHeaderMode::None;
 
-    RebuildBody(*m_root, columnsResolved);
-
-    const float viewport = std::max(0.0f, m_settings.height - (hasPinnedHeader ? m_settings.headerHeight : 0.0f));
-    const float rowHeight = std::max(1.0f, m_settings.rowHeight);
-    const float rowPitch = rowHeight + std::max(0.0f, m_settings.rowSpacing);
-    const float offsetWithinRow = std::fmod(m_scrollOffset, rowPitch);
-    const uint32_t visibleCount = static_cast<uint32_t>(std::ceil((viewport + offsetWithinRow) / rowPitch));
-    const uint32_t rowCount = static_cast<uint32_t>(m_orderedRows.size());
-
-    m_firstVisibleRow = std::min(static_cast<uint32_t>(std::floor(m_scrollOffset / rowPitch)), rowCount);
-    const uint32_t overscan = m_settings.overscanRows;
-    stats.firstVisibleRow = m_firstVisibleRow;
-    m_lastVisibleRow = visibleCount > 0u
-        ? std::min(m_firstVisibleRow + visibleCount - 1u, rowCount == 0u ? 0u : rowCount - 1u)
-        : m_firstVisibleRow;
-    stats.lastVisibleRow = m_lastVisibleRow;
-    (void)overscan;
-
-    stats.allRowsFit = rowCount <= visibleCount;
-    stats.rowsBuilt = rowCount == 0u ? 0u
-        : (m_lastVisibleRow >= m_firstVisibleRow ? m_lastVisibleRow - m_firstVisibleRow + 1u : 0u);
+    SetScrollOffset(m_scrollOffset);
+    RebuildBody(*m_root, columnsResolved, stats);
 
     if (outStats != nullptr)
         *outStats = stats;
@@ -604,7 +576,7 @@ void TableView::RebuildHeader(UIElement& parent, uint32_t columnsResolved)
     (void)parent.AddChild(std::move(header));
 }
 
-void TableView::RebuildBody(UIElement& parent, uint32_t columnsResolved)
+void TableView::RebuildBody(UIElement& parent, uint32_t columnsResolved, TableFrameStats& stats)
 {
     // Body is the scroll viewport: it clips to its own rect, so rows scrolled out of
     // the window are not drawn even though they exist as offsets.
@@ -617,18 +589,17 @@ void TableView::RebuildBody(UIElement& parent, uint32_t columnsResolved)
     layout.offsetMin = { 0.0f, bodyTop };
     body->SetLayout(layout);
 
-    const uint32_t rowCount = static_cast<uint32_t>(m_orderedRows.size());
-    if (rowCount > 0u)
+    const float rowHeight = (std::max)(1.0f, m_settings.rowHeight);
+    const float rowPitch = rowHeight + (std::max)(0.0f, m_settings.rowSpacing);
+    const auto rows = UIVisibleRows::Calculate(m_orderedRows.size(), rowPitch, m_scrollOffset, layout.size.y, m_settings.overscanRows);
+    stats.firstVisibleRow = m_firstVisibleRow = static_cast<uint32_t>(rows.first);
+    stats.lastVisibleRow = m_lastVisibleRow = static_cast<uint32_t>(rows.Last());
+    stats.rowsBuilt = static_cast<uint32_t>(rows.buildEnd - rows.buildFirst);
+    stats.allRowsFit = GetScrollRange() == 0.0f;
+    if (stats.rowsBuilt > 0u)
     {
-        const float rowHeight = std::max(1.0f, m_settings.rowHeight);
-        const float rowPitch = rowHeight + std::max(0.0f, m_settings.rowSpacing);
-        const float offsetWithinRow = std::fmod(m_scrollOffset, rowPitch);
-        const uint32_t visibleCount = static_cast<uint32_t>(
-            std::ceil((std::max(0.0f, layout.size.y) + offsetWithinRow) / rowPitch));
-        const uint32_t first = m_firstVisibleRow;
-        const uint32_t overscan = m_settings.overscanRows;
-        const uint32_t begin = first >= overscan ? first - overscan : 0u;
-        const uint32_t end = std::min(rowCount, first + visibleCount + overscan);
+        const auto begin = static_cast<uint32_t>(rows.buildFirst);
+        const auto end = static_cast<uint32_t>(rows.buildEnd);
 
         TableRow row{};
         for (uint32_t slot = begin; slot < end; ++slot)
@@ -691,10 +662,5 @@ void TableView::RebuildBody(UIElement& parent, uint32_t columnsResolved)
     }
 
     (void)parent.AddChild(std::move(body));
-}
-
-void TableView::TouchVisibleWindow()
-{
-    ++m_revision;
 }
 } // namespace NLS::UI

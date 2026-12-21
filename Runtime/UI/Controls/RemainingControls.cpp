@@ -4,6 +4,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/Controls/TableView.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 #include <utility>
@@ -303,10 +304,11 @@ void TreeViewElement::Rebuild()
 {
     ClearChildren();
     m_builtRows = 0u;
-    if (auto* root = m_tree->BuildFrame())
+    TreeViewFrameStats stats;
+    if (m_tree->BuildFrame(&stats))
     {
         AddChild(m_tree->ReleaseRoot());
-        m_builtRows = m_tree->GetVisibleRowCount();
+        m_builtRows = stats.rowsBuilt;
         MarkLayoutDirty();
         MarkPaintDirty();
     }
@@ -314,21 +316,15 @@ void TreeViewElement::Rebuild()
 
 bool TreeViewElement::HandleWheel(const double delta)
 {
-    const float range = m_tree->GetScrollRange();
-    if (range <= 0.0f)
+    if (!ScrollCollection(*m_tree, delta))
         return false;
-    const float next = (std::clamp)(m_tree->GetScrollOffset() + static_cast<float>(delta),
-        0.0f, range);
-    if (next == m_tree->GetScrollOffset())
-        return false;
-    m_tree->SetScrollOffset(next);
     Rebuild();
     return true;
 }
 
 void TreeViewElement::SetScrollOffset(const float offset)
 {
-    m_tree->SetScrollOffset((std::max)(0.0f, offset));
+    m_tree->SetScrollOffset(offset);
     Rebuild();
 }
 
@@ -523,10 +519,11 @@ void GridViewControl::Rebuild()
 {
     ClearChildren();
     m_builtRows = 0u;
-    if (auto* root = m_table->BuildFrame())
+    TableFrameStats stats;
+    if (m_table->BuildFrame(&stats))
     {
         AddChild(m_table->ReleaseRoot());
-        m_builtRows = m_table->GetModel() != nullptr ? m_table->GetModel()->GetRowCount() : 0u;
+        m_builtRows = stats.rowsBuilt;
         MarkLayoutDirty();
         MarkPaintDirty();
     }
@@ -534,14 +531,8 @@ void GridViewControl::Rebuild()
 
 bool GridViewControl::HandleWheel(const double delta)
 {
-    const float range = m_table->GetScrollRange();
-    if (range <= 0.0f)
+    if (!ScrollCollection(*m_table, delta))
         return false;
-    const float next = (std::clamp)(m_table->GetScrollOffset() + static_cast<float>(delta),
-        0.0f, range);
-    if (next == m_table->GetScrollOffset())
-        return false;
-    m_table->SetScrollOffset(next);
     m_requestedScrollOffset = m_table->GetScrollOffset();
     if (m_scrollChangedCallback)
         m_scrollChangedCallback(m_requestedScrollOffset);

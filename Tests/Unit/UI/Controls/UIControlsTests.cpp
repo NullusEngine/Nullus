@@ -1214,6 +1214,24 @@ TEST(ListViewElementTests, ClickSelectsAndCtrlClickAddsWhenMultiSelectionAllows)
     EXPECT_EQ(list.GetSelectedRows(), (std::vector<uint64_t>{ 3u, 5u }));
 }
 
+TEST(ListViewElementTests, WheelIsReleasedAtBothEndsOfTheCollection)
+{
+    TestListModel model(10);
+    ListViewElement list("list");
+    ListViewSettings settings;
+    settings.width = 200.0f;
+    settings.height = 44.0f;
+    settings.rowHeight = 22.0f;
+    list.SetModel(&model);
+    list.SetSettings(settings);
+    EXPECT_FALSE(list.ApplyWheel(-1.0));
+    EXPECT_TRUE(list.ApplyWheel(200.0));
+    EXPECT_FLOAT_EQ(list.GetScrollOffset(), 176.0f);
+    EXPECT_FALSE(list.ApplyWheel(1.0));
+    EXPECT_TRUE(list.ApplyWheel(-0.5));
+    EXPECT_FLOAT_EQ(list.GetScrollOffset(), 175.5f);
+}
+
 TEST(ListViewElementTests, ScrollingRebuildsTheVisibleWindow)
 {
     TestListModel model(100);

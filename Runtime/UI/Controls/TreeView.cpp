@@ -2,6 +2,7 @@
 
 #include "UI/Controls/DisclosureArrow.h"
 #include "UI/Documents/UIElementFactory.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -354,13 +355,12 @@ float TreeView::GetScrollRange() const
 
     const float rowHeight = std::max(1.0f, m_settings.rowHeight);
     const float contentHeight = static_cast<float>(m_rows.size()) * rowHeight;
-    return std::max(0.0f, contentHeight - m_settings.height);
+    return UIScrollRange{contentHeight, m_settings.height}.Maximum();
 }
 
 void TreeView::SetScrollOffset(float offset)
 {
-    const float range = GetScrollRange();
-    const float clamped = std::min(std::max(0.0f, offset), range);
+    const float clamped = (std::clamp)(offset, 0.0f, GetScrollRange());
     if (clamped == m_scrollOffset)
         return;
     m_scrollOffset = clamped;
@@ -403,15 +403,8 @@ bool TreeView::RevealNode(uint64_t nodeId)
 
     const float rowHeight = std::max(1.0f, m_settings.rowHeight);
     const float rowTop = static_cast<float>(*row) * rowHeight;
-    const float rowBottom = rowTop + rowHeight;
-
-    // Scroll only when the row is actually outside the window. Centring a row that is
-    // already visible would move the view for no reason the user asked for.
-    if (rowTop < m_scrollOffset)
-        SetScrollOffset(rowTop);
-    else if (rowBottom > m_scrollOffset + m_settings.height)
-        SetScrollOffset(rowBottom - m_settings.height);
-
+    const UIScrollRange range{static_cast<float>(m_rows.size()) * rowHeight, m_settings.height};
+    SetScrollOffset(range.Reveal(m_scrollOffset, rowTop, rowTop + rowHeight));
     return true;
 }
 
@@ -573,20 +566,14 @@ UIElement* TreeView::BuildFrame(TreeViewFrameStats* outStats)
     bodyLayout.offsetMin = { 0.0f, 0.0f };
     body->SetLayout(bodyLayout);
 
+    SetScrollOffset(m_scrollOffset);
+    const auto rows = UIVisibleRows::Calculate(totalRows, rowHeight, m_scrollOffset, m_settings.height, m_settings.overscanRows);
+    m_firstVisibleRow = static_cast<uint32_t>(rows.first);
+    m_lastVisibleRow = static_cast<uint32_t>(rows.Last());
     if (totalRows > 0u)
     {
-        const uint32_t visibleCount = static_cast<uint32_t>(
-            std::ceil(m_settings.height / rowHeight));
-        m_firstVisibleRow = std::min(
-            static_cast<uint32_t>(std::ceil(m_scrollOffset / rowHeight)), totalRows);
-        m_lastVisibleRow = visibleCount > 0u
-            ? std::min(m_firstVisibleRow + visibleCount - 1u, totalRows - 1u)
-            : m_firstVisibleRow;
-
-        const uint32_t overscan = m_settings.overscanRows;
-        const uint32_t begin = m_firstVisibleRow >= overscan ? m_firstVisibleRow - overscan : 0u;
-        const uint32_t end = std::min(totalRows, m_firstVisibleRow + visibleCount + overscan);
-
+        const auto begin = static_cast<uint32_t>(rows.buildFirst);
+        const auto end = static_cast<uint32_t>(rows.buildEnd);
         for (uint32_t slot = begin; slot < end; ++slot)
         {
             const VisibleRow& row = m_rows[slot];
@@ -706,7 +693,7 @@ UIElement* TreeView::BuildFrame(TreeViewFrameStats* outStats)
 
     stats.firstVisibleRow = m_firstVisibleRow;
     stats.lastVisibleRow = m_lastVisibleRow;
-    stats.allRowsFit = totalRows <= static_cast<uint32_t>(std::ceil(m_settings.height / rowHeight));
+    stats.allRowsFit = GetScrollRange() == 0.0f;
     (void)m_root->AddChild(std::move(body));
 
     if (outStats != nullptr)

@@ -1,6 +1,7 @@
 #include "UI/Controls/ScrollView.h"
 
 #include "UI/Controls/ControlResult.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 
@@ -10,7 +11,7 @@ namespace
 {
     // How far one wheel "click" travels. The unit is the host's, and this is the factor that decides how much of it
     // a scroll uses -- a wheel that moved a whole page per click would blur past what the user wanted to see.
-    constexpr double kWheelTravelFactor = 3.0;
+constexpr float kWheelTravelFactor = 3.0f;
 }
 
 ScrollView::ScrollView(std::string name, const NLS::Guid nodeGuid)
@@ -177,9 +178,8 @@ void ScrollView::RefreshLimits()
         : m_contentExtent;
 
     m_maxOffset = {
-        (std::max)(0.0f, m_contentExtent.x - viewExtent.x),
-        (std::max)(0.0f, m_contentExtent.y - viewExtent.y)
-    };
+        UIScrollRange{m_contentExtent.x, viewExtent.x}.Maximum(),
+        UIScrollRange{m_contentExtent.y, viewExtent.y}.Maximum()};
 
     // A content that shrank has to pull the offset back. Otherwise the user is left looking at empty space below the
     // last row, with no way to scroll out of it because the region believes it is already at its maximum.
@@ -212,22 +212,13 @@ ControlResult ScrollView::OnWheel(const double delta)
     // horizontally takes the wheel on its own axis rather than swallowing it -- a horizontally scrolling strip that
     // ignored the wheel would look broken.
     const auto& region = m_options.region;
-    const double travel = delta * kWheelTravelFactor;
-
     const auto current = GetScrollOffset();
-    const NLS::Maths::Vector2 next = region.scrollVertical && CanScrollVertically()
-        ? NLS::Maths::Vector2 { current.x, static_cast<float>(current.y + travel) }
-        : (region.scrollHorizontal && CanScrollHorizontally()
-            ? NLS::Maths::Vector2 { static_cast<float>(current.x + travel), current.y }
-            : current);
+    auto clamped = current;
+    if (region.scrollVertical && CanScrollVertically())
+        clamped.y = UIScrollRange{m_contentExtent.y, m_viewExtent.y}.Advance(current.y, delta, kWheelTravelFactor);
+    else if (region.scrollHorizontal && CanScrollHorizontally())
+        clamped.x = UIScrollRange{m_contentExtent.x, m_viewExtent.x}.Advance(current.x, delta, kWheelTravelFactor);
 
-    const NLS::Maths::Vector2 clamped {
-        (std::clamp)(next.x, 0.0f, m_maxOffset.x),
-        (std::clamp)(next.y, 0.0f, m_maxOffset.y)
-    };
-
-    // Report a change only when the offset actually moved. A wheel event at the end of the content must not make a
-    // host publish a snapshot, or holding the wheel down would publish one per frame forever.
     if (clamped.x == current.x && clamped.y == current.y)
         return result;
 

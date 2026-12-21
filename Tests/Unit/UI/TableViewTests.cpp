@@ -220,6 +220,34 @@ TEST(TableViewTests, ScrollingAdvancesTheVisibleWindow)
     EXPECT_GT(table.GetLastVisibleRow(), table.GetFirstVisibleRow());
 }
 
+TEST(TableViewTests, TheFirstFrameAfterScrollingBuildsExactlyTheReportedRows)
+{
+    TableView table;
+    table.SetColumns(MakeStandardColumns());
+    CountingModel model(100u);
+    table.SetModel(&model);
+    auto settings = MakeSettings(300.0f, 62.0f, 18.0f);
+    settings.headerMode = ETableHeaderMode::Pinned;
+    settings.headerHeight = 22.0f;
+    settings.rowSpacing = 2.0f;
+    settings.overscanRows = 1u;
+    table.SetSettings(settings);
+    std::vector<uint32_t> indices;
+    table.SetRowBuilder([&](const TableRow&, uint32_t index)
+                        {
+        indices.push_back(index);
+        return std::unique_ptr<UIElement>{}; });
+    (void)table.BuildFrame();
+    indices.clear();
+    table.SetScrollOffset(205.0f);
+    TableFrameStats stats;
+    (void)table.BuildFrame(&stats);
+    EXPECT_EQ(indices, (std::vector<uint32_t>{9, 10, 11, 12, 13}));
+    EXPECT_EQ(stats.firstVisibleRow, 10u);
+    EXPECT_EQ(stats.lastVisibleRow, 12u);
+    EXPECT_EQ(stats.rowsBuilt, indices.size());
+}
+
 TEST(TableViewTests, ScrollOffsetClampsToTheScrollableRange)
 {
     TableView table;

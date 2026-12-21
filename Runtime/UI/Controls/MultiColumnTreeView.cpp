@@ -2,6 +2,7 @@
 
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 
@@ -236,9 +237,7 @@ void MultiColumnTreeViewElement::Rebuild()
                     }
                 }
             }
-            const uint32_t begin = stats.firstVisibleRow >= m_tree->GetSettings().overscanRows
-                ? stats.firstVisibleRow - m_tree->GetSettings().overscanRows
-                : 0u;
+            const auto begin = static_cast<uint32_t>(UIVisibleRows::FirstBuilt(stats.firstVisibleRow, m_tree->GetSettings().overscanRows));
             if (!m_columns.empty() && m_cellTextProvider)
             {
                 // The controller's body is the root's first child; its children are the built rows.
@@ -301,11 +300,8 @@ void MultiColumnTreeViewElement::OnDefaultAction(UIEvent& event)
 
 bool MultiColumnTreeViewElement::HandleWheel(const double delta)
 {
-    const float current = m_tree->GetScrollOffset();
-    const float next = (std::max)(0.0f, current + static_cast<float>(delta));
-    if (next == current)
+    if (!ScrollCollection(*m_tree, delta))
         return false;
-    m_tree->SetScrollOffset(next);
     Rebuild();
     return true;
 }

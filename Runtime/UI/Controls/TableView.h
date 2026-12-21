@@ -260,10 +260,14 @@ private:
     void ApplySortOrder();
     [[nodiscard]] float ResolveColumnWidths(float availableWidth);
     void RebuildHeader(UIElement& parent, uint32_t columnsResolved);
-    void RebuildBody(UIElement& parent, uint32_t columnsResolved);
+    /** @brief Builds table rows from the current viewport.
+     * @param parent Table root receiving the clipped body.
+     * @param columnsResolved Number of columns with resolved widths.
+     * @param stats Receives the same row interval used for building.
+     */
+    void RebuildBody(UIElement& parent, uint32_t columnsResolved, TableFrameStats& stats);
     [[nodiscard]] const std::vector<uint32_t>& GetRowOrder() const;
     [[nodiscard]] std::optional<uint32_t> FindOrderedIndex(uint64_t rowId) const;
-    void TouchVisibleWindow();
 
     std::vector<TableColumn> m_columns;
     const TableModel* m_model = nullptr;

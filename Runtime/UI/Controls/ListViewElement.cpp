@@ -2,6 +2,7 @@
 
 #include "UI/Controls/ControlGeometry.h"
 #include "UI/Controls/Label.h"
+#include "UI/Layout/UIScrollRange.h"
 
 #include <algorithm>
 
@@ -257,7 +258,7 @@ void ListViewElement::ApplyRowStyling(const bool initializeRows)
     auto* body = GetChildren().front().get();
     const auto& settings = m_list->GetSettings();
     const uint32_t first = m_list->GetFirstVisibleRow();
-    const uint32_t begin = first >= settings.overscanRows ? first - settings.overscanRows : 0u;
+    const auto begin = static_cast<uint32_t>(UIVisibleRows::FirstBuilt(first, settings.overscanRows));
     const auto active = m_list->GetActiveRow();
     const auto& rowElements = body->GetChildren();
     for (size_t position = 0; position < rowElements.size(); ++position)
@@ -323,13 +324,8 @@ void ListViewElement::OnDefaultAction(UIEvent& event)
 
 bool ListViewElement::HandleWheel(const double delta)
 {
-    const float range = m_list->GetScrollRange();
-    if (range <= 0.0f)
+    if (!ScrollCollection(*m_list, delta))
         return false;
-    const float next = (std::clamp)(m_list->GetScrollOffset() + static_cast<float>(delta), 0.0f, range);
-    if (next == m_list->GetScrollOffset())
-        return false;
-    m_list->SetScrollOffset(next);
     Rebuild();
     return true;
 }

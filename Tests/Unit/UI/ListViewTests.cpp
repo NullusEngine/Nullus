@@ -372,6 +372,22 @@ TEST(ListViewTests, OnlyVisibleRowsBecomeElements)
     EXPECT_LT(body->GetChildren().size(), 20u);
 }
 
+TEST(ListViewTests, FractionalScrollIncludesBothPartiallyVisibleRowsWithoutOverscan)
+{
+    ListView list;
+    FixedListModel model = FixedListModel::Plain(100u);
+    list.SetModel(&model);
+    auto settings = MakeSettings(400.0f, 44.0f, 22.0f);
+    settings.overscanRows = 0u;
+    list.SetSettings(settings);
+    list.SetScrollOffset(23.0f);
+    ListViewFrameStats stats;
+    (void)list.BuildFrame(&stats);
+    EXPECT_EQ(stats.firstVisibleRow, 1u);
+    EXPECT_EQ(stats.lastVisibleRow, 3u);
+    EXPECT_EQ(stats.rowsBuilt, 3u);
+}
+
 TEST(ListViewTests, ScrollingAdvancesTheVisibleWindow)
 {
     ListView list;

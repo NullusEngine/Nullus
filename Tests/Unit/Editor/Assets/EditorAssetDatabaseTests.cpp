@@ -1678,7 +1678,7 @@ TEST(EditorAssetDatabaseTests, MountedExternalDependencyChangeIgnoresDisjointRoo
     const auto root = MakeEditorAssetTestRoot();
     std::filesystem::create_directories(root / "Assets");
     const auto packageRoot = root / "Packages" / "StarterContent";
-    const auto otherRoot = root / "Other";
+    const auto otherRoot = root / "Other" / "StarterContent";
     const auto modelPath = packageRoot / "Models" / "MountedDependencyDisjointHero.gltf";
     WriteBinary(packageRoot / "Textures" / "HeroBaseColor.png", TinyPng());
     WriteBinary(otherRoot / "Textures" / "HeroBaseColor.png", TinyPng());
@@ -1699,7 +1699,8 @@ TEST(EditorAssetDatabaseTests, MountedExternalDependencyChangeIgnoresDisjointRoo
             ],
             "textures": [
                 { "source": 0 }
-            ]
+            ],
+            "meshes": [{ "primitives": [{ "attributes": {}, "material": 0 }] }]
         })");
     PrepareStandardPbrFreshnessOnlyDependency(root);
 
@@ -1711,8 +1712,17 @@ TEST(EditorAssetDatabaseTests, MountedExternalDependencyChangeIgnoresDisjointRoo
     ASSERT_TRUE(scheduler.Run(databaseRoots, tracker, AssetPreimportReason::EditorStartup));
     ASSERT_EQ(NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots), 3u);
 
+    // A current owner would be skipped even if the changed dependency matched the wrong mount.
+    const auto texturePath = packageRoot / "Textures" / "HeroBaseColor.png";
+    WriteText(texturePath, "texture-after");
     const auto plan = scheduler.BuildPlan(databaseRoots, {AssetPreimportReason::FileWatcherChanged, {otherRoot / "Textures" / "HeroBaseColor.png"}});
     EXPECT_TRUE(plan.assetPaths.empty());
+
+    const auto owningPlan = scheduler.BuildPlan(databaseRoots, {AssetPreimportReason::FileWatcherChanged, {texturePath.parent_path()}});
+    const std::vector<std::string> expected{
+        "Packages/StarterContent/Textures/HeroBaseColor.png",
+        "Packages/StarterContent/Models/MountedDependencyDisjointHero.gltf"};
+    EXPECT_EQ(owningPlan.assetPaths, expected);
 
     std::filesystem::remove_all(root);
 }
@@ -1846,6 +1856,33 @@ TEST(EditorAssetDatabaseTests, AbsoluteChangedPathsResolveCustomMountedAssetRoot
 
     ASSERT_EQ(plan.assetPaths.size(), 1u);
     EXPECT_EQ(plan.assetPaths[0], "Packages/StarterContent/Models/MountedHero.gltf");
+
+    std::filesystem::remove_all(root);
+}
+
+TEST(EditorAssetDatabaseTests, StartupPlanMatchesMountedFolderAndMetaWithoutPrefixCollisions)
+{
+    using namespace NLS::Editor;
+
+    const auto root = MakeEditorAssetTestRoot();
+    const auto content = root / "PhysicalContent";
+    WriteBinary(content / "Tiles" / "Stone.png", TinyPng());
+    WriteBinary(content / "TilesExtra" / "Stone.png", TinyPng());
+    WriteBinary(content / "UI" / "Icon.png", TinyPng());
+    WriteBinary(content / "UI" / "Icon.png.png", TinyPng());
+    const std::vector<EditorAssetRoot> roots{{content, false, "Packages/Kit"}};
+    ASSERT_TRUE(AssetDatabase::Refresh(roots));
+
+    AssetPreimportRequest request{AssetPreimportReason::EditorStartup,
+                                  {content / "Tiles" / ".", "Packages/Kit/UI/Icon.png.meta"}};
+    request.candidateAssetPaths = {
+        "Packages/Kit/TilesExtra/Stone.png",
+        "Packages/Kit/Tiles/Stone.png",
+        "Packages/Kit/UI/Icon.png",
+        "Packages/Kit/UI/Icon.png.png"};
+    const auto plan = AssetPreimportScheduler().BuildPlan(roots, request);
+    const std::vector<std::string> expected{"Packages/Kit/Tiles/Stone.png", "Packages/Kit/UI/Icon.png"};
+    EXPECT_EQ(plan.assetPaths, expected);
 
     std::filesystem::remove_all(root);
 }

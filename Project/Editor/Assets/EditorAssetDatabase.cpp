@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -354,123 +355,108 @@ bool ShouldForcePreimport(const AssetPreimportReason reason)
         reason == AssetPreimportReason::AssetCopiedOrMoved;
 }
 
-std::filesystem::path NormalizePreimportPath(std::filesystem::path path)
+class ChangedPathIndex
 {
-    return path.lexically_normal();
-}
+    using Paths = std::unordered_set<std::filesystem::path>;
 
-bool PathIsOrContainsPath(const std::filesystem::path& changedPath, const std::filesystem::path& assetPath)
-{
-    const auto changed = NormalizePreimportPath(changedPath);
-    const auto asset = NormalizePreimportPath(assetPath);
-    if (changed.empty())
-        return true;
-    if (changed == asset)
-        return true;
-    const auto relative = asset.lexically_relative(changed);
-    if (relative.empty() || relative.is_absolute())
-        return false;
-
-    for (const auto& part : relative)
+    static std::filesystem::path Normalize(const std::filesystem::path& path)
     {
-        if (part == "..")
-            return false;
-    }
-    return true;
-}
-
-std::vector<std::filesystem::path> BuildChangedPathCandidates(
-    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
-    const std::filesystem::path& changedPath,
-    const std::string& ownerAssetPath = {})
-{
-    std::vector<std::filesystem::path> candidates;
-    const auto addCandidate = [&candidates](const std::filesystem::path& path)
-    {
-        const auto normalized = NormalizePreimportPath(path);
-        if (std::find(candidates.begin(), candidates.end(), normalized) == candidates.end())
-            candidates.push_back(normalized);
-    };
-    addCandidate(changedPath);
-
-    if (const auto editorAssetPath = NLS::Editor::AssetDatabase::TryGetEditorAssetPath(changedPath, databaseRoots))
-        addCandidate(*editorAssetPath);
-
-    if (!ownerAssetPath.empty())
-    {
-        if (const auto rootRelative = NLS::Editor::AssetDatabase::TryGetRootRelativeAssetPath(ownerAssetPath, changedPath, databaseRoots))
-            addCandidate(*rootRelative);
-        if (const auto compilerRelative = NLS::Editor::AssetDatabase::TryGetCompilerRelativeAssetPath(ownerAssetPath, changedPath, databaseRoots))
-            addCandidate(*compilerRelative);
+        auto result = path.lexically_normal();
+        if (!result.has_filename() && result.has_relative_path())
+            result = result.parent_path();
+        return result;
     }
 
-    return candidates;
-}
-
-bool AssetMatchesChangedPaths(
-    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
-    const std::string& assetPath,
-    const std::vector<std::filesystem::path>& changedPaths)
-{
-    if (changedPaths.empty())
-        return true;
-
-    const auto normalizedAssetPath = NormalizePreimportPath(assetPath);
-    const auto metaPath = NormalizePreimportPath(assetPath + ".meta");
-    for (const auto& changedPath : changedPaths)
+    static bool Contains(const Paths& changes, std::filesystem::path path)
     {
-        for (const auto& candidate : BuildChangedPathCandidates(databaseRoots, changedPath))
+        if (changes.contains({}) || (path.is_relative() && changes.contains(".") && !path.empty() && *path.begin() != ".."))
+            return true;
+        while (!path.empty())
         {
-            if (PathIsOrContainsPath(candidate, normalizedAssetPath) ||
-                PathIsOrContainsPath(candidate, metaPath))
-            {
+            if (changes.contains(path))
                 return true;
+            if (path == path.root_path() || path.filename() == "..")
+                break;
+            path = path.parent_path();
+        }
+        return false;
+    }
+
+public:
+    ChangedPathIndex(std::span<const EditorAssetRoot> roots, std::span<const std::filesystem::path> changes)
+        : m_roots(roots), m_changes(changes)
+    {
+        m_global.reserve(changes.size());
+        for (const auto& path : changes)
+        {
+            if (!m_global.insert(Normalize(path)).second)
+                continue;
+            if (const auto editorPath = AssetDatabase::TryGetEditorAssetPath(path, roots))
+                m_global.insert(Normalize(*editorPath));
+        }
+    }
+
+    bool MatchesAsset(const std::string& assetPath) const
+    {
+        return m_changes.empty() || Contains(m_global, Normalize(assetPath)) || Contains(m_global, Normalize(assetPath + ".meta"));
+    }
+
+    bool MatchesManifest(const std::string& owner, const Core::ArtifactManifest& manifest)
+    {
+        const Paths* local = nullptr;
+        for (const auto& dependency : manifest.dependencies)
+        {
+            if (dependency.kind != Core::AssetDependencyKind::SourceFileHash && dependency.kind != Core::AssetDependencyKind::PathToGuidMapping)
+                continue;
+            const auto path = Normalize(dependency.value);
+            if (Contains(m_global, path))
+                return true;
+            if (!local)
+                local = &MountChanges(owner);
+            if (Contains(*local, path))
+                return true;
+        }
+        return false;
+    }
+
+private:
+    const Paths& MountChanges(const std::string& owner)
+    {
+        // Only the owning mount affects the relative spelling of a dependency.
+        // Resolve each change once per mount, even for manifests with many dependencies.
+        if (!m_catalog)
+            m_catalog = AssetDatabase::GetPublishedState(m_roots);
+        if (!m_catalog || !m_catalog->sourceAliases)
+            return m_global;
+        const auto alias = m_catalog->sourceAliases->find(NormalizeEditorAssetPath(owner));
+        if (alias == m_catalog->sourceAliases->end())
+            return m_global;
+        const auto* root = FindEditorAssetRootForAbsolutePath(m_catalog->roots, alias->second);
+        if (!root)
+            return m_global;
+        auto [entry, inserted] = m_byRoot.try_emplace(root);
+        if (inserted)
+        {
+            auto& local = entry->second;
+            local.reserve(m_changes.size());
+            for (const auto& change : m_changes)
+            {
+                if (const auto relative = AssetDatabase::TryGetRootRelativeAssetPath(owner, change, m_roots))
+                {
+                    local.insert(Normalize(*relative));
+                    local.insert(Normalize(root->path.filename() / *relative));
+                }
             }
         }
-    }
-    return false;
-}
-
-bool DependencyMatchesChangedPaths(
-    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
-    const std::string& ownerAssetPath,
-    const NLS::Core::AssetDependencyRecord& dependency,
-    const std::vector<std::filesystem::path>& changedPaths)
-{
-    if (changedPaths.empty())
-        return true;
-    if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash &&
-        dependency.kind != NLS::Core::AssetDependencyKind::PathToGuidMapping)
-    {
-        return false;
+        return entry->second;
     }
 
-    const auto dependencyPath = NormalizePreimportPath(dependency.value);
-    for (const auto& changedPath : changedPaths)
-    {
-        for (const auto& candidate : BuildChangedPathCandidates(databaseRoots, changedPath, ownerAssetPath))
-        {
-            if (PathIsOrContainsPath(candidate, dependencyPath))
-                return true;
-        }
-    }
-    return false;
-}
-
-bool ManifestMatchesChangedPaths(
-    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
-    const std::string& ownerAssetPath,
-    const NLS::Core::ArtifactManifest& manifest,
-    const std::vector<std::filesystem::path>& changedPaths)
-{
-    return std::any_of(
-        manifest.dependencies.begin(),
-        manifest.dependencies.end(),
-        [&databaseRoots, &ownerAssetPath, &changedPaths](const NLS::Core::AssetDependencyRecord& dependency)
-        {
-            return DependencyMatchesChangedPaths(databaseRoots, ownerAssetPath, dependency, changedPaths);
-        });
-}
+    std::span<const EditorAssetRoot> m_roots;
+    std::span<const std::filesystem::path> m_changes;
+    Paths m_global;
+    std::shared_ptr<const AssetDatabasePublishedState> m_catalog;
+    std::unordered_map<const EditorAssetRoot*, Paths> m_byRoot;
+};
 
 std::vector<std::filesystem::path> ChangedPrefabSources(
     std::span<const EditorAssetRoot> roots,
@@ -515,12 +501,13 @@ AssetPreimportPlan PlanChangedPrefabs(
     }
     if (state->importedAssets)
     {
+        ChangedPathIndex changes(roots, request.changedPaths);
         for (const auto& [id, source] : *state->importedAssets)
         {
             if (source.manifest.dependencies.empty())
                 continue;
             const auto owner = AssetDatabase::GUIDToAssetPath(*state, id.ToString());
-            if (!owner.empty() && ManifestMatchesChangedPaths(roots, owner, source.manifest, request.changedPaths))
+            if (!owner.empty() && changes.MatchesManifest(owner, source.manifest))
                 request.candidateAssetPaths.push_back(owner);
         }
     }
@@ -578,6 +565,10 @@ AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
     const AssetPreimportRequest& request) const
 {
     AssetPreimportPlan plan;
+    if (!request.forceRebuildAll && request.startupCacheValidatedManifestFreshness)
+        return plan;
+    const auto paths = request.forceRebuildAll ? std::span<const std::filesystem::path>{} : std::span(request.changedPaths);
+    ChangedPathIndex changes(databaseRoots, paths);
     auto assets = request.candidateAssetPaths.empty() ? CollectPreimportableAssets(databaseRoots) : request.candidateAssetPaths;
     if (!request.forceRebuildAll && AssetDatabase::GetImportMode(databaseRoots) == AssetDatabase::ImportMode::OnDemand)
     {
@@ -602,13 +593,10 @@ AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
             continue;
         }
 
-        if (!request.forceRebuildAll && request.startupCacheValidatedManifestFreshness)
-            continue;
-
-        if (!request.forceRebuildAll && !AssetMatchesChangedPaths(databaseRoots, assetPath, request.changedPaths))
+        if (!changes.MatchesAsset(assetPath))
         {
             const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath(assetPath, databaseRoots);
-            if (!manifest.has_value() || !ManifestMatchesChangedPaths(databaseRoots, assetPath, *manifest, request.changedPaths))
+            if (!manifest.has_value() || !changes.MatchesManifest(assetPath, *manifest))
             {
                 continue;
             }

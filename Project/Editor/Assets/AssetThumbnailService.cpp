@@ -471,6 +471,10 @@ constexpr auto kGpuPreviewEmptyFrameRetryDelay = std::chrono::seconds(1);
 // timeout, not a queue-admission timeout, so allow that legitimate path to
 // complete while still retiring genuinely stalled continuations.
 constexpr auto kGpuPreviewResourcePendingTimeout = std::chrono::seconds(120);
+// Resource-pending requests do not render until an exact freshness check
+// succeeds. Reusing the check briefly avoids rescanning every dependency on
+// every editor frame while a large model is still loading.
+constexpr auto kGpuPreviewResourceFreshnessRecheckInterval = std::chrono::milliseconds(100);
 // Once admitted work is no longer waiting on renderer resources, every visible
 // request must reach Ready, Failed, or Fallback before the 30-second
 // completeness budget. Resource continuations use their longer deadline above.
@@ -9094,7 +9098,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                 RestoreDeferredCacheKeys(deferredCacheKeys);
                 return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
             }
-            if (!IsThumbnailRequestStillFresh(request))
+            if (!IsGpuPreviewResourceRequestFresh(*cacheKey, request, false))
             {
                 m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Cancelled;
                 m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
@@ -9102,8 +9106,6 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                 RestoreDeferredCacheKeys(deferredCacheKeys);
                 return BuildStaleThumbnailRequestResult(request, evaluation);
             }
-            pumpedFreshnessVerified = true;
-
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
             if (pump.supported && (pump.resourcesPending || pump.diagnostic.empty()))
@@ -9124,8 +9126,24 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             if (auto resourcePending = buildResourcePendingResult(pump, evaluation);
                 resourcePending.has_value())
             {
+                pumpedFreshnessVerified = true;
                 RestoreDeferredCacheKeys(deferredCacheKeys);
                 return resourcePending;
+            }
+            if (pump.supported && pump.diagnostic.empty())
+            {
+                // Resources became available during this pump. Recheck
+                // synchronously before admitting the render, even if the
+                // pending-frame check was served from the short-lived cache.
+                if (!IsGpuPreviewResourceRequestFresh(*cacheKey, request, true))
+                {
+                    m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Cancelled;
+                    m_resolvedPreviewRequestsByCacheKey.erase(*cacheKey);
+                    m_gpuDeferredHeavyPreviewCacheKeys.erase(*cacheKey);
+                    RestoreDeferredCacheKeys(deferredCacheKeys);
+                    return BuildStaleThumbnailRequestResult(request, evaluation);
+                }
+                pumpedFreshnessVerified = true;
             }
         }
 
@@ -12843,6 +12861,30 @@ bool AssetThumbnailService::IsGpuPreviewResourceContinuationState(
         state == ThumbnailState::Preparing ||
         state == ThumbnailState::WaitingForResources ||
         state == ThumbnailState::Rendering;
+}
+
+bool AssetThumbnailService::IsGpuPreviewResourceRequestFresh(
+    const std::string& cacheKey,
+    const AssetThumbnailRequest& request,
+    const bool force)
+{
+    const auto now = std::chrono::steady_clock::now();
+    auto& deferral = m_gpuPreviewResourcePendingDeferralsByCacheKey[cacheKey];
+    const bool sameRequest =
+        deferral.freshnessRequestRevision == request.requestRevision &&
+        deferral.freshnessRequestSessionId == request.requestSessionId;
+    if (!force && sameRequest &&
+        deferral.lastFreshnessCheckAt != std::chrono::steady_clock::time_point {} &&
+        now - deferral.lastFreshnessCheckAt < kGpuPreviewResourceFreshnessRecheckInterval)
+    {
+        return deferral.freshnessCurrent;
+    }
+
+    deferral.freshnessRequestRevision = request.requestRevision;
+    deferral.freshnessRequestSessionId = request.requestSessionId;
+    deferral.lastFreshnessCheckAt = now;
+    deferral.freshnessCurrent = IsThumbnailRequestStillFresh(request);
+    return deferral.freshnessCurrent;
 }
 
 void AssetThumbnailService::ClearGpuPreviewResourcePending(const std::string& cacheKey)

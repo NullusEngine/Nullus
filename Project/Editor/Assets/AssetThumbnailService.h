@@ -633,8 +633,12 @@ private:
         uint32_t retryCount = 0u;
         std::chrono::steady_clock::time_point firstDeferredAt {};
         std::chrono::steady_clock::time_point lastProgressAt {};
+        std::chrono::steady_clock::time_point lastFreshnessCheckAt {};
         uint64_t progressToken = 0u;
+        uint64_t freshnessRequestRevision = 0u;
+        uint64_t freshnessRequestSessionId = 0u;
         bool resourceWorkActive = false;
+        bool freshnessCurrent = false;
     };
 
     struct GpuPreviewReadbackPendingDeferral
@@ -701,6 +705,10 @@ private:
     bool TryPublishResidentCompletionPromotion(
         const std::string& cacheKey,
         const AssetThumbnailRequest& request);
+    bool IsGpuPreviewResourceRequestFresh(
+        const std::string& cacheKey,
+        const AssetThumbnailRequest& request,
+        bool force);
     void ClearGpuPreviewResourcePending(const std::string& cacheKey);
     bool IsGpuPreviewEmptyFrameRetryReady(
         const GpuPreviewEmptyFrameDeferral& deferral) const;

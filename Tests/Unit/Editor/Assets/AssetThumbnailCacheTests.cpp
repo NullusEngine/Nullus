@@ -5225,6 +5225,7 @@ TEST(AssetThumbnailCacheTests, GpuPumpImmediatelyContinuesResourcePendingPreview
     AssetThumbnailService service;
     ASSERT_EQ(service.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Pending);
 
+    ResetAssetThumbnailFreshnessInputCheckCountForTesting();
     const auto pending = service.GenerateNextThumbnail(renderer, true);
     ASSERT_TRUE(pending.has_value());
     EXPECT_EQ(pending->status, AssetThumbnailServiceStatus::Pending);
@@ -5241,6 +5242,14 @@ TEST(AssetThumbnailCacheTests, GpuPumpImmediatelyContinuesResourcePendingPreview
         << "Resource-pending prefab previews should continue with the lightweight resource pump.";
     EXPECT_EQ(renderer.renderCount, 0u)
         << "Resource-pending prefab previews should not re-enter full GPU render while resources are still pending.";
+
+    const auto freshnessChecksAfterSecondPump = GetAssetThumbnailFreshnessInputCheckCountForTesting();
+    const auto retriedAgain = service.GenerateNextThumbnail(renderer, true);
+    ASSERT_TRUE(retriedAgain.has_value());
+    EXPECT_EQ(retriedAgain->status, AssetThumbnailServiceStatus::Pending);
+    EXPECT_EQ(renderer.pumpCount, 3u);
+    EXPECT_EQ(GetAssetThumbnailFreshnessInputCheckCountForTesting(), freshnessChecksAfterSecondPump)
+        << "A short resource-pending retry must reuse its freshness result instead of rescanning every dependency.";
 
     std::filesystem::remove_all(root);
 }

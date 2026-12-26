@@ -28,6 +28,13 @@ struct EventBridge
     bool closeRequested = false;
 };
 
+bool IsWindowZoomed(NSWindow* window) {
+    // AppKit allocates temporary arrays even when queried outside the event pump.
+    @autoreleasepool {
+        return [window isZoomed];
+    }
+}
+
 // Engine modifier bits, matching Input::InputEventFlags' modifier values.
 uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 {
@@ -507,12 +514,10 @@ WindowState CocoaWindow::QueryState() const
         return state;
 
     NSWindow* window = m_impl->window;
-    NullusCocoaView* view = m_impl->view;
-
     state.valid = true;
     state.visible = [window isVisible];
     state.minimized = [window isMiniaturized];
-    state.maximized = [window isZoomed];
+    state.maximized = IsWindowZoomed(window);
     state.focused = [window isKeyWindow];
     state.resizable = (window.styleMask & NSWindowStyleMaskResizable) != 0;
     state.decorated = (window.styleMask & NSWindowStyleMaskTitled) != 0;
@@ -539,7 +544,6 @@ WindowState CocoaWindow::QueryState() const
         state.positionY = static_cast<int32_t>(screenFrame.size.height - frame.origin.y - frame.size.height);
     }
 
-    (void)view;
     return state;
 }
 
@@ -654,7 +658,7 @@ void CocoaWindow::Minimize()
 
 void CocoaWindow::Maximize()
 {
-    if (m_impl != nullptr && m_impl->window != nil && ![m_impl->window isZoomed])
+    if (m_impl != nullptr && m_impl->window != nil && !IsWindowZoomed(m_impl->window))
         [m_impl->window zoom:nil];
 }
 
@@ -664,7 +668,7 @@ void CocoaWindow::Restore()
         return;
     if ([m_impl->window isMiniaturized])
         [m_impl->window deminiaturize:nil];
-    else if ([m_impl->window isZoomed])
+    else if (IsWindowZoomed(m_impl->window))
         [m_impl->window zoom:nil];
 }
 

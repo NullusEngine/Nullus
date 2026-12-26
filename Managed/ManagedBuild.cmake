@@ -79,7 +79,6 @@ add_custom_command(
         "${NLS_MANAGED_ROOT}/Nullus.ScriptAnalysis/Nullus.ScriptAnalysis.csproj"
         --configuration "${NLS_MANAGED_CONFIGURATION}"
         --output "${NLS_MANAGED_OUTPUT_DIR}"
-        --no-restore
         --nologo
     COMMAND ${CMAKE_COMMAND} -E touch "${NLS_SCRIPT_ANALYSIS_STAMP}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -107,7 +106,6 @@ add_custom_command(
         "${NLS_MANAGED_ROOT}/Nullus.ScriptGenerator/Nullus.ScriptGenerator.csproj"
         --configuration "${NLS_MANAGED_CONFIGURATION}"
         --output "${NLS_MANAGED_OUTPUT_DIR}"
-        --no-restore
         --nologo
     COMMAND "${NLS_DOTNET_RUNNER}"
         "${NLS_DOTNET_EXECUTABLE}" build
@@ -119,7 +117,6 @@ add_custom_command(
         "-p:NullusScriptGeneratorPath=${NLS_MANAGED_GENERATOR_DLL}"
         -p:NullusUseScriptAnalysis=false
         ${NLS_MANAGED_PROJECT_ASSETS_ARG}
-        --no-restore
         --nologo
     # The editor assembly carries the SerializedObject/SerializedProperty bridge
     # and is produced beside the player assemblies so the editor host can resolve
@@ -133,7 +130,6 @@ add_custom_command(
         -p:NullusForceScriptGenerator=true
         "-p:NullusScriptGeneratorPath=${NLS_MANAGED_GENERATOR_DLL}"
         -p:NullusUseScriptAnalysis=false
-        --no-restore
         --nologo
     COMMAND ${CMAKE_COMMAND} -E touch "${NLS_MANAGED_STAMP}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -171,7 +167,6 @@ add_custom_command(
         -p:NullusForceScriptGenerator=true
         "-p:NullusScriptGeneratorPath=${NLS_MANAGED_GENERATOR_DLL}"
         -p:NullusUseScriptAnalysis=false
-        --no-restore
         --nologo
     COMMAND ${CMAKE_COMMAND} -E touch "${NLS_ENGINESCRIPTS_STAMP}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -214,7 +209,6 @@ add_custom_command(
         "-p:NullusEngineScriptsPath=${NLS_ENGINESCRIPTS_DLL}"
         -p:NullusUseScriptAnalysis=false
         ${NLS_MANAGED_PROJECT_ASSETS_ARG}
-        --no-restore
         --nologo
     COMMAND ${CMAKE_COMMAND} -E touch "${NLS_GAMESCRIPTS_STAMP}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -257,7 +251,6 @@ add_custom_command(
         -p:NullusForceScriptGenerator=true
         "-p:NullusScriptGeneratorPath=${NLS_MANAGED_GENERATOR_DLL}"
         -p:NullusUseScriptAnalysis=false
-        --no-restore
         --nologo
     COMMAND ${CMAKE_COMMAND} -E touch "${NLS_EDITOR_SCRIPTS_STAMP}"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

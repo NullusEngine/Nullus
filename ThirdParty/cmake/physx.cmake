@@ -1,29 +1,14 @@
 ﻿# Keep the SDK's configuration and compiler flags in its own directory scope.
-include(FetchContent)
 
 set(NLS_PHYSX_SOURCE_DIR "" CACHE PATH "Optional PhysX 5.6.1 source checkout (directory containing physx)")
 
 function(nls_add_physx_sdk)
-    if(POLICY CMP0135)
-        cmake_policy(SET CMP0135 NEW)
-    endif()
     if(NLS_PHYSX_SOURCE_DIR)
         set(_physx_source "${NLS_PHYSX_SOURCE_DIR}")
+    elseif(FETCHCONTENT_SOURCE_DIR_NULLUS_PHYSX)
+        set(_physx_source "${FETCHCONTENT_SOURCE_DIR_NULLUS_PHYSX}")
     else()
-        # CMP0168 changes the download directory and stamps. Keep existing archives
-        # on their original path so an upgrade does not re-extract and rebuild the SDK.
-        if(POLICY CMP0168 AND NOT EXISTS "${CMAKE_BINARY_DIR}/_deps/physx-5.6.1.zip")
-            cmake_policy(SET CMP0168 NEW)
-        endif()
-        FetchContent_Declare(nullus_physx
-            URL https://codeload.github.com/NVIDIA-Omniverse/PhysX/zip/09ff24f3279b735e672ff27b155cbf49f6296f4d
-            URL_HASH SHA256=d6d112ae8ed3de7c0478ef87d49e5423c8a364d72b2ba5d349115d57e863b6e2
-            DOWNLOAD_NAME physx-5.6.1.zip
-            DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/_deps"
-            SOURCE_SUBDIR nullus-download-only
-        )
-        FetchContent_MakeAvailable(nullus_physx)
-        set(_physx_source "${nullus_physx_SOURCE_DIR}")
+        get_property(_physx_source GLOBAL PROPERTY NLS_TP_CURRENT_LIB_DIR)
     endif()
     if(NOT EXISTS "${_physx_source}/physx/include/PxPhysicsAPI.h")
         message(FATAL_ERROR "NLS_PHYSX_SOURCE_DIR must contain a PhysX source checkout")
@@ -36,16 +21,10 @@ function(nls_add_physx_sdk)
             message(FATAL_ERROR "Nullus requires the pinned PhysX 5.6.1 SDK")
         endif()
     endforeach()
-    # Only patch an archive extracted into this build's private FetchContent tree.
-    if(NOT NLS_PHYSX_SOURCE_DIR AND NOT FETCHCONTENT_SOURCE_DIR_NULLUS_PHYSX
-            AND _physx_source STREQUAL "${CMAKE_BINARY_DIR}/_deps/nullus_physx-src"
-            AND NOT IS_SYMLINK "${_physx_source}")
-        set(PHYSX_ROOT_DIR "${_physx_source}/physx")
-    else()
-        set(PHYSX_ROOT_DIR "${CMAKE_BINARY_DIR}/_deps/physx-sdk-source")
-        if(NOT EXISTS "${PHYSX_ROOT_DIR}/include/PxPhysicsAPI.h")
-            file(COPY "${_physx_source}/physx/" DESTINATION "${PHYSX_ROOT_DIR}")
-        endif()
+    # The dependency cache and explicit source checkouts are shared across build trees.
+    set(PHYSX_ROOT_DIR "${CMAKE_BINARY_DIR}/_deps/physx-sdk-source")
+    if(NOT EXISTS "${PHYSX_ROOT_DIR}/include/PxPhysicsAPI.h")
+        file(COPY "${_physx_source}/physx/" DESTINATION "${PHYSX_ROOT_DIR}")
     endif()
     # The CPU SDK must not copy the standalone sample's freeglut DLLs.
     set(_platform_cmake "${PHYSX_ROOT_DIR}/source/compiler/cmake/windows/CMakeLists.txt")
@@ -60,6 +39,34 @@ function(nls_add_physx_sdk)
         set(_mac_platform "${PHYSX_ROOT_DIR}/source/compiler/cmake/mac")
         if(NOT EXISTS "${_mac_platform}/CMakeLists.txt")
             file(COPY "${PHYSX_ROOT_DIR}/source/compiler/cmake/linux/" DESTINATION "${_mac_platform}")
+        endif()
+        # PhysX uses distinct Vec3V and Vec4V types in its scalar implementation on Apple Silicon.
+        set(_simd_file "${PHYSX_ROOT_DIR}/include/foundation/PxSIMDHelpers.h")
+        file(READ "${_simd_file}" _simd_source)
+        string(REPLACE "#if defined(PX_SIMD_DISABLED) || (PX_LINUX && (PX_ARM || PX_A64))"
+            "#if !COMPILE_VECTOR_INTRINSICS" _simd_patched "${_simd_source}")
+        if(NOT _simd_source STREQUAL _simd_patched)
+            file(WRITE "${_simd_file}" "${_simd_patched}")
+        endif()
+        # Only Intel Macs have MXCSR. The Unix guard uses fenv on other architectures.
+        set(_fpu_file "${PHYSX_ROOT_DIR}/source/foundation/unix/FdUnixFPU.cpp")
+        file(READ "${_fpu_file}" _fpu_source)
+        string(REPLACE "if PX_OSX\n" "if PX_OSX && PX_INTEL_FAMILY\n" _fpu_patched "${_fpu_source}")
+        if(NOT _fpu_source STREQUAL _fpu_patched)
+            file(WRITE "${_fpu_file}" "${_fpu_patched}")
+        endif()
+        # Keep native binary collections distinct from the Intel mac64 ABI.
+        set(_serial_file "${PHYSX_ROOT_DIR}/source/physxextensions/src/serialization/SnSerialUtils.cpp")
+        file(READ "${_serial_file}" _serial_source)
+        if(NOT _serial_source MATCHES "PX_OSX && PX_A64")
+            string(REPLACE "SN_NUM_BINARY_PLATFORMS 9" "SN_NUM_BINARY_PLATFORMS 10" _serial_patched "${_serial_source}")
+            string(REPLACE "PX_MAKE_FOURCC('L','A','6','4')"
+                "PX_MAKE_FOURCC('L','A','6','4'),\n\tPX_MAKE_FOURCC('M','A','6','4')" _serial_patched "${_serial_patched}")
+            string(REPLACE "\"linuxaarch64\"" "\"linuxaarch64\",\n\t\"macaarch64\"" _serial_patched "${_serial_patched}")
+            string(REPLACE "return sBinaryPlatformTags[8];"
+                "return sBinaryPlatformTags[8];\n#elif PX_OSX && PX_A64\n\treturn sBinaryPlatformTags[9];"
+                _serial_patched "${_serial_patched}")
+            file(WRITE "${_serial_file}" "${_serial_patched}")
         endif()
         # Darwin size_t is unsigned long while uint64_t is unsigned long long.
         # Select the 64-bit overload explicitly without truncating the promoted sum.

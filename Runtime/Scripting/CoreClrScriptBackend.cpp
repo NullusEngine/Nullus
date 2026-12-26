@@ -18,6 +18,7 @@
 #include "Windowing/Inputs/EKey.h"
 #include "Windowing/Inputs/EMouseButton.h"
 #include "Platform/Process/Process.h"
+#include "Platform/Process/RepositoryDotnet.h"
 #include <Debug/Logger.h>
 #include <Profiling/Profiler.h>
 
@@ -1340,7 +1341,7 @@ std::filesystem::path CoreClrHost::LocateHostFxr(const std::filesystem::path& do
     auto root = dotnetRoot;
     if (root.empty())
     {
-        if (const auto* environmentRoot = std::getenv("DOTNET_ROOT_X64"); environmentRoot && *environmentRoot)
+        if (const auto* environmentRoot = std::getenv(NLS::Platform::DotnetRootVariable); environmentRoot && *environmentRoot)
             root = environmentRoot;
     }
     if (root.empty())

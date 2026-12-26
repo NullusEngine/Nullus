@@ -4,6 +4,7 @@
 #include "Build/RepositoryDotnetInvocation.h"
 #include "Debug/Logger.h"
 #include "ManagedScriptProjectPaths.h"
+#include "Platform/Process/RepositoryDotnet.h"
 #include "Profiling/Profiler.h"
 
 #include <Scripting/ScriptApiManifest.h>
@@ -452,13 +453,7 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
         normalizedRoot = projectRoot.lexically_normal();
     for (auto root = normalizedRoot; !root.empty(); root = root.parent_path())
     {
-#if defined(_WIN32)
-        const auto dotnet = root / "Tools" / "Dotnet" / "windows" / "x64" / "dotnet.exe";
-#elif defined(__APPLE__)
-        const auto dotnet = root / "Tools" / "Dotnet" / "macos" / "x64" / "dotnet";
-#else
-        const auto dotnet = root / "Tools" / "Dotnet" / "linux" / "x64" / "dotnet";
-#endif
+        const auto dotnet = NLS::Platform::RepositoryDotnetExecutable(root);
         if (NLS::Core::FilesystemQuery::IsRegularFile(dotnet).value)
             return dotnet;
         if (root == root.parent_path())

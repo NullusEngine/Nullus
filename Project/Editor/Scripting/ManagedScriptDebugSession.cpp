@@ -3,6 +3,7 @@
 #include <Scripting/CoreClrScriptBackend.h>
 
 #include <Debug/Logger.h>
+#include <Platform/Process/RepositoryDotnet.h>
 
 #include "Serialization/EditorSerializationManagedBridge.h"
 #include "Scripting/EditorScriptBridge.h"
@@ -27,11 +28,7 @@ std::filesystem::path ResolveDotnetRoot(const std::filesystem::path& projectRoot
     if (dotnet != std::filesystem::path("dotnet") && !dotnet.parent_path().empty())
         return dotnet.parent_path();
 
-    for (const char* name : {
-        "NLS_DOTNET_ROOT",
-        "DOTNET_ROOT_X64",
-        "DOTNET_ROOT",
-        "DOTNET_ROOT(x86)"})
+    for (const char* name : NLS::Platform::DotnetRootVariables)
     {
         if (const auto environment = EnvironmentPath(name); !environment.empty())
             return environment;

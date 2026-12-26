@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include "Core/PlayModeController.h"
 #include "Scripting/RuntimePlaySession.h"
+#include "Platform/Process/RepositoryDotnet.h"
 #include "Scripting/ScriptEngineApi.h"
 #include "Scripting/InputScriptApi.h"
 #include <Input/InputRebinding.h>
@@ -866,13 +867,7 @@ TEST(PlayScriptsTests, ContentAddressedAssemblyBindsThePortableAbiWithoutAnUnver
     ASSERT_TRUE(ScriptApiManifest::FromJson(std::string(std::istreambuf_iterator<char>(file), {}), api).Succeeded());
     auto backend = std::make_unique<CoreClrScriptBackend>();
     auto* clr = backend.get();
-#if defined(_WIN32)
-    clr->SetDotnetRoot(root / "Tools/Dotnet/windows/x64");
-#elif defined(__APPLE__)
-    clr->SetDotnetRoot(root / "Tools/Dotnet/macos/x64");
-#else
-    clr->SetDotnetRoot(root / "Tools/Dotnet/linux/x64");
-#endif
+    clr->SetDotnetRoot(NLS::Platform::RepositoryDotnetExecutable(root).parent_path());
     clr->SetHostArtifacts(cache / "GameScripts.0123456789abcdef.runtimeconfig.json", cache / "GameScripts.0123456789abcdef.dll");
     ScriptRuntime scripts;
     ASSERT_TRUE(scripts.RegisterBackend(std::move(backend)).Succeeded());
@@ -881,13 +876,7 @@ TEST(PlayScriptsTests, ContentAddressedAssemblyBindsThePortableAbiWithoutAnUnver
     EXPECT_FALSE(clr->GetBehaviourManifest().empty());
     // Reopening through another spelling of the same runtime root must reuse
     // the process host rather than reject hostfxr's already-initialized status.
-#if defined(_WIN32)
-    clr->SetDotnetRoot(root / "Tools/Dotnet/windows/x64/.");
-#elif defined(__APPLE__)
-    clr->SetDotnetRoot(root / "Tools/Dotnet/macos/x64/.");
-#else
-    clr->SetDotnetRoot(root / "Tools/Dotnet/linux/x64/.");
-#endif
+    clr->SetDotnetRoot(NLS::Platform::RepositoryDotnetExecutable(root).parent_path() / ".");
     for (uint64_t id : {1001u, 1002u})
     {
         status = scripts.BeginPlaySession(id);
@@ -909,13 +898,7 @@ TEST(PlayScriptsTests, CSharpResetsStaticsSubscriptionsAndCollectsOldDomains)
     const auto read=[](const std::filesystem::path& path){std::ifstream file(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
     ScriptApiDatabase api;ASSERT_TRUE(ScriptApiManifest::FromJson(read(root/"Library"/"ScriptApi"/"ScriptApi.json"),api).Succeeded());
     auto backend=std::make_unique<CoreClrScriptBackend>();auto* clr=backend.get();
-#if defined(_WIN32)
-    clr->SetDotnetRoot(root/"Tools"/"Dotnet"/"windows"/"x64");
-#elif defined(__APPLE__)
-    clr->SetDotnetRoot(root/"Tools"/"Dotnet"/"macos"/"x64");
-#else
-    clr->SetDotnetRoot(root/"Tools"/"Dotnet"/"linux"/"x64");
-#endif
+    clr->SetDotnetRoot(NLS::Platform::RepositoryDotnetExecutable(root).parent_path());
     clr->SetHostArtifacts(managed/"GameScripts.runtimeconfig.json",managed/"GameScripts.dll");
     ScriptRuntime scripts;ASSERT_TRUE(scripts.RegisterBackend(std::move(backend)).Succeeded());
     const auto initialized = scripts.Initialize(api);
@@ -969,13 +952,7 @@ TEST(RuntimePlaySessionInputTests, CSharpSubscriptionsConsumeEachDynamicAndFixed
     const auto read=[](const auto& path){std::ifstream file(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(file),{});};
     ScriptApiDatabase api;ASSERT_TRUE(ScriptApiManifest::FromJson(read(root/"Library/ScriptApi/ScriptApi.json"),api).Succeeded());
     auto backend=std::make_unique<CoreClrScriptBackend>();
-#if defined(_WIN32)
-    backend->SetDotnetRoot(root/"Tools/Dotnet/windows/x64");
-#elif defined(__APPLE__)
-    backend->SetDotnetRoot(root/"Tools/Dotnet/macos/x64");
-#else
-    backend->SetDotnetRoot(root/"Tools/Dotnet/linux/x64");
-#endif
+    backend->SetDotnetRoot(NLS::Platform::RepositoryDotnetExecutable(root).parent_path());
     backend->SetHostArtifacts(managed/"GameScripts.runtimeconfig.json",managed/"GameScripts.dll");
     ScriptRuntime scripts;ASSERT_TRUE(scripts.RegisterBackend(std::move(backend)).Succeeded());
     const auto initialized = scripts.Initialize(api);

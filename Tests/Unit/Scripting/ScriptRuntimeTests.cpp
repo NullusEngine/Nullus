@@ -8,6 +8,7 @@
 #include "Scripting/CoreClrScriptBackend.h"
 #include "Scripting/ScriptScheduler.h"
 #include "Scripting/ScriptRuntimeSetup.h"
+#include "Platform/Process/RepositoryDotnet.h"
 #include "Scripting/ScriptDebug.h"
 #include "Scripting/UIScriptEventBinding.h"
 #include "Debug/Logger.h"
@@ -240,27 +241,13 @@ std::filesystem::path ResolveManagedOutput(const std::filesystem::path& root)
 std::filesystem::path ResolveDotnetRoot(const std::filesystem::path& root)
 {
     std::vector<std::filesystem::path> candidates;
-    for (const char* name : {
-        "NLS_DOTNET_ROOT",
-        "DOTNET_ROOT_X64",
-        "DOTNET_ROOT",
-        "DOTNET_ROOT(x86)"})
+    for (const char* name : NLS::Platform::DotnetRootVariables)
     {
         if (const auto* value = std::getenv(name); value != nullptr && *value != '\0')
             candidates.emplace_back(value);
     }
 
-#if defined(_WIN32)
-    constexpr const char* platform = "windows";
-    constexpr const char* architecture = "x64";
-#elif defined(__APPLE__)
-    constexpr const char* platform = "macos";
-    constexpr const char* architecture = "x64";
-#else
-    constexpr const char* platform = "linux";
-    constexpr const char* architecture = "x64";
-#endif
-    candidates.push_back(root / "Tools" / "Dotnet" / platform / architecture);
+    candidates.push_back(NLS::Platform::RepositoryDotnetExecutable(root).parent_path());
 
     for (const auto& candidate : candidates)
     {

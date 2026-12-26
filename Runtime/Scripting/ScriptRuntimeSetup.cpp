@@ -8,6 +8,7 @@
 
 #include <Debug/Logger.h>
 #include <Platform/Process/Process.h>
+#include <Platform/Process/RepositoryDotnet.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -99,30 +100,15 @@ std::filesystem::path ResolveDotnetRoot(
 {
     if (!options.dotnetRoot.empty())
         return options.dotnetRoot;
-    for (const char* name : {
-        "NLS_DOTNET_ROOT",
-        "DOTNET_ROOT_X64",
-        "DOTNET_ROOT",
-        "DOTNET_ROOT(x86)"})
+    for (const char* name : NLS::Platform::DotnetRootVariables)
     {
         if (const auto environment = EnvironmentPath(name); !environment.empty())
             return environment;
     }
 
-#if defined(_WIN32)
-    constexpr const char* platform = "windows";
-    constexpr const char* architecture = "x64";
-#elif defined(__APPLE__)
-    constexpr const char* platform = "macos";
-    constexpr const char* architecture = "x64";
-#else
-    constexpr const char* platform = "linux";
-    constexpr const char* architecture = "x64";
-#endif
-
     std::vector<std::filesystem::path> candidates;
     for (const auto& root : roots)
-        candidates.push_back(root / "Tools" / "Dotnet" / platform / architecture);
+        candidates.push_back(NLS::Platform::RepositoryDotnetExecutable(root).parent_path());
     return FirstExisting(candidates, true);
 }
 

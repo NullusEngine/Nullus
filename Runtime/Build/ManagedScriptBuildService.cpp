@@ -6,6 +6,7 @@
 
 #include "Assets/ArtifactManifest.h"
 #include "Platform/Process/Process.h"
+#include "Platform/Process/RepositoryDotnet.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -278,7 +279,6 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
         if (candidate == candidate.parent_path())
             break;
     }
-    std::error_code error;
     for (auto candidate = projectRoot; !candidate.empty(); candidate = candidate.parent_path())
     {
         probes.push_back(candidate);
@@ -287,14 +287,7 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
     }
     for (const auto& root : probes)
     {
-#if defined(_WIN32)
-        const auto dotnet = root / "Tools" / "Dotnet" / "windows" / "x64" / "dotnet.exe";
-#elif defined(__APPLE__)
-        const auto dotnet = root / "Tools" / "Dotnet" / "macos" / "x64" / "dotnet";
-#else
-        const auto dotnet = root / "Tools" / "Dotnet" / "linux" / "x64" / "dotnet";
-#endif
-        // A probe whose negative outcome is the fallback "dotnet" below, so no reason is surfaced.
+        const auto dotnet = NLS::Platform::RepositoryDotnetExecutable(root);
         if (NLS::Core::FilesystemQuery::IsRegularFile(dotnet).value)
             return dotnet;
     }

@@ -2,11 +2,13 @@
 
 #include "Build/BuildPipeline.h"
 #include "Build/ArchiveWriter.h"
+#include "Build/ManagedScriptBuildService.h"
 #include "Build/Unix/UnixDesktopPlatform.h"
 
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -145,6 +147,27 @@ TEST(UnixDesktopPlatformTests, RejectsUnsupportedLinuxBackend)
     EXPECT_FALSE(capability.toolchainAvailable);
     EXPECT_FALSE(capability.reason.empty());
 }
+
+#if defined(__APPLE__)
+TEST(UnixDesktopPlatformTests, SelectsNativeMacDotnetWhenBothArchitecturesAreInstalled)
+{
+    if (const auto* sdk = std::getenv("NLS_DOTNET_EXECUTABLE"); sdk && *sdk)
+        GTEST_SKIP() << "An explicit SDK overrides repository discovery.";
+
+    const auto root = MakeTemporaryDirectory("dotnet");
+    const auto sdks = root / "Tools" / "Dotnet" / "macos";
+    WriteFile(sdks / "arm64" / "dotnet", "");
+    WriteFile(sdks / "x64" / "dotnet", "");
+    const auto executable = NLS::Build::ManagedScriptBuildService::ResolveRepositoryDotnet(root);
+    EXPECT_EQ(executable.filename(), "dotnet");
+    #if defined(__aarch64__)
+    EXPECT_EQ(executable.parent_path().filename(), "arm64");
+    #else
+    EXPECT_EQ(executable.parent_path().filename(), "x64");
+    #endif
+    std::filesystem::remove_all(root);
+}
+#endif
 
 TEST(UnixDesktopPlatformTests, ResolvesMacOSBundleAndUpdatesExecutableName)
 {

@@ -41,5 +41,9 @@ export NUGET_SCRATCH="$scratch_root"
 export TEMP="$scratch_root"
 export TMP="$scratch_root"
 export TMPDIR="$scratch_root"
+# Xcode's TARGETNAME leaks into MSBuild's TargetName property.
+if [ -n "${XCODE_VERSION_ACTUAL:-}" ]; then
+    unset TARGETNAME
+fi
 
 exec "$dotnet_path" "$@"

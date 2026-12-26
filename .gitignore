@@ -151,3 +151,6 @@ Tools/StackDump/*.obj
 
 # Third-party download cache (populated from ThirdParty/dependencies.json).
 ThirdParty/.cache/
+# macOS Finder metadata and local packaging output
+.DS_Store
+/App/MacOS__Shared/

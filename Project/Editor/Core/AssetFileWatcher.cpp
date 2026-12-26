@@ -1,6 +1,7 @@
 #include "Core/AssetFileWatcher.h"
 #include "Core/Filesystem/FileSystemQuery.h"
 #include "Profiling/Profiler.h"
+#include "Debug/Logger.h"
 #include <atomic>
 
 #include <array>
@@ -372,6 +373,7 @@ struct AssetFileWatcher::Impl
 
     bool StartMac()
     {
+        NLS_LOG_INFO("[MacWatcher] starting root=" + root.string());
         worker = std::thread([this]
         {
             NLS_PROFILE_REGISTER_THREAD("Asset File Watcher");
@@ -394,6 +396,7 @@ struct AssetFileWatcher::Impl
 
             if (!stream)
             {
+                NLS_LOG_ERROR("[MacWatcher] FSEventStreamCreate failed root=" + root.string());
                 running = false;
                 return;
             }
@@ -402,6 +405,7 @@ struct AssetFileWatcher::Impl
             FSEventStreamScheduleWithRunLoop(stream, runLoop, kCFRunLoopDefaultMode);
             if (!FSEventStreamStart(stream))
             {
+                NLS_LOG_ERROR("[MacWatcher] FSEventStreamStart failed root=" + root.string());
                 running = false;
                 return;
             }

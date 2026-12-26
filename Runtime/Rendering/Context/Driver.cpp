@@ -4052,6 +4052,7 @@ void DriverUIAccess::PublishUiDrawDataSnapshot(
     const uint64_t contentSignature = snapshot != nullptr
         ? NLS::UI::ResolveUiDrawDataContentSignature(*snapshot)
         : 0u;
+    const bool hasSnapshot = snapshot != nullptr;
     bool presentationChanged = false;
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
@@ -4069,7 +4070,7 @@ void DriverUIAccess::PublishUiDrawDataSnapshot(
     if (presentationChanged)
         Detail::NotifyThreadedWorkers(*driver.m_impl);
 
-    if (snapshot != nullptr)
+    if (hasSnapshot)
     {
         const auto swapchain = ActivePlatformSwapchain(*driver.m_impl);
         if (swapchain != nullptr)

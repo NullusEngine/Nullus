@@ -92,6 +92,8 @@ cmake --build --preset windows-parallel --config Release --target Editor
 
 macOS 构建默认选择 Metal 后端。Metal 在非 Apple 平台上不受支持，不能通过空设备回退路径启用。
 
+使用 macOS 26 或更新的 SDK 时，请同时安装提供 `MacOSX15.sdk` 的 Xcode Command Line Tools。反射工具 MetaParser 使用 libclang 18，无法解析新版 SDK 中的部分 libc++ 内建函数。CMake 会依次在当前 SDK 的同级目录和 `/Library/Developer/CommandLineTools/SDKs/` 中查找 `MacOSX15.sdk`，仅供反射生成使用。原生编译继续使用所选的 SDK。
+
 重复运行时会复用现有 CMake 缓存；更改 `NLS_CMAKE_OPTIONS` 后会重新配置。CMake 文件变更仍由生成器自动检测。
 
 ### WSL + Vulkan

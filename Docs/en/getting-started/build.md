@@ -92,6 +92,8 @@ Repeated calls with the same configuration reuse the existing CMake cache. Switc
 
 macOS builds default to the Metal backend. Metal is not supported on non-Apple platforms and cannot be reached through a null-device fallback.
 
+When building with the macOS 26 SDK or later, also install Xcode Command Line Tools that provide `MacOSX15.sdk`. MetaParser uses libclang 18, which cannot parse some libc++ builtins in newer SDKs. For reflection generation, CMake looks for `MacOSX15.sdk` alongside the active SDK and then in `/Library/Developer/CommandLineTools/SDKs/`. Native compilation continues to use the selected SDK.
+
 Repeated calls reuse the existing CMake cache. Changing `NLS_CMAKE_OPTIONS` triggers a configure, and changes to CMake files are still detected automatically by the generator.
 
 ### WSL and Vulkan

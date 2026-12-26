@@ -47,6 +47,14 @@ namespace NLS::Render::Backend
         constexpr uint32_t kMetalSpirvTextureBindingOffset = 128u;
         constexpr uint32_t kMetalSpirvSamplerBindingOffset = 192u;
 
+        bool IsSpirvBytecode(const std::vector<uint8_t>& bytecode) {
+            uint32_t magic = 0u;
+            if (bytecode.size() < sizeof(magic) || bytecode.size() % sizeof(magic) != 0u)
+                return false;
+            std::memcpy(&magic, bytecode.data(), sizeof(magic));
+            return magic == spv::MagicNumber;
+        }
+
         // Metal work can run on engine threads without an AppKit autorelease pool.
         [[nodiscard]] auto MakeMetalAutoreleasePool() {
             auto drain = [](NSAutoreleasePool* pool) { [pool drain]; };
@@ -137,15 +145,6 @@ namespace NLS::Render::Backend
         {
             const uint32_t index = NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(bindingSpace, binding);
             return index < kMetalPushConstantBufferIndex ? std::optional<uint32_t>(index) : std::nullopt;
-        }
-
-        std::optional<uint32_t> ToMetalPushConstantBindingIndex(const uint32_t bindingSpace, const uint32_t binding)
-        {
-            // Indexed draws use t1, space3 for InstanceObjectIndices, which maps to buffer 21.
-            // Keep their b1, space3 push constants in the reserved slot instead of aliasing it.
-            if (bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace && binding == 1u)
-                return kMetalPushConstantBufferIndex;
-            return ToMetalBufferBindingIndex(bindingSpace, binding);
         }
 
         std::optional<uint32_t> ToMetalStorageBufferBindingIndex(const uint32_t bindingSpace, const uint32_t binding)
@@ -1853,11 +1852,20 @@ namespace NLS::Render::Backend
             id<MTLFunction> GetFunction() const { return m_function; }
             MTLSize GetThreadgroupSize() const { return m_threadgroupSize; }
 
+            std::optional<uint32_t> GetPushConstantBindingIndex(const RHIPushConstantRange& range) const {
+                // SPIR-V has one push constant block per stage. Native MSL uses the register map,
+                // except that object constants must not alias InstanceObjectIndices at buffer 21.
+                if (m_isSpirv || (range.registerSpace == BindingPointMap::kObjectBindingSpace && range.shaderRegister == 1u))
+                    return kMetalPushConstantBufferIndex;
+                return ToMetalBufferBindingIndex(range.registerSpace, range.shaderRegister);
+            }
+
         private:
             id<MTLLibrary> m_library = nil;
             id<MTLFunction> m_function = nil;
             NLS::Render::RHIShaderModuleDesc m_desc{};
             MTLSize m_threadgroupSize = MTLSizeMake(1u, 1u, 1u);
+            const bool m_isSpirv = IsSpirvBytecode(m_desc.bytecode);
         };
 
         class MetalGraphicsPipeline final : public NLS::Render::RHIGraphicsPipeline
@@ -2489,7 +2497,7 @@ namespace NLS::Render::Backend
                 const void* data) override
             {
                 using namespace NLS::Render;
-                if ((m_renderEncoder == nil && m_computeEncoder == nil) || data == nullptr || size == 0u ||
+                if ((!CanDraw() && (m_computeEncoder == nil || !m_currentComputePipeline)) || data == nullptr || size == 0u ||
                     (size % sizeof(uint32_t)) != 0u || (offset % sizeof(uint32_t)) != 0u ||
                     offset > kRHIMaxPushConstantBytes || size > kRHIMaxPushConstantBytes - offset)
                     return;
@@ -2510,11 +2518,9 @@ namespace NLS::Render::Backend
                 if (rangeIt == m_boundPushConstantRanges.end())
                     return;
 
-                const auto bufferIndex = ToMetalPushConstantBindingIndex(
-                    rangeIt->registerSpace,
-                    rangeIt->shaderRegister);
-                if (!bufferIndex.has_value())
-                    return;
+                const auto bindingIndex = [&](const std::shared_ptr<RHIShaderModule>& shader) {
+                    return static_cast<const MetalShaderModule&>(*shader).GetPushConstantBindingIndex(*rangeIt);
+                };
 
                 std::memcpy(m_pushConstantData.data() + offset, data, size);
                 m_pushConstantDataSize = (std::max)(m_pushConstantDataSize, offset + size);
@@ -2526,28 +2532,18 @@ namespace NLS::Render::Backend
                 const ShaderStageMask effectiveStageMask = rangeIt->stageMask & stageMask;
                 if (m_renderEncoder != nil && HasShaderStage(effectiveStageMask, ShaderStageMask::Vertex))
                 {
-                    [m_renderEncoder setVertexBytes:rangeData
-                                            length:rangeDataSize
-                                           atIndex:*bufferIndex];
+                    if (const auto index = bindingIndex(m_currentGraphicsPipeline->GetDesc().vertexShader))
+                        [m_renderEncoder setVertexBytes:rangeData length:rangeDataSize atIndex:*index];
                 }
                 if (m_renderEncoder != nil && HasShaderStage(effectiveStageMask, ShaderStageMask::Fragment))
                 {
-                    [m_renderEncoder setFragmentBytes:rangeData
-                                              length:rangeDataSize
-                                             atIndex:*bufferIndex];
-                }
-                if (m_renderEncoder != nil && m_currentGraphicsPipeline != nullptr &&
-                    m_currentGraphicsPipeline->GetDesc().debugName.rfind("RHIUi", 0u) == 0u)
-                {
-                    [m_renderEncoder setFragmentBytes:m_pushConstantData.data()
-                                               length:m_pushConstantDataSize
-                                              atIndex:0u];
+                    if (const auto index = bindingIndex(m_currentGraphicsPipeline->GetDesc().fragmentShader))
+                        [m_renderEncoder setFragmentBytes:rangeData length:rangeDataSize atIndex:*index];
                 }
                 if (m_computeEncoder != nil && HasShaderStage(effectiveStageMask, ShaderStageMask::Compute))
                 {
-                    [m_computeEncoder setBytes:rangeData
-                                        length:rangeDataSize
-                                       atIndex:*bufferIndex];
+                    if (const auto index = bindingIndex(m_currentComputePipeline->GetDesc().computeShader))
+                        [m_computeEncoder setBytes:rangeData length:rangeDataSize atIndex:*index];
                 }
             }
 
@@ -4593,12 +4589,7 @@ namespace NLS::Render::Backend
                     std::string source;
                     std::string metalEntryPoint = desc.entryPoint;
                     MTLSize threadgroupSize = MTLSizeMake(1u, 1u, 1u);
-                    uint32_t magic = 0u;
-                    if (desc.bytecode.size() >= sizeof(magic))
-                        std::memcpy(&magic, desc.bytecode.data(), sizeof(magic));
-                    const bool isSpirv = desc.bytecode.size() % sizeof(uint32_t) == 0u && magic == 0x07230203u;
-                    if (isSpirv)
-                    {
+                    if (IsSpirvBytecode(desc.bytecode)) {
                         std::vector<uint32_t> spirv(desc.bytecode.size() / sizeof(uint32_t));
                         std::memcpy(spirv.data(), desc.bytecode.data(), desc.bytecode.size());
                         spirv_cross::CompilerMSL compiler(std::move(spirv));
@@ -4722,24 +4713,18 @@ namespace NLS::Render::Backend
                         addTextureBindings(resources.separate_images, false);
                         addTextureBindings(resources.storage_images, false, true);
                         addSamplerBindings(resources.separate_samplers);
-                        for (const auto& resource : resources.push_constant_buffers)
-                        {
-                            if (compiler.get_name(resource.id) != "g_NLSObjectDrawConstants" &&
-                                resource.name != "g_NLSObjectDrawConstants")
-                                continue;
-                            // Indexed object draws publish b1, space3 through PushConstants().
+                        if (!resources.push_constant_buffers.empty()) {
+                            // Automatic assignment can collide with vertex streams at buffers 0 through 7.
                             spirv_cross::MSLResourceBinding remap{};
                             remap.stage = executionModel;
                             remap.desc_set = spirv_cross::kPushConstDescSet;
                             remap.binding = spirv_cross::kPushConstBinding;
-                            remap.msl_buffer = *ToMetalPushConstantBindingIndex(3u, 1u);
+                            remap.msl_buffer = kMetalPushConstantBufferIndex;
                             compiler.add_msl_resource_binding(remap);
                         }
                         source = compiler.compile();
                         metalEntryPoint = compiler.get_cleansed_entry_point_name(desc.entryPoint, executionModel);
-                    }
-                    else
-                    {
+                    } else {
                         source.assign(reinterpret_cast<const char*>(desc.bytecode.data()), desc.bytecode.size());
                     }
 

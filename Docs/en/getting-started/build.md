@@ -97,7 +97,9 @@ The script prefers Ninja Multi-Config and uses Xcode when Ninja is unavailable. 
 
 macOS builds default to the Metal backend. Metal is not supported on non-Apple platforms and cannot be reached through a null-device fallback.
 
-Before opening a project for the first time, make sure the editor can find a native macOS `dxc`. Put it on `PATH` or set `DXC_PATH` to the full executable path before launching the editor. The editor imports the built-in shaders before showing the interactive Cocoa window. If the project has neither a startup scene nor a previously opened scene, the editor creates an unsaved default scene and asks whether to save it when you close the window.
+Before opening a project for the first time, make sure the editor can find a native macOS `dxc`. Put it on `PATH` or set `DXC_PATH` to the full executable path before launching the editor. The editor imports the built-in shaders before showing the interactive Cocoa window.
+
+If the project has neither a startup scene nor a previously opened scene, the editor creates an unsaved default scene. In the default layout, **Hierarchy** lists the camera, lights and skybox. **Scene View** shows the sky, grid and camera icon. When you close the window, the editor asks whether to save the scene.
 
 When building with the macOS 26 SDK or later, also install Xcode Command Line Tools that provide `MacOSX15.sdk`. MetaParser uses libclang 18, which cannot parse some libc++ builtins in newer SDKs. For reflection generation, CMake looks for `MacOSX15.sdk` alongside the active SDK and then in `/Library/Developer/CommandLineTools/SDKs/`. Native compilation continues to use the selected SDK.
 

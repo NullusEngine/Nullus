@@ -78,12 +78,11 @@ namespace
         bool Initialize(std::string& error)
         {
             R::DriverSettings settings;
-            settings.graphicsBackend = R::EGraphicsBackend::DX12;
             settings.debugMode = true;
             device = R::CreateRhiDevice(settings);
             if (device == nullptr || !device->IsBackendReady())
             {
-                error = "DX12 device unavailable";
+                error = "Platform graphics device unavailable";
                 return false;
             }
 
@@ -233,8 +232,8 @@ namespace
 
 TEST_F(UiOverlayPixelGpu, PageTexturesReachTheScreenThroughTheOverlayShader)
 {
-#if !defined(_WIN32) || !defined(NLS_ENABLE_TEST_HOOKS)
-    GTEST_SKIP() << "DX12 acceptance with test hooks";
+#if (!defined(_WIN32) && !NLS_HAS_METAL) || !defined(NLS_ENABLE_TEST_HOOKS)
+    GTEST_SKIP() << "Requires DX12 or Metal and test hooks";
 #else
     OverlayHarness harness;
     std::string error;
@@ -285,8 +284,8 @@ TEST_F(UiOverlayPixelGpu, PageTexturesReachTheScreenThroughTheOverlayShader)
 
 TEST_F(UiOverlayPixelGpu, RoundedPreviewMaskKeepsInteriorAndClipsCornersUnlessInverted)
 {
-#if !defined(_WIN32) || !defined(NLS_ENABLE_TEST_HOOKS)
-    GTEST_SKIP() << "DX12 acceptance with test hooks";
+#if (!defined(_WIN32) && !NLS_HAS_METAL) || !defined(NLS_ENABLE_TEST_HOOKS)
+    GTEST_SKIP() << "Requires DX12 or Metal and test hooks";
 #else
     OverlayHarness harness;
     std::string error;
@@ -334,8 +333,8 @@ TEST_F(UiOverlayPixelGpu, RoundedPreviewMaskKeepsInteriorAndClipsCornersUnlessIn
 
 TEST_F(UiOverlayPixelGpu, ResizingChildClipsCommandsAtIndependentFramebufferScales)
 {
-#if !defined(_WIN32) || !defined(NLS_ENABLE_TEST_HOOKS)
-    GTEST_SKIP() << "DX12 acceptance with test hooks";
+#if (!defined(_WIN32) && !NLS_HAS_METAL) || !defined(NLS_ENABLE_TEST_HOOKS)
+    GTEST_SKIP() << "Requires DX12 or Metal and test hooks";
 #else
     OverlayHarness harness;
     std::string error;

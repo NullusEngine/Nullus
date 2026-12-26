@@ -104,7 +104,6 @@ private:
     std::atomic<bool> m_running = false;
     std::atomic<bool> m_stopRequested = false;
     mutable std::mutex m_queueMutex;
-    std::condition_variable m_queueCondition;
     std::deque<std::shared_ptr<PendingRequest>> m_requests;
     std::deque<DeliveredResponse> m_deliveredResponses;
     mutable std::mutex m_eventMutex;
@@ -116,6 +115,7 @@ private:
     void* m_instanceLockHandle = nullptr;
 #else
     int m_serverHandle = -1;
+    int m_stopPipe[2] = {-1, -1};
     int m_instanceLockHandle = -1;
 #endif
 };

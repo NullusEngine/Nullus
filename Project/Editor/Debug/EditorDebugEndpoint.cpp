@@ -15,14 +15,15 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
-#include <cstring>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <sys/file.h>
-#include <unistd.h>
+    #include <cerrno>
+    #include <cstring>
+    #include <fcntl.h>
+    #include <poll.h>
+    #include <sys/socket.h>
+    #include <sys/stat.h>
+    #include <sys/un.h>
+    #include <sys/file.h>
+    #include <unistd.h>
 #endif
 
 namespace NLS::Editor
@@ -111,12 +112,27 @@ std::string FileStamp(const std::filesystem::path& path)
 }
 
 #ifndef _WIN32
-bool WriteAll(const int descriptor, const std::string& text)
+bool WaitForSocket(int socket, short events, int stopPipe)
+{
+    pollfd descriptors[] = {{socket, events, 0}, {stopPipe, POLLIN, 0}};
+    int ready;
+    do
+    {
+        ready = ::poll(descriptors, 2, -1);
+    } while (ready < 0 && errno == EINTR);
+    return ready > 0 && descriptors[1].revents == 0 && (descriptors[0].revents & events) != 0;
+}
+
+bool WriteAll(const int descriptor, const std::string& text, int stopPipe)
 {
     size_t offset = 0u;
     while (offset < text.size())
     {
-        const auto written = ::write(descriptor, text.data() + offset, text.size() - offset);
+        if (!WaitForSocket(descriptor, POLLOUT, stopPipe))
+            return false;
+        const auto written = ::send(descriptor, text.data() + offset, text.size() - offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
         if (written <= 0)
             return false;
         offset += static_cast<size_t>(written);
@@ -124,13 +140,19 @@ bool WriteAll(const int descriptor, const std::string& text)
     return true;
 }
 
-bool ReadLine(const int descriptor, std::string& output)
+bool ReadLine(const int descriptor, std::string& output, int stopPipe)
 {
     output.clear();
     char character = 0;
     while (output.size() < 64u * 1024u)
     {
-        const auto readCount = ::read(descriptor, &character, 1u);
+        const auto readCount = ::recv(descriptor, &character, 1u, MSG_DONTWAIT);
+        if (readCount < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            if (!WaitForSocket(descriptor, POLLIN, stopPipe))
+                return false;
+            continue;
+        }
         if (readCount <= 0)
             return false;
         if (character == '\n')
@@ -375,14 +397,23 @@ std::string directoryDiagnostics3;
         return false;
     }
     std::copy(m_info.endpoint.begin(), m_info.endpoint.end(), address.sun_path);
-    if (::bind(m_serverHandle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-        ::listen(m_serverHandle, 4) != 0)
+    if (::fcntl(m_serverHandle, F_SETFL, O_NONBLOCK) != 0 || ::bind(m_serverHandle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::listen(m_serverHandle, 4) != 0)
     {
-        errorMessage = "Unable to bind the Editor debug socket: " + std::string(std::strerror(errno));
+        errorMessage = "Unable to start the Editor debug socket: " + std::string(std::strerror(errno));
         ::close(m_serverHandle);
         m_serverHandle = -1;
         return false;
     }
+    if (::pipe(m_stopPipe) != 0)
+    {
+        errorMessage = "Unable to create the Editor debug stop pipe: " + std::string(std::strerror(errno));
+        ::close(m_serverHandle);
+        m_serverHandle = -1;
+        (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint, false);
+        return false;
+    }
+    for (int descriptor : {m_serverHandle, m_stopPipe[0], m_stopPipe[1]})
+        ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
 #endif
 
     if (!WriteInstanceRecord(errorMessage))
@@ -391,6 +422,8 @@ std::string directoryDiagnostics3;
         CloseHandle(static_cast<HANDLE>(m_serverHandle));
         m_serverHandle = nullptr;
 #else
+        ::close(m_stopPipe[0]);
+        ::close(m_stopPipe[1]);
         ::close(m_serverHandle);
         m_serverHandle = -1;
         std::error_code removeError;
@@ -412,8 +445,15 @@ void EditorDebugEndpoint::Stop()
             m_thread.join();
         return;
     }
-    m_stopRequested.store(true);
-    m_queueCondition.notify_all();
+    {
+        std::scoped_lock lock(m_queueMutex, m_eventMutex);
+        m_stopRequested.store(true);
+        for (const auto& request : m_requests)
+        {
+            std::lock_guard requestLock(request->mutex);
+            request->condition.notify_one();
+        }
+    }
     m_eventCondition.notify_all();
 #ifdef _WIN32
     if (m_serverHandle != nullptr)
@@ -425,9 +465,10 @@ void EditorDebugEndpoint::Stop()
         DisconnectNamedPipe(static_cast<HANDLE>(m_serverHandle));
     }
 #else
-    if (m_serverHandle >= 0)
+    // On macOS shutdown() on a listening Unix socket does not wake accept().
+    const char stop = 1;
+    while (::write(m_stopPipe[1], &stop, 1) < 0 && errno == EINTR)
     {
-        ::shutdown(m_serverHandle, SHUT_RDWR);
     }
 #endif
     if (m_thread.joinable())
@@ -439,6 +480,8 @@ void EditorDebugEndpoint::Stop()
         m_serverHandle = nullptr;
     }
 #else
+    ::close(m_stopPipe[0]);
+    ::close(m_stopPipe[1]);
     if (m_serverHandle >= 0)
     {
         ::close(m_serverHandle);
@@ -449,13 +492,6 @@ void EditorDebugEndpoint::Stop()
 #endif
     {
         std::lock_guard lock(m_queueMutex);
-        for (auto& request : m_requests)
-        {
-            std::lock_guard requestLock(request->mutex);
-            request->response = {{"ok", false}, {"error", "Editor debug endpoint stopped."}};
-            request->complete = true;
-            request->condition.notify_one();
-        }
         m_requests.clear();
         m_deliveredResponses.clear();
     }
@@ -688,7 +724,6 @@ void EditorDebugEndpoint::Serve()
             std::lock_guard lock(m_queueMutex);
             m_requests.push_back(pending);
         }
-        m_queueCondition.notify_one();
         Json response;
         {
             std::unique_lock lock(pending->mutex);
@@ -705,7 +740,7 @@ void EditorDebugEndpoint::Serve()
         }
     }
 #else
-    while (!m_stopRequested.load())
+    while (!m_stopRequested.load() && WaitForSocket(m_serverHandle, POLLIN, m_stopPipe[0]))
     {
         const int client = ::accept(m_serverHandle, nullptr, nullptr);
         if (client < 0)
@@ -715,12 +750,16 @@ void EditorDebugEndpoint::Serve()
             continue;
         }
         std::string requestText;
-        const bool read = ReadLine(client, requestText);
-        const Json request = read ? Json::parse(requestText, nullptr, false) : Json();
+        if (!ReadLine(client, requestText, m_stopPipe[0]))
+        {
+            ::close(client);
+            continue;
+        }
+        const Json request = Json::parse(requestText, nullptr, false);
         const std::string command = request.is_object() ? request.value("command", "") : "";
         if (command == "ReadEvents")
         {
-            (void)WriteAll(client, JsonLine(ReadEvents(request)));
+            (void)WriteAll(client, JsonLine(ReadEvents(request)), m_stopPipe[0]);
             ::close(client);
             continue;
         }
@@ -730,7 +769,6 @@ void EditorDebugEndpoint::Serve()
             std::lock_guard lock(m_queueMutex);
             m_requests.push_back(pending);
         }
-        m_queueCondition.notify_one();
         Json response;
         {
             std::unique_lock lock(pending->mutex);
@@ -740,7 +778,7 @@ void EditorDebugEndpoint::Serve()
             });
             response = pending->response;
         }
-        const bool wrote = WriteAll(client, JsonLine(response));
+        const bool wrote = WriteAll(client, JsonLine(response), m_stopPipe[0]);
         ::close(client);
         if (wrote)
         {

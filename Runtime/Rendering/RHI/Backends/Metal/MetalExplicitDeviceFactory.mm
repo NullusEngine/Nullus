@@ -2064,6 +2064,11 @@ namespace NLS::Render::Backend
                     NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(passEvent));
                 }
                 m_activeRenderPassDepthFormat = MTLPixelFormatInvalid;
+                m_renderTargetSize = MTLSizeMake(NSUIntegerMax, NSUIntegerMax, 1u);
+                const auto includeAttachment = [this](id<MTLTexture> texture) {
+                    m_renderTargetSize.width = std::min(m_renderTargetSize.width, texture.width);
+                    m_renderTargetSize.height = std::min(m_renderTargetSize.height, texture.height);
+                };
                 const size_t colorAttachmentCount = desc.colorAttachments.size();
                 for (size_t index = 0u; index < colorAttachmentCount; ++index)
                 {
@@ -2077,6 +2082,7 @@ namespace NLS::Render::Backend
 
                     MTLRenderPassColorAttachmentDescriptor* attachment = renderPass.colorAttachments[index];
                     attachment.texture = view->GetMetalTextureView();
+                    includeAttachment(attachment.texture);
                     attachment.loadAction = ToMetalLoadAction(source.loadOp);
                     attachment.storeAction = ToMetalStoreAction(source.storeOp);
                     attachment.clearColor = MTLClearColorMake(
@@ -2097,6 +2103,7 @@ namespace NLS::Render::Backend
                     }
 
                     renderPass.depthAttachment.texture = view->GetMetalTextureView();
+                    includeAttachment(renderPass.depthAttachment.texture);
                     m_activeRenderPassDepthFormat = view->GetMetalTextureView().pixelFormat;
                     renderPass.depthAttachment.loadAction = ToMetalLoadAction(source.depthLoadOp);
                     renderPass.depthAttachment.storeAction = ToMetalStoreAction(source.depthStoreOp);
@@ -2209,21 +2216,26 @@ namespace NLS::Render::Backend
 
             void SetScissor(const NLS::Render::RHIRect2D& rect) override
             {
-                if (m_renderEncoder == nil || rect.x < 0 || rect.y < 0)
+                if (m_renderEncoder == nil)
                     return;
+
+                // During live resize a UI frame can be larger than the drawable already acquired for this pass.
+                const auto clip = [](int64_t value, NSUInteger limit) {
+                    return static_cast<NSUInteger>(std::clamp<int64_t>(value, 0, limit));
+                };
+                const auto x = clip(rect.x, m_renderTargetSize.width);
+                const auto y = clip(rect.y, m_renderTargetSize.height);
+                const auto right = clip(static_cast<int64_t>(rect.x) + rect.width, m_renderTargetSize.width);
+                const auto bottom = clip(static_cast<int64_t>(rect.y) + rect.height, m_renderTargetSize.height);
+                const MTLScissorRect scissor{x, y, right - x, bottom - y};
                 {
                     NLS::Render::FrameDebugEvent scissorEvent;
                     scissorEvent.type = NLS::Render::FrameDebugEventType::SetScissor;
-                    scissorEvent.countA = rect.width;
-                    scissorEvent.countB = rect.height;
+                    scissorEvent.countA = static_cast<uint32_t>(scissor.width);
+                    scissorEvent.countB = static_cast<uint32_t>(scissor.height);
                     NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(scissorEvent));
                 }
-                [m_renderEncoder setScissorRect:MTLScissorRect {
-                    static_cast<NSUInteger>(rect.x),
-                    static_cast<NSUInteger>(rect.y),
-                    static_cast<NSUInteger>(rect.width),
-                    static_cast<NSUInteger>(rect.height)
-                }];
+                [m_renderEncoder setScissorRect:scissor];
             }
 
             void BindGraphicsPipeline(
@@ -3112,6 +3124,7 @@ namespace NLS::Render::Backend
             std::vector<ActiveRenderPassTransition> m_activeRenderPassTransitions;
             std::string m_activeRenderPassDebugName;
             MTLPixelFormat m_activeRenderPassDepthFormat = MTLPixelFormatInvalid;
+            MTLSize m_renderTargetSize{};
             std::shared_ptr<MetalGraphicsPipeline> m_currentGraphicsPipeline;
             std::shared_ptr<MetalComputePipeline> m_currentComputePipeline;
             std::vector<NLS::Base::ProfilerGpuScopeEvent> m_gpuProfileScopeStack;
@@ -3170,20 +3183,7 @@ namespace NLS::Render::Backend
                 m_desc.imageCount = m_imageCount;
                 m_desc.allowTearing = false;
 
-                // The renderer needs an NSView to attach CAMetalLayer to. Two sources are accepted:
-                //   nativeWindowHandle -- the engine's own Cocoa backend hands back an NSView*, which
-                //     is what macOS uses now that it has a native window backend;
-                //   platformWindow -- a legacy window pointer, kept for any caller that still
-                //     passes one.
-                // The renderer needs an NSView to attach CAMetalLayer to, and the engine's own Cocoa
-                // backend supplies exactly that through nativeWindowHandle. The fallback that
-                // used to sit here is gone: macOS no longer creates windows through a library, so a
-                // legacy pointer arriving in platformWindow would be a caller error, not a case worth
-                // carrying a dependency for.
-                NSView* platformView = nil;
-                if (m_desc.nativeWindowHandle != nullptr)
-                    platformView = (__bridge NSView*)m_desc.nativeWindowHandle;
-
+                NSView* platformView = (__bridge NSView*)m_desc.nativeWindowHandle;
                 if (platformView == nil)
                     return;
 
@@ -3197,7 +3197,11 @@ namespace NLS::Render::Backend
 
                 platformView.wantsLayer = YES;
                 platformView.layer = m_layer;
-                UpdateDrawableSize(m_desc.width, m_desc.height);
+                const NSSize size = [platformView convertSizeToBacking:platformView.bounds.size];
+                if (size.width > 0 && size.height > 0)
+                    Resize(static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
+                else
+                    Resize(m_desc.width, m_desc.height);
             }
 
             ~MetalSwapchain() override
@@ -3274,7 +3278,8 @@ namespace NLS::Render::Backend
                     return false;
                 m_desc.width = width;
                 m_desc.height = height;
-                UpdateDrawableSize(width, height);
+                // Resize runs on the RHI thread. Cocoa has already converted the requested size to pixels.
+                m_layer.drawableSize = CGSizeMake(width, height);
                 return true;
             }
             NLS::Render::NativeHandle GetNativeSwapchainHandle() override
@@ -3336,40 +3341,6 @@ namespace NLS::Render::Backend
             }
 
         private:
-            void UpdateDrawableSize(uint32_t fallbackWidth, uint32_t fallbackHeight)
-            {
-                if (m_layer == nil)
-                    return;
-
-                uint32_t width = fallbackWidth;
-                uint32_t height = fallbackHeight;
-
-                // Prefer the view the layer is attached to: a resized window is authoritative, and
-                // its backing scale is what makes a Retina drawable the right size.
-                NSView* platformView = m_nativeWindowHandle != nullptr
-                    ? (__bridge NSView*)m_nativeWindowHandle
-                    : nil;
-                if (platformView != nil)
-                {
-                    const CGFloat scale = platformView.window != nil
-                        ? platformView.window.backingScaleFactor
-                        : 1.0;
-                    const NSRect bounds = platformView.bounds;
-                    const uint32_t viewWidth = static_cast<uint32_t>((std::max)(0.0, bounds.size.width) * scale);
-                    const uint32_t viewHeight = static_cast<uint32_t>((std::max)(0.0, bounds.size.height) * scale);
-                    if (viewWidth > 0u && viewHeight > 0u)
-                    {
-                        width = viewWidth;
-                        height = viewHeight;
-                    }
-                }
-                // No fallback: the view is the only source of drawable size on this platform now,
-                // and the fallback arguments cover the case where the view has not laid out yet.
-
-                if (width > 0u && height > 0u)
-                    m_layer.drawableSize = CGSizeMake(width, height);
-            }
-
             void ReleaseCurrentDrawable()
             {
                 m_backbufferView.reset();

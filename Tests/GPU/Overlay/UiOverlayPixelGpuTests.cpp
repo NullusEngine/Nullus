@@ -331,6 +331,41 @@ TEST_F(UiOverlayPixelGpu, RoundedPreviewMaskKeepsInteriorAndClipsCornersUnlessIn
 #endif
 }
 
+TEST_F(UiOverlayPixelGpu, PendingResizeClipsLargerUiFrameToAcquiredTarget)
+{
+#if (!defined(_WIN32) && !NLS_HAS_METAL) || !defined(NLS_ENABLE_TEST_HOOKS)
+    GTEST_SKIP() << "Requires DX12 or Metal and test hooks";
+#else
+    OverlayHarness harness;
+    std::string error;
+    ASSERT_TRUE(harness.Initialize(error)) << error;
+    auto& atlas = NLS::UI::GetSharedUIFontAtlas();
+    atlas.Clear();
+    atlas.Configure(kPageSize, kPageSize, 4u);
+    ASSERT_TRUE(atlas.EnsurePage(0u));
+    ASSERT_TRUE(atlas.PaintPageForTesting(0u, {255u, 255u, 255u, 255u}));
+
+    NLS::UI::UIDrawSnapshot source;
+    source.frameId = 1u;
+    source.viewportWidth = 96u;
+    source.viewportHeight = 80u;
+    source.clips.push_back({16.0f, 8.0f, 96.0f, 80.0f});
+    source.clips.push_back({72.0f, 0.0f, 96.0f, 80.0f});
+    const auto page = NLS::UI::MakeUiFontAtlasTextureId(0u);
+    source.AddTexturedQuad(0.0f, 0.0f, 96.0f, 80.0f, {0.25f, 0.25f}, {0.75f, 0.75f}, {1.0f, 0.0f, 0.0f, 1.0f}, 0u, page, 0u, 1u);
+    source.AddTexturedQuad(0.0f, 0.0f, 96.0f, 80.0f, {0.25f, 0.25f}, {0.75f, 0.75f}, {0.0f, 1.0f, 0.0f, 1.0f}, 1u, page, 0u, 1u);
+
+    std::vector<uint8_t> pixels;
+    ASSERT_TRUE(harness.Draw(source, pixels, error)) << error;
+    const std::array<uint8_t, 4> black{0u, 0u, 0u, 255u};
+    const std::array<uint8_t, 4> red{255u, 0u, 0u, 255u};
+    EXPECT_EQ(PixelAt(pixels, 15, 8), black);
+    EXPECT_EQ(PixelAt(pixels, 16, 7), black);
+    EXPECT_EQ(PixelAt(pixels, 16, 8), red);
+    EXPECT_EQ(PixelAt(pixels, kWidth - 1, kHeight - 1), red);
+#endif
+}
+
 TEST_F(UiOverlayPixelGpu, ResizingChildClipsCommandsAtIndependentFramebufferScales)
 {
 #if (!defined(_WIN32) && !NLS_HAS_METAL) || !defined(NLS_ENABLE_TEST_HOOKS)

@@ -47,6 +47,12 @@ namespace NLS::Render::Backend
         constexpr uint32_t kMetalSpirvTextureBindingOffset = 128u;
         constexpr uint32_t kMetalSpirvSamplerBindingOffset = 192u;
 
+        // Metal work can run on engine threads without an AppKit autorelease pool.
+        [[nodiscard]] auto MakeMetalAutoreleasePool() {
+            auto drain = [](NSAutoreleasePool* pool) { [pool drain]; };
+            return std::unique_ptr<NSAutoreleasePool, decltype(drain)>([[NSAutoreleasePool alloc] init], drain);
+        }
+
         void RetainUnsafeMetalResource(id resource)
         {
             if (resource == nil)
@@ -2024,6 +2030,7 @@ namespace NLS::Render::Backend
                     return;
                 }
 
+                const auto pool = MakeMetalAutoreleasePool();
                 MTLRenderPassDescriptor* renderPass = [MTLRenderPassDescriptor renderPassDescriptor];
                 m_activeRenderPassDebugName = desc.debugName;
                 if (NLS::Render::FrameDebugCaptureStore::Instance().IsCapturing())
@@ -2283,8 +2290,10 @@ namespace NLS::Render::Backend
 
                 EndRenderEncoder();
                 EndBlitEncoder();
-                if (m_computeEncoder == nil)
+                if (m_computeEncoder == nil) {
+                    const auto pool = MakeMetalAutoreleasePool();
                     m_computeEncoder = [[m_commandBuffer computeCommandEncoder] retain];
+                }
                 if (m_computeEncoder == nil)
                 {
                     NLS_LOG_ERROR("MetalCommandBuffer: failed to create compute encoder.");
@@ -3026,8 +3035,10 @@ namespace NLS::Render::Backend
                 if (!m_recording || m_commandBuffer == nil || m_renderEncoder != nil)
                     return nil;
                 EndComputeEncoder();
-                if (m_blitEncoder == nil)
+                if (m_blitEncoder == nil) {
+                    const auto pool = MakeMetalAutoreleasePool();
                     m_blitEncoder = [[m_commandBuffer blitCommandEncoder] retain];
+                }
                 return m_blitEncoder;
             }
 
@@ -3738,6 +3749,7 @@ namespace NLS::Render::Backend
                 const MTLResourceOptions options = normalizedDesc.memoryUsage == MemoryUsage::GPUOnly
                     ? MTLResourceStorageModePrivate
                     : MTLResourceStorageModeShared;
+                const auto pool = MakeMetalAutoreleasePool();
                 id<MTLBuffer> buffer = [m_device newBufferWithLength:normalizedDesc.size options:options];
                 if (buffer == nil)
                     return nullptr;
@@ -3829,6 +3841,7 @@ namespace NLS::Render::Backend
                     *textureType,
                     pixelFormat,
                     MTLStorageModePrivate);
+                const auto pool = MakeMetalAutoreleasePool();
                 id<MTLTexture> texture = [m_device newTextureWithDescriptor:descriptor];
                 [descriptor release];
                 if (texture == nil)
@@ -4213,6 +4226,7 @@ namespace NLS::Render::Backend
                                    bytesPerRow:nativeRowPitch
                                  bytesPerImage:nativeBytesPerImage];
 
+                const auto pool = MakeMetalAutoreleasePool();
                 id<MTLCommandBuffer> updateCommands = [m_graphicsQueue commandBuffer];
                 id<MTLBlitCommandEncoder> blit = updateCommands != nil
                     ? [updateCommands blitCommandEncoder]
@@ -4998,6 +5012,7 @@ namespace NLS::Render::Backend
 
                 // Cross-queue producers reach the graphics readback marker through
                 // their SharedEvent dependencies; all commits share the submit lane.
+                const auto pool = MakeMetalAutoreleasePool();
                 id<MTLCommandBuffer> completionMarker = [m_graphicsQueue commandBuffer];
                 if (completionMarker == nil)
                 {
@@ -5192,6 +5207,7 @@ namespace NLS::Render::Backend
                 if (stagingBuffer == nil)
                     return { NLS::Render::RHIReadbackStatusCode::BackendFailure, "Metal readback failed to create staging buffer" };
 
+                const auto pool = MakeMetalAutoreleasePool();
                 id<MTLCommandBuffer> readbackCommands = [m_graphicsQueue commandBuffer];
                 id<MTLBlitCommandEncoder> blitEncoder = readbackCommands != nil
                     ? [readbackCommands blitCommandEncoder]

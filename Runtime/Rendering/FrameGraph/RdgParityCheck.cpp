@@ -6,6 +6,7 @@
 #include <Debug/Logger.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <sstream>
 #include <string_view>
@@ -361,34 +362,25 @@ RdgParityReport CompareRdgAgainstLegacyPassPlan(
     // starts later would let the alias planner reuse storage while the real plan
     // still reads the previous contents; one that ends earlier would let a
     // transient be destroyed while a later pass still needs it.
-    const auto compareLifetimes = [&](const std::vector<const void*>& objects,
+    const auto compareLifetimes = [&](std::string_view prefix,
+                                      const std::vector<const void*>& objects,
+                                      const std::vector<size_t>& bytes,
                                       const std::unordered_map<const void*, ExpectedLifetime>& expected,
-                                      const char* const kind)
+                                      const char* kind)
     {
-        for (const auto& lifetime : summary.resources)
+        for (auto& lifetime : summary.resources)
         {
-            // Import names are "Tex#<ordinal>[:debugName]" / "Buf#<ordinal>[...]".
-            const auto hashPos = lifetime.name.find('#');
-            if (hashPos == std::string::npos || hashPos + 1 >= lifetime.name.size())
+            // Texture and buffer ordinals both start at zero.
+            if (!lifetime.name.starts_with(prefix))
                 continue;
+            const auto* begin = lifetime.name.data() + prefix.size();
+            const auto* end = lifetime.name.data() + lifetime.name.size();
             size_t ordinal = 0u;
-            const size_t digitsBegin = hashPos + 1;
-            size_t digitsEnd = digitsBegin;
-            while (digitsEnd < lifetime.name.size() && lifetime.name[digitsEnd] >= '0' &&
-                   lifetime.name[digitsEnd] <= '9')
-                ++digitsEnd;
-            if (digitsEnd == digitsBegin || digitsEnd > lifetime.name.size())
+            const auto [next, error] = std::from_chars(begin, end, ordinal);
+            if (error != std::errc{} || (next != end && *next != ':') || ordinal >= objects.size())
                 continue;
-            try
-            {
-                ordinal = static_cast<size_t>(std::stoul(lifetime.name.substr(digitsBegin, digitsEnd - digitsBegin)));
-            }
-            catch (...)
-            {
-                continue;
-            }
-            if (ordinal >= objects.size())
-                continue;
+
+            lifetime.estimatedBytes = bytes[ordinal];
             ++report.comparedResourceCount;
             report.comparedResources.push_back(lifetime);
 
@@ -419,46 +411,8 @@ RdgParityReport CompareRdgAgainstLegacyPassPlan(
         }
     };
 
-    compareLifetimes(textureObjectByOrdinal, expectedTextureLifetimes, "Texture");
-    compareLifetimes(bufferObjectByOrdinal, expectedBufferLifetimes, "Buffer");
-
-    // The graph knows each resource's lifetime but not its size: the byte demand
-    // lives in the descriptor the caller imported. Fill it in here so the alias
-    // planner has real numbers instead of a uniform zero, which would make every
-    // plan silently empty.
-    const auto applyBytes = [&](std::vector<RdgResourceLifetime>& resources,
-                                const std::vector<size_t>& bytes,
-                                const std::string& prefix)
-    {
-        for (auto& lifetime : resources)
-        {
-            // Import names are "<prefix>#<ordinal>[:debugName]".
-            if (lifetime.name.rfind(prefix + "#", 0) != 0u)
-                continue;
-            const auto ordinalBegin = prefix.size() + 1u;
-            const auto ordinalEnd = lifetime.name.find_first_of(":[", ordinalBegin);
-            const auto ordinalText = lifetime.name.substr(
-                ordinalBegin,
-                (ordinalEnd == std::string::npos ? lifetime.name.size() : ordinalEnd) - ordinalBegin);
-            if (ordinalText.empty())
-                continue;
-            size_t ordinal = 0u;
-            try
-            {
-                ordinal = static_cast<size_t>(std::stoul(ordinalText));
-            }
-            catch (...)
-            {
-                continue;
-            }
-            if (ordinal < bytes.size())
-                lifetime.estimatedBytes = bytes[ordinal];
-        }
-    };
-
-    auto& mutableResources = summary.resources;
-    applyBytes(mutableResources, textureBytesByOrdinal, "Tex");
-    applyBytes(mutableResources, bufferBytesByOrdinal, "Buf");
+    compareLifetimes("Tex#", textureObjectByOrdinal, textureBytesByOrdinal, expectedTextureLifetimes, "Texture");
+    compareLifetimes("Buf#", bufferObjectByOrdinal, bufferBytesByOrdinal, expectedBufferLifetimes, "Buffer");
 
     // Run the alias planner on the graph's own lifetimes so a real frame reports
     // how much memory aliasing could actually save. It is pure interval work on

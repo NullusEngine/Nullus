@@ -205,6 +205,27 @@ TEST(RdgParityCheckTests, BufferAccessesParticipateInTopology)
     EXPECT_TRUE(report.IsClean()) << report.ToString();
 }
 
+TEST(RdgParityCheckTests, TextureAndBufferWithMatchingOrdinalsKeepIndependentLifetimes)
+{
+    RHIBufferDesc desc;
+    desc.size = 4096u;
+    desc.usage = BufferUsageFlags::Storage;
+    auto instances = std::make_shared<ParityBuffer>(desc, "Instances");
+    auto color = MakeTexture("Color");
+
+    RenderScenePackage package;
+    package.passCommandInputs.push_back(MakePass("Grid", {MakeAccess(color, ResourceAccessMode::Write, ResourceState::RenderTarget)}));
+    RenderPassCommandInput picking;
+    picking.debugName = "Picking";
+    picking.bufferResourceAccesses.push_back({instances, ResourceAccessMode::Read, ResourceState::ShaderRead, PipelineStageMask::VertexShader, AccessMask::ShaderRead});
+    package.passCommandInputs.push_back(std::move(picking));
+
+    const auto report = CompareRdgAgainstLegacyPassPlan(package);
+    ASSERT_TRUE(report.compared) << report.diagnostic;
+    EXPECT_EQ(report.comparedResourceCount, 2u);
+    EXPECT_TRUE(report.IsClean()) << report.ToString();
+}
+
 TEST(RdgParityCheckTests, RepeatedAccessesWithinOnePassPublishOneResourceVersion)
 {
     auto texture = MakeTexture("GBuffer");

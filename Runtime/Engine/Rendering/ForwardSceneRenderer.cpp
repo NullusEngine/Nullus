@@ -488,7 +488,6 @@ namespace NLS::Engine
 						AppendParticleScenePass(package,frozenFrame,drawables->particles);
 						AppendSpriteScenePass(package,frozenFrame,drawables->sprites);
                         AppendDistanceFieldScenePass(package,frozenFrame,distanceFieldDebug,packet.frameId,distanceFieldSamplingRequired);
-						NLS::Render::DriverRendererAccess::PrepareSwapchainSceneOutput(m_driver, package);
 					// RDG parity probe: same seam as the deferred path. The
 					// forward plan is complete here, so this is the only point
 					// that sees the finished pass list. It allocates nothing and

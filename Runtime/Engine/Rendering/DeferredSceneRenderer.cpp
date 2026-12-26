@@ -376,6 +376,7 @@ constexpr auto kLightingSource = "DeferredLighting.hlsl";
 		overrides.depthWrite = sourceMaterial.HasDepthWriting();
 		overrides.colorWrite = true;
 		overrides.SetColorFormats(GetDeferredGBufferColorFormats());
+		overrides.SetColorSpaces(std::span<const NLS::Render::TextureColorSpace>{});
 		overrides.hasDepthAttachment = true;
 		overrides.depthFormat = NLS::Render::kDeferredGBufferDepthFormat;
 		overrides.sampleCount = 1u;

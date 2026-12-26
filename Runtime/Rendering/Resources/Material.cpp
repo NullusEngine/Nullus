@@ -2551,7 +2551,7 @@ namespace NLS::Render
 						"Material binding \"" + entry.name + "\" resolved to a null buffer descriptor.");
 					continue;
 				}
-				bindingEntry.bufferRange = bufferState->second.size;
+				bindingEntry.bufferRange = (static_cast<uint64_t>(bufferState->second.size) + 15u) & ~uint64_t(15u);
 				bindingEntry.elementStride = entry.elementStride;
 				break;
 			}

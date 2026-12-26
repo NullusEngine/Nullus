@@ -1496,7 +1496,7 @@ RHIUiOverlayRecordingResult RHIUiOverlayRenderer::RenderCommandStream(
             if (m_clipBindingLayout != nullptr)
                 layoutDesc.bindingLayouts.push_back(m_clipBindingLayout);
             layoutDesc.pushConstants.push_back({
-                ShaderStageMask::Vertex,
+                ShaderStageMask::Vertex | ShaderStageMask::Fragment,
                 0u,
                 static_cast<uint32_t>(sizeof(OverlayProjectionConstants)),
                 0u,
@@ -1923,7 +1923,7 @@ RHIUiOverlayRecordingResult RHIUiOverlayRenderer::RenderCommandStream(
             });
             const auto projectionConstants = BuildProjectionConstants(snapshot);
             commandBuffer.PushConstants(
-                ShaderStageMask::Vertex,
+                ShaderStageMask::Vertex | ShaderStageMask::Fragment,
                 0u,
                 static_cast<uint32_t>(sizeof(projectionConstants)),
                 &projectionConstants);

@@ -469,6 +469,10 @@ namespace NLS::Render::Backend
                 return colorSpace == TextureColorSpace::SRGB
                     ? MTLPixelFormatRGBA8Unorm_sRGB
                     : MTLPixelFormatRGBA8Unorm;
+            case TextureFormat::BGRA8:
+                return colorSpace == TextureColorSpace::SRGB
+                    ? MTLPixelFormatBGRA8Unorm_sRGB
+                    : MTLPixelFormatBGRA8Unorm;
             case TextureFormat::R16F: return MTLPixelFormatR16Float;
             case TextureFormat::RG16F: return MTLPixelFormatRG16Float;
             case TextureFormat::RGBA16F: return MTLPixelFormatRGBA16Float;
@@ -2532,6 +2536,13 @@ namespace NLS::Render::Backend
                                               length:rangeDataSize
                                              atIndex:*bufferIndex];
                 }
+                if (m_renderEncoder != nil && m_currentGraphicsPipeline != nullptr &&
+                    m_currentGraphicsPipeline->GetDesc().debugName.rfind("RHIUi", 0u) == 0u)
+                {
+                    [m_renderEncoder setFragmentBytes:m_pushConstantData.data()
+                                               length:m_pushConstantDataSize
+                                              atIndex:0u];
+                }
                 if (m_computeEncoder != nil && HasShaderStage(effectiveStageMask, ShaderStageMask::Compute))
                 {
                     [m_computeEncoder setBytes:rangeData
@@ -3231,6 +3242,7 @@ namespace NLS::Render::Backend
                 };
                 textureDesc.dimension = NLS::Render::TextureDimension::Texture2D;
                 textureDesc.format = NLS::Render::TextureFormat::RGBA8;
+                textureDesc.colorSpace = NLS::Render::TextureColorSpace::Linear;
                 textureDesc.usage = NLS::Render::TextureUsageFlags::ColorAttachment |
                     NLS::Render::TextureUsageFlags::Present;
                 textureDesc.debugName = "MetalSwapchainDrawable";
@@ -3242,6 +3254,7 @@ namespace NLS::Render::Backend
                 NLS::Render::RHITextureViewDesc viewDesc{};
                 viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
                 viewDesc.format = NLS::Render::TextureFormat::RGBA8;
+                viewDesc.colorSpace = NLS::Render::TextureColorSpace::Linear;
                 viewDesc.debugName = "MetalSwapchainDrawableView";
                 m_backbufferView = std::make_shared<MetalTextureView>(
                     m_backbufferTexture,

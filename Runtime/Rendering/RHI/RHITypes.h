@@ -53,6 +53,7 @@ namespace NLS::Render
 		ETC2RGBA8,
 		Depth32F,
 		Depth24Stencil8,
+		BGRA8,
 		Count
 	};
 
@@ -132,7 +133,8 @@ namespace NLS::Render
 		{ TextureFormat::ASTC4x4, "astc4x4", TextureFormatFamily::ASTC, 4u, 4u, 1u, 16u, 4u, true, true, false, false, true, false, false, false, false, true },
 		{ TextureFormat::ETC2RGBA8, "etc2-rgba8", TextureFormatFamily::ETC2, 4u, 4u, 1u, 16u, 4u, true, true, false, false, true, false, false, false, false, true },
 		{ TextureFormat::Depth32F, "depth32f", TextureFormatFamily::DepthStencil, 1u, 1u, 1u, 4u, 1u, false, false, false, true, false, false, false, false, false, false },
-		{ TextureFormat::Depth24Stencil8, "depth24stencil8", TextureFormatFamily::DepthStencil, 1u, 1u, 1u, 4u, 2u, false, false, false, true, false, false, false, false, false, false }
+		{ TextureFormat::Depth24Stencil8, "depth24stencil8", TextureFormatFamily::DepthStencil, 1u, 1u, 1u, 4u, 2u, false, false, false, true, false, false, false, false, false, false },
+		{ TextureFormat::BGRA8, "bgra8", TextureFormatFamily::Uncompressed, 1u, 1u, 1u, 4u, 4u, false, true, false, false, true, true, true, true, false, false }
 	} };
 
 	inline constexpr const TextureFormatDescriptor* GetTextureFormatDescriptor(const TextureFormat format)
@@ -242,7 +244,8 @@ namespace NLS::Render
 		case TextureFormat::Depth24Stencil8: return 4u;
 		case TextureFormat::Count:
 			return 0u;
-		case TextureFormat::RGBA8: return 4u;
+		case TextureFormat::RGBA8:
+		case TextureFormat::BGRA8: return 4u;
 		default:
 			return 0u;
 		}

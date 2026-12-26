@@ -2922,6 +2922,7 @@ bool DriverRendererAccess::TryEnqueueRenderFrame(
         {
             auto package = originalRenderSceneBuilder(lifecycleSlotIndex);
             package.targetSwapchain = frameTargetSwapchain;
+            PrepareSwapchainSceneOutput(driver, package);
             if (package.targetsSwapchain)
             {
                 uint64_t consumedUiSnapshotGeneration = 0u;
@@ -4067,6 +4068,16 @@ void DriverUIAccess::PublishUiDrawDataSnapshot(
 
     if (presentationChanged)
         Detail::NotifyThreadedWorkers(*driver.m_impl);
+
+    if (snapshot != nullptr)
+    {
+        const auto swapchain = ActivePlatformSwapchain(*driver.m_impl);
+        if (swapchain != nullptr)
+        {
+            const auto& desc = swapchain->GetDesc();
+            (void)PublishUiOnlyFrame(driver, desc.width, desc.height, nullptr, nullptr, false);
+        }
+    }
 }
 
 bool DriverUIAccess::PublishUiOnlyFrame(

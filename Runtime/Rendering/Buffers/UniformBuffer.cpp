@@ -13,6 +13,12 @@ namespace
 	thread_local ScopedUniformBufferSnapshotBatch* g_snapshotBatch = nullptr;
 	constexpr uint64_t kSnapshotPageSize = 64u * 1024u;
 	constexpr uint64_t kSnapshotAlignment = 256u;
+	constexpr size_t kUniformBufferAlignment = 16u;
+
+	size_t AlignUniformBufferSize(const size_t size)
+	{
+		return (size + kUniformBufferAlignment - 1u) / kUniformBufferAlignment * kUniformBufferAlignment;
+	}
 
 	void UpdateShadowData(std::vector<uint8_t>& shadowData, size_t bufferSize, const void* data, uint32_t size, size_t offset)
 	{
@@ -103,7 +109,7 @@ UniformBuffer::UniformBuffer(
     m_size = p_size;
     m_shadowData.resize(m_size, 0u);
     NLS::Render::RHIBufferDesc desc;
-    desc.size = p_size;
+    desc.size = AlignUniformBufferSize(p_size);
     desc.usage = NLS::Render::BufferUsageFlags::Uniform;
     desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     desc.debugName = "UniformBuffer";
@@ -157,7 +163,7 @@ std::shared_ptr<NLS::Render::RHIBuffer> UniformBuffer::CreateExplicitSnapshotBuf
         return nullptr;
 
     NLS::Render::RHIBufferDesc desc;
-    desc.size = m_size;
+    desc.size = AlignUniformBufferSize(m_size);
     desc.usage = NLS::Render::BufferUsageFlags::Uniform;
     desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     desc.debugName = debugName.empty() ? "UniformBufferSnapshot" : debugName;

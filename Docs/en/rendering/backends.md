@@ -12,6 +12,8 @@ This page covers the backend support matrix, how capability is queried, and the 
 
 On Windows, DX12 tries hardware adapters in DXGI high-performance order and selects the first one that supports Shader Model 6.0. If Windows cannot provide that order, Nullus uses normal DXGI enumeration. On a hybrid laptop the selected GPU can render through a display connected to the integrated GPU. Check the startup log for `CreateDX12RhiDevice: selected adapter` to verify the GPU in use. A value of `displayOutputs=0` is normal in this configuration.
 
+The macOS editor and build profiles with the `metal` shader target compile ShaderLab materials to SPIR-V. The Metal backend translates SPIR-V into Metal Shading Language when creating shaders. The editor recompiles incompatible cached shaders when you first open a project on a Mac. Search the project's `Logs/` directory for `CreateMetalRhiDevice` to identify the active device.
+
 ## Gated backends
 
 | Backend | Status |

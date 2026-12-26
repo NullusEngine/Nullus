@@ -11,6 +11,7 @@
 #include "Assets/AssetTypeRegistry.h"
 #include "Assets/ImportedAssetDB.h"
 #include "Cook/CookTypes.h"
+#include "Cook/ShaderCooker.h"
 #include "Debug/Logger.h"
 #include "Guid.h"
 #include "Profiling/Profiler.h"
@@ -683,7 +684,8 @@ std::string StartupImporterComponentForAssetType(const NLS::Core::AssetType asse
     if (assetType == NLS::Core::AssetType::Shader)
     {
         stream << ";shaderToolchain="
-            << NLS::Render::BuildShaderCompilerToolchainDependencyFingerprint();
+               << NLS::Render::BuildShaderCompilerToolchainDependencyFingerprint()
+               << ";shaderTarget=" << NLS::Cook::ResolveShaderCookTarget("editor").dependencyKey;
     }
     return stream.str();
 }

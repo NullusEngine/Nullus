@@ -755,9 +755,12 @@ CookMatch CheckCookInputs(
         if (dependency.kind == AssetDependencyKind::PostprocessorVersion &&
             dependency.value == kShaderToolchainDependency && dependency.hashOrVersion == shaderToolchain)
             shaderToolchainMatches = true;
-        if (dependency.kind == AssetDependencyKind::PostprocessorVersion &&
-            dependency.value == kShaderTargetDependency && dependency.hashOrVersion == options.target.shaderTarget)
-            shaderTargetMatches = true;
+        if (dependency.kind == AssetDependencyKind::PostprocessorVersion && dependency.value == kShaderTargetDependency)
+        {
+            const auto expected = ResolveShaderCookTarget(options.target.shaderTarget);
+            if (dependency.hashOrVersion == expected.dependencyKey)
+                shaderTargetMatches = true;
+        }
     }
     if (!sourceMatches || !metaMatches || !targetMatches || !textureCapMatches || !texturePipelineMatches || !texturePlatformMatches || !shaderToolchainMatches || !shaderTargetMatches || !physicsMatches)
     {
@@ -845,8 +848,10 @@ void AddCommonDependencies(
         dependencies.push_back({AssetDependencyKind::PostprocessorVersion, std::string(kShaderToolchainDependency),
             Render::BuildShaderCompilerToolchainDependencyFingerprint()});
     if (binding.usesShaderTarget)
-        dependencies.push_back({AssetDependencyKind::PostprocessorVersion, std::string(kShaderTargetDependency),
-            target.shaderTarget});
+    {
+        const auto shader = ResolveShaderCookTarget(target.shaderTarget);
+        dependencies.push_back({AssetDependencyKind::PostprocessorVersion, std::string(kShaderTargetDependency), shader.dependencyKey});
+    }
 }
 
 std::string InferTextureIntent(const AssetMeta& meta, const std::filesystem::path& source)

@@ -4,6 +4,7 @@
 #include "Assets/AssetTypeRegistry.h"
 #include "Assets/SerializedFile.h"
 #include "Cook/CookTypes.h"
+#include "Cook/ShaderCooker.h"
 #include "Engine/Serialize/PersistentManager.h"
 
 #include "Rendering/Assets/ShaderArtifact.h"
@@ -336,10 +337,7 @@ bool IsWarmPreimportableAsset(
     if (assetType == NLS::Core::AssetType::Shader)
     {
         const auto artifact = NLS::Render::LoadShaderArtifact(physicalArtifactPath);
-        return artifact.has_value() &&
-            // Editor imports currently compile DXIL; other targets are built
-            // separately by the shared compiler for their own artifact variant.
-            NLS::Render::HasUsableShaderArtifactStage(*artifact, NLS::Render::ShaderTargetPlatform::DXIL);
+        return artifact.has_value() && NLS::Render::HasUsableShaderArtifactStage(*artifact, NLS::Cook::ResolveShaderCookTarget("editor").format);
     }
 
     const auto prefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(

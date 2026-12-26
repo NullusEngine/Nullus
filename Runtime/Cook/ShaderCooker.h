@@ -5,13 +5,27 @@
 
 #include "Assets/ArtifactManifest.h"
 #include "Assets/ArtifactWriter.h"
+#include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace NLS::Cook
 {
+/// @brief Shader bytecode format and its identity in the artifact cache.
+struct ShaderCookTarget
+{
+    Render::ShaderTargetPlatform format;
+    std::string dependencyKey;
+};
+
+/// @brief Resolve the shader format consumed by a build profile or the host editor.
+/// @param target Shader target from the cook options.
+/// @return Bytecode format and the matching dependency key.
+NLS_COOK_API ShaderCookTarget ResolveShaderCookTarget(std::string_view target);
+
 struct ShaderCookOutput
 {
     std::vector<NLS::Core::ArtifactPayload> payloads;

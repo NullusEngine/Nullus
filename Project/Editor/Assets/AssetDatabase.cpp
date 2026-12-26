@@ -19,6 +19,7 @@
 #include <AnimationCompiler/AnimationSourceCompiler.h>
 #include <Cook/PluginImporterAdapter.h>
 #include <Cook/CookTypes.h>
+#include <Cook/ShaderCooker.h>
 #include <Core/Modules/ExtensionRequests.h>
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Rendering/Assets/DistanceFieldBuildService.h"
@@ -2252,7 +2253,7 @@ NLS::Core::AssetStateContext EditorStateContext(auto& dbState, const NLS::Core::
             const auto options = MakeEditorCookOptions(*root, *meta, GetArtifactRootForAssetPath(dbState, record.absolutePath), GetArtifactStagingRootForAssetPath(dbState, record.absolutePath), GetArtifactDatabasePathForAssetPath(dbState, record.absolutePath));
             inputs.expectedImporterVersion = (std::max)(*inputs.expectedImporterVersion, meta->importerVersion);
             if (entry->usesShaderTarget)
-                inputs.expectedPostprocessorVersions["nullus-cook-shader-target"] = options.target.shaderTarget;
+                inputs.expectedPostprocessorVersions["nullus-cook-shader-target"] = NLS::Cook::ResolveShaderCookTarget(options.target.shaderTarget).dependencyKey;
             inputs.expectedPostprocessorVersions["nullus-cook-texture-max"] = std::to_string(options.maxTextureSize);
         }
     };

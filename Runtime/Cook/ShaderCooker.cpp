@@ -21,6 +21,21 @@
 
 namespace NLS::Cook
 {
+ShaderCookTarget ResolveShaderCookTarget(std::string_view target)
+{
+    using Render::ShaderTargetPlatform;
+#if defined(__APPLE__)
+    if (target == "editor")
+        target = "metal";
+#endif
+    // The Metal backend translates SPIR-V to MSL when creating a shader.
+    if (target == "metal" || target == "spirv")
+        return {ShaderTargetPlatform::SPIRV, "spirv"};
+    if (target == "glsl")
+        return {ShaderTargetPlatform::GLSL, "glsl"};
+    return {ShaderTargetPlatform::DXIL, std::string(target)};
+}
+
 namespace
 {
 std::string SanitizePassKey(std::string value)
@@ -197,12 +212,7 @@ bool CookShaderPasses(
     appendIncludeDirectory(options.assetsRoot / "Engine" / "Shaders");
     appendIncludeDirectory(options.engineAssetsRoot / "Shaders");
 
-    ShaderTargetPlatform targetPlatform =
-        ShaderTargetPlatform::DXIL;
-    if (options.target.shaderTarget == "spirv")
-        targetPlatform = ShaderTargetPlatform::SPIRV;
-    else if (options.target.shaderTarget == "glsl")
-        targetPlatform = ShaderTargetPlatform::GLSL;
+    const auto targetPlatform = ResolveShaderCookTarget(options.target.shaderTarget).format;
 
     size_t passOrdinal = 0u;
     for (const auto* pass : passes)

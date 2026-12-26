@@ -12,6 +12,8 @@
 
 Windows 上的 DX12 按 DXGI 高性能优先顺序选择第一块支持 Shader Model 6.0 的硬件显卡。如果系统无法提供该顺序，Nullus 使用 DXGI 的常规枚举顺序。双显卡笔记本的内屏即使接在核显上，也可以由独显渲染。在启动日志中搜索 `CreateDX12RhiDevice: selected adapter` 即可核对实际使用的显卡。这种配置下出现 `displayOutputs=0` 属于正常情况。
 
+macOS 编辑器和使用 `metal` 着色器目标的构建配置将 ShaderLab 材质编译为 SPIR-V。Metal 后端创建着色器时会将其转换为 Metal Shading Language。项目首次在 Mac 上打开时，编辑器会重新编译格式不兼容的缓存着色器。可在项目的 `Logs/` 中搜索 `CreateMetalRhiDevice`，确认实际使用的设备。
+
 ## 受限后端
 
 | 后端 | 状态 |

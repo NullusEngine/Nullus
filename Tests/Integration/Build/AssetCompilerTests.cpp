@@ -3863,6 +3863,16 @@ TEST(AssetCompilerTests, CooksShaderLabIntoShaderArtifact)
             });
     }));
     EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(options, shaderPath, *meta, *spirvManifest), false);
+    auto metalOptions = options;
+    metalOptions.target.shaderTarget = "metal";
+    EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(metalOptions, shaderPath, *meta, *dxilManifest), false);
+    EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(metalOptions, shaderPath, *meta, *spirvManifest), true);
+#if defined(__APPLE__)
+    auto editorOptions = options;
+    editorOptions.target.shaderTarget = "editor";
+    EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(editorOptions, shaderPath, *meta, *dxilManifest), false);
+    EXPECT_EQ(AssetCompiler::AreCookedInputsCurrent(editorOptions, shaderPath, *meta, *spirvManifest), true);
+#endif
     options = spirvOptions;
 
     WriteFile(include, "#define COLOR_SCALE 0.5\n");

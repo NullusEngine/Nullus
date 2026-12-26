@@ -1936,11 +1936,14 @@ namespace NLS::Render::Backend
                 if (m_queue == nil)
                     return;
 
-                m_commandBuffer = [[m_queue commandBuffer] retain];
-                if (m_commandBuffer == nil)
-                    return;
-                if (!m_debugName.empty())
-                    m_commandBuffer.label = [NSString stringWithUTF8String:m_debugName.c_str()];
+                // Recording workers have no Cocoa run loop to drain unsubmitted command buffers.
+                @autoreleasepool {
+                    m_commandBuffer = [[m_queue commandBuffer] retain];
+                    if (m_commandBuffer == nil)
+                        return;
+                    if (!m_debugName.empty())
+                        m_commandBuffer.label = [NSString stringWithUTF8String:m_debugName.c_str()];
+                }
                 m_recording = true;
                 m_closed = false;
                 NLS::Render::FrameDebugCaptureStore::Instance().BeginFrameCapture((__bridge void*)m_commandBuffer);
@@ -3201,11 +3204,12 @@ namespace NLS::Render::Backend
                     NLS_LOG_ERROR("MetalSwapchain::AcquireNextImage called while a drawable is still acquired.");
                     return std::nullopt;
                 }
-                id<CAMetalDrawable> drawable = [m_layer nextDrawable];
-                if (drawable == nil)
+                @autoreleasepool {
+                    m_drawable = [[m_layer nextDrawable] retain];
+                }
+                if (m_drawable == nil)
                     return std::nullopt;
 
-                m_drawable = [drawable retain];
                 m_currentImageIndex = m_nextImageIndex;
                 m_nextImageIndex = (m_nextImageIndex + 1u) % m_imageCount;
                 NLS::Render::RHITextureDesc textureDesc{};

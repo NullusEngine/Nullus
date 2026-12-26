@@ -16,6 +16,7 @@
 #include "Assets/LocalIdentifier.h"
 #include "Assets/NpakArchive.h"
 #include "AnimationCompiler/AnimationCompiler.h"
+#include "Build/BuildPipelineInternal.h"
 #include "Core/AssemblyCore.h"
 #include "Core/Inputs/InputSerialization.h"
 #include "Core/ServiceLocator.h"
@@ -451,12 +452,10 @@ CookOptions MakeOptions(const CookFixture& fixture)
     options.artifactDatabasePath = fixture.database;
     options.artifactRoot = fixture.artifacts;
     options.stagingRoot = fixture.root / "Library" / "ArtifactStaging" / "Cook";
-    // Collision cooking only accepts the host platform and architecture, so a fixed "win64" target
-    // made every physics test fail on the other hosts. Follow the host; the shader tests that care
-    // about the backend still override graphicsBackend explicitly.
+    // Native collision cooking requires the host platform and architecture.
     options.target.artifactPlatform = NLS::Platform::CurrentArtifactPlatformTag();
     options.target.platform = options.target.artifactPlatform;
-    options.target.architecture = "x64";
+    options.target.architecture = NLS::Build::ToString(NLS::Build::DetectHostArchitecture());
     options.target.graphicsBackend = "dx12";
     return options;
 }

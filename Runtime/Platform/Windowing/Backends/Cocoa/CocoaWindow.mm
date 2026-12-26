@@ -343,7 +343,6 @@ struct CocoaWindow::Impl
     NullusCocoaView* view = nil;
     NullusCocoaWindowDelegate* windowDelegate = nil;
     EventBridge bridge{};
-    bool shouldClose = false;
     WindowCreateParams params{};
 };
 
@@ -366,16 +365,20 @@ bool CocoaWindow::Create(const WindowCreateParams& params, unsigned long* outErr
     if (m_impl == nullptr)
         return false;
 
-    // AppKit refuses to create windows before NSApplication exists. Reporting this as a distinct
-    // error code keeps "no GUI application" separate from "the window manager refused", which are
-    // different problems for whoever reads the message.
-    if (![NSApplication sharedApplication])
-    {
+    if (![NSThread isMainThread] || ![NSApplication sharedApplication]) {
         if (outError != nullptr)
             *outError = 1ul;
         return false;
     }
 
+    // Nullus owns the main loop, so AppKit never enters NSApplication.run.
+    static dispatch_once_t launchOnce;
+    dispatch_once(&launchOnce, ^{
+      if (![NSApp isRunning]) {
+          [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+          [NSApp finishLaunching];
+      }
+    });
     m_impl->params = params;
 
     const CGFloat width = static_cast<CGFloat>((std::max)(1u, params.width));
@@ -513,7 +516,7 @@ WindowState CocoaWindow::QueryState() const
     state.focused = [window isKeyWindow];
     state.resizable = (window.styleMask & NSWindowStyleMaskResizable) != 0;
     state.decorated = (window.styleMask & NSWindowStyleMaskTitled) != 0;
-    state.shouldClose = m_impl->shouldClose;
+    state.shouldClose = ShouldClose();
 
     // points -> the engine's client size. The engine treats these as the drawable size in the same
     // space the renderer uses, and Metal sizes its drawable by multiplying by the backing scale.
@@ -651,7 +654,7 @@ void CocoaWindow::Minimize()
 
 void CocoaWindow::Maximize()
 {
-    if (m_impl != nullptr && m_impl->window != nil)
+    if (m_impl != nullptr && m_impl->window != nil && ![m_impl->window isZoomed])
         [m_impl->window zoom:nil];
 }
 
@@ -669,6 +672,10 @@ void CocoaWindow::Focus()
 {
     if (m_impl == nullptr || m_impl->window == nil)
         return;
+    if (@available(macOS 14.0, *))
+        [NSApp activate];
+    else
+        [NSApp activateIgnoringOtherApps:YES];
     [m_impl->window makeKeyAndOrderFront:nil];
     [m_impl->window makeFirstResponder:m_impl->view];
 }
@@ -676,12 +683,12 @@ void CocoaWindow::Focus()
 void CocoaWindow::SetShouldClose(bool value)
 {
     if (m_impl != nullptr)
-        m_impl->shouldClose = value;
+        m_impl->bridge.closeRequested = value;
 }
 
 bool CocoaWindow::ShouldClose() const
 {
-    return m_impl != nullptr && m_impl->shouldClose;
+    return m_impl != nullptr && m_impl->bridge.closeRequested;
 }
 
 void CocoaWindow::WarpPointer(double x, double y)
@@ -729,13 +736,8 @@ bool CocoaWindow::SelectEngineEventMask()
 
 bool CocoaWindow::ConsumeCloseRequested()
 {
-    if (m_impl == nullptr)
-        return false;
-    // Consuming clears the flag, matching the Win32 and X11 backends: a close request is a one-shot
-    // signal, and leaving it set would make every later poll report it again.
-    const bool requested = m_impl->shouldClose || m_impl->bridge.closeRequested;
-    m_impl->shouldClose = false;
-    m_impl->bridge.closeRequested = false;
+    const bool requested = ShouldClose();
+    SetShouldClose(false);
     return requested;
 }
 
@@ -747,13 +749,19 @@ void CocoaWindow::SetEventSink(EventSink sink, void* context)
     m_impl->bridge.context = context;
 }
 
-bool CocoaWindow::PumpAndDispatch()
-{
-    // AppKit has an application-wide event queue, not a per-window one, so there is nothing
-    // window-specific to drain here. Events arrive through the delegate callbacks installed by
-    // Device::PollEvents (which calls NSApp's event loop). Returning true means "the application is
-    // still alive", which is what the caller needs to know.
-    return m_impl != nullptr && m_impl->window != nil;
+bool CocoaWindow::PumpAndDispatch(uint32_t timeoutMilliseconds) {
+    if (NSApp == nil || ![NSThread isMainThread])
+        return false;
+    @autoreleasepool {
+        NSDate* deadline = timeoutMilliseconds == 0u ? [NSDate distantPast] : [NSDate dateWithTimeIntervalSinceNow:timeoutMilliseconds / 1000.0];
+        while (NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:deadline inMode:NSDefaultRunLoopMode dequeue:YES]) {
+            [NSApp sendEvent:event];
+            deadline = [NSDate distantPast];
+        }
+        [NSApp updateWindows];
+        [CATransaction flush];
+    }
+    return true;
 }
 
 // --- Icons ------------------------------------------------------------------------------------

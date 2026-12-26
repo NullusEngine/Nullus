@@ -188,12 +188,6 @@ NLS::Context::Device::Device(const NLS::Windowing::DeviceSettings& p_deviceSetti
 	CreateCursors();
 	m_isAlive = true;
 #elif defined(__APPLE__)
-	// macOS: CocoaWindow owns the NSWindow, the AppKit event loop drives input, the Cocoa key map
-	// owns translation, and monitor/cursor queries go through AppKit and CoreGraphics.
-	//
-	// NSApplication has to exist before a window can be created; it is initialised here (rather than
-	// in the window) so a headless run fails at device construction with a clear message instead of
-	// halfway through the first window.
 	(void)p_deviceSettings;
 	CreateCursors();
 	m_isAlive = true;
@@ -354,7 +348,7 @@ void NLS::Context::Device::PollEvents() const
 	// this. Nothing to do here, and polling a library queue would be wrong now that the backend
 	// the window.
 #elif defined(__APPLE__)
-	// macOS: AppKit drains its queue on the main run loop, so there is nothing to poll here.
+    NLS::Platform::CocoaWindow::PumpAndDispatch();
 #endif
 	const_cast<Device*>(this)->InputPollCompletedEvent.Invoke();
 }
@@ -369,12 +363,15 @@ bool NLS::Context::Device::WaitForEvents(const uint32_t p_timeoutMilliseconds)
 	const bool received = NLS::Platform::WaitForEventOrTimeout(p_timeoutMilliseconds);
 	const_cast<Device*>(this)->InputPollCompletedEvent.Invoke();
 	return received;
+#elif defined(__APPLE__)
+    InputPollStartedEvent.Invoke();
+    const bool supported = NLS::Platform::CocoaWindow::PumpAndDispatch(p_timeoutMilliseconds);
+    InputPollCompletedEvent.Invoke();
+    return supported;
 #else
-	// Linux drains the X11 queue from PlatformInputBackend::PollDevices, and macOS drains it on the
-	// AppKit run loop; neither has a blocking primitive here yet. Report that honestly rather than
-	// sleeping and claiming the wait happened: a caller must be able to tell the difference.
-	(void)p_timeoutMilliseconds;
-	return false;
+    // X11 events are drained by PlatformInputBackend::PollDevices.
+    (void)p_timeoutMilliseconds;
+    return false;
 #endif
 }
 

@@ -159,9 +159,10 @@ public:
     using EventSink = void (*)(void* context, const WindowEvent& event);
     void SetEventSink(EventSink sink, void* context);
 
-    // Drains the AppKit event queue for this window and dispatches to the sink. Returns false when
-    // the application is shutting down.
-    bool PumpAndDispatch();
+    /// @brief Dispatch application-wide AppKit events on the main thread.
+    /// @param timeoutMilliseconds Maximum wait for the first event, or zero to poll.
+    /// @return Whether the AppKit event loop was available.
+    static bool PumpAndDispatch(uint32_t timeoutMilliseconds = 0u);
 
 private:
     // The AppKit objects, held as void* so this class can be declared in a C++ header.

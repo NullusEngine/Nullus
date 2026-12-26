@@ -64,6 +64,8 @@ HLSL 是唯一维护的着色器源。DXIL、SPIR-V 与反射数据都是编译�
 
 引擎自带一份着色器库与一组 ShaderLab 着色器：`StandardPBR`、`Transparent`、`UnlitColor`、`UnlitTexture`、`AlphaTest`、`ForwardDepthOnly`，以及延迟路径使用的 `DeferredGBuffer`、`DeferredLighting`、`DeferredDecal`、`Skybox`、`HZBBuild`、`HZBOcclusion` 等。
 
+Metal 和 Vulkan 根据场景中的灯光数量选择 `DeferredLighting` 的 SPIR-V 变体。直射光计算最多检查前 32 个灯光槽位，环境光单独累加。在默认场景中添加一个不透明立方体，旋转方向光时，立方体各面的明暗会随之变化。
+
 绑定空间是固定的，不随后端变化：
 
 | 空间 | 内容 |

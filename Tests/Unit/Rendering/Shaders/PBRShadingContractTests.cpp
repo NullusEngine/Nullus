@@ -19,6 +19,7 @@
 #include "Math/Vector2.h"
 #include "Math/Vector3.h"
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
+#include "Rendering/ShaderCompiler/ShaderTargetPlatform.h"
 #include "Rendering/ShaderLab/ShaderLabParser.h"
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
@@ -1181,7 +1182,13 @@ TEST(PBRShadingContractTests, DeferredSpirvUsesLightCountVariantsWithLiteralSlot
         rendererSource,
         "DeferredSceneRenderer::SelectDeferredLightingVariant");
     ASSERT_FALSE(selectVariant.empty());
-    EXPECT_NE(selectVariant.find("NativeBackendType::Vulkan"), std::string::npos);
+    using NLS::Render::NativeBackendType;
+    using NLS::Render::ShaderTargetPlatform;
+    using NLS::Render::ShaderTargetPlatformForBackend;
+    EXPECT_EQ(ShaderTargetPlatformForBackend(NativeBackendType::Metal), ShaderTargetPlatform::SPIRV);
+    EXPECT_EQ(ShaderTargetPlatformForBackend(NativeBackendType::Vulkan), ShaderTargetPlatform::SPIRV);
+    EXPECT_EQ(ShaderTargetPlatformForBackend(NativeBackendType::DX12), ShaderTargetPlatform::DXIL);
+    EXPECT_NE(selectVariant.find("ShaderTargetPlatformForBackend("), std::string::npos);
     EXPECT_NE(selectVariant.find("NLS_DEFERRED_LIGHT_COUNT_"), std::string::npos);
     EXPECT_NE(selectVariant.find("ShaderTargetPlatform::SPIRV"), std::string::npos);
     EXPECT_NE(

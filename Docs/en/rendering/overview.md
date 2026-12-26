@@ -64,6 +64,8 @@ HLSL is the only maintained shader source. DXIL, SPIR-V, and reflection data are
 
 The engine ships a shader library plus a set of ShaderLab shaders: `StandardPBR`, `Transparent`, `UnlitColor`, `UnlitTexture`, `AlphaTest`, and `ForwardDepthOnly`, along with the deferred-path shaders `DeferredGBuffer`, `DeferredLighting`, `DeferredDecal`, `Skybox`, `HZBBuild`, and `HZBOcclusion`.
 
+Metal and Vulkan select a SPIR-V variant of `DeferredLighting` based on the scene light count. Direct lighting checks up to the first 32 light slots. Ambient lighting accumulates separately. Add an opaque cube to the default scene and rotate the directional light to see the brightness change across its faces.
+
 Binding spaces are fixed and do not vary by backend:
 
 | Space | Content |

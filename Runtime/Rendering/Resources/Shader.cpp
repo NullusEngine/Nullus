@@ -12,6 +12,7 @@
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/Resources/Texture2D.h"
 #include "Rendering/Resources/TextureCube.h"
+#include "Rendering/ShaderCompiler/ShaderTargetPlatform.h"
 
 namespace
 {
@@ -33,18 +34,6 @@ namespace
         for(auto& property:reflection.properties)if(property.parentConstantBuffer==sourceName)
         {property.parentConstantBuffer="ObjectIndexConstants";memberName(property.name);}
     }
-
-	NLS::Render::ShaderTargetPlatform ToTargetPlatform(const NLS::Render::NativeBackendType backend)
-	{
-		switch (backend)
-		{
-		case NLS::Render::NativeBackendType::DX12: return NLS::Render::ShaderTargetPlatform::DXIL;
-		case NLS::Render::NativeBackendType::Vulkan: return NLS::Render::ShaderTargetPlatform::SPIRV;
-		case NLS::Render::NativeBackendType::Metal: return NLS::Render::ShaderTargetPlatform::SPIRV;
-		case NLS::Render::NativeBackendType::OpenGL: return NLS::Render::ShaderTargetPlatform::GLSL;
-		default: return NLS::Render::ShaderTargetPlatform::Unknown;
-		}
-	}
 
 	uint64_t NextShaderInstanceId()
 	{
@@ -269,9 +258,9 @@ namespace NLS::Render
 				return found->second;
 		}
 
-		const auto targetPlatform = ToTargetPlatform(backend);
-		if (targetPlatform == ShaderTargetPlatform::Unknown)
-			return nullptr;
+        const auto targetPlatform = ShaderTargetPlatformForBackend(backend);
+        if (targetPlatform == ShaderTargetPlatform::Unknown)
+            return nullptr;
 
 		const auto artifact = std::find_if(data->compiledArtifacts.begin(), data->compiledArtifacts.end(), [stage, targetPlatform, keywordHash](const ShaderCompiledArtifact& candidate)
 		{

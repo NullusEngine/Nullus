@@ -46,6 +46,7 @@
 #include <Rendering/Settings/GraphicsBackendUtils.h>
 #include <Rendering/Settings/EPrimitiveMode.h>
 #include <Rendering/SceneOcclusion.h>
+#include <Rendering/ShaderCompiler/ShaderTargetPlatform.h>
 #include <Rendering/Shaders/HZBShaders.h>
 #include <ResourceManagement/ShaderManager.h>
 
@@ -1922,18 +1923,18 @@ void DeferredSceneRenderer::DrawFrame()
 		if (m_lightingMaterial == nullptr || m_lightingShader == nullptr)
 			return false;
 
-		const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
-		const bool usesVulkan = device != nullptr &&
-			device->GetNativeDeviceInfo().backend == NLS::Render::NativeBackendType::Vulkan;
-		if (!usesVulkan)
-		{
-			if (!m_deferredLightingVariantKeyword.empty())
-				m_lightingMaterial->DisableKeyword(m_deferredLightingVariantKeyword);
-			m_deferredLightingVariantKeyword.clear();
-			return true;
-		}
+        const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
+        const auto backend = device ? device->GetNativeDeviceInfo().backend : NLS::Render::NativeBackendType::None;
+        const auto target = NLS::Render::ShaderTargetPlatformForBackend(backend);
+        if (target != NLS::Render::ShaderTargetPlatform::SPIRV)
+        {
+            if (!m_deferredLightingVariantKeyword.empty())
+                m_lightingMaterial->DisableKeyword(m_deferredLightingVariantKeyword);
+            m_deferredLightingVariantKeyword.clear();
+            return true;
+        }
 
-		const auto lighting = GetSceneLightingProvider().ReadPublishedLightingDescriptor();
+        const auto lighting = GetSceneLightingProvider().ReadPublishedLightingDescriptor();
 		const size_t sceneLightCount = lighting != nullptr ? lighting->lights.size() : 0u;
 		const uint32_t lightCount = static_cast<uint32_t>((std::min<size_t>)(sceneLightCount, 32u));
 		const std::string desiredKeyword = lightCount == 0u
@@ -1951,20 +1952,19 @@ void DeferredSceneRenderer::DrawFrame()
 			const std::vector<NLS::Render::ShaderMacroDefinition> macros{
 				{"NLS_DEFERRED_LIGHT_COUNT", std::to_string(lightCount)}};
 			const auto& projectAssetsRoot = NLS::Core::ShaderManager::ProjectAssetsRoot();
-			if (!NLS::Render::ShaderLoader::EnsureBuiltInHlslVariant(
-					*m_lightingShader,
-					m_lightingShader->path,
-					projectAssetsRoot,
-					NLS::Render::ShaderTargetPlatform::SPIRV,
-					desiredKeywords.Hash(),
-					macros))
-			{
-				NLS_LOG_ERROR(
-					"DeferredSceneRenderer: failed to compile Vulkan deferred lighting variant for " +
-					std::to_string(lightCount) + " lights.");
-				return false;
-			}
-		}
+            if (!NLS::Render::ShaderLoader::EnsureBuiltInHlslVariant(
+                    *m_lightingShader,
+                    m_lightingShader->path,
+                    projectAssetsRoot,
+                    target,
+                    desiredKeywords.Hash(),
+                    macros))
+            {
+                NLS_LOG_ERROR(
+                    "DeferredSceneRenderer: failed to compile SPIR-V deferred lighting variant for " + std::to_string(lightCount) + " lights.");
+                return false;
+            }
+        }
 
 		if (!m_deferredLightingVariantKeyword.empty())
 			m_lightingMaterial->DisableKeyword(m_deferredLightingVariantKeyword);

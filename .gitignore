@@ -36,6 +36,10 @@ App/Win32_*/
 #linux
 App/Linux_*/
 
+# macOS
+App/MacOS_?*_Shared/
+App/MacOS_?*_Static/
+
 # Runtime generated reflection code
 Runtime/*/Gen/
 Project/*/Gen/

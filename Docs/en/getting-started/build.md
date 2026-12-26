@@ -88,7 +88,12 @@ Repeated calls with the same configuration reuse the existing CMake cache. Switc
 
 ```bash
 ./build_macos.sh debug
+./App/MacOS_Debug_Shared/Launcher
 ```
+
+The script builds `Editor`, `Launcher`, and `Game` by default. Create or open a project in Launcher, or run `./App/MacOS_Debug_Shared/Editor /path/to/MyProject.nullus` directly. For a shared build with the `release` configuration, the executables are in `App/MacOS_Release_Shared/`.
+
+The script prefers Ninja Multi-Config and uses Xcode when Ninja is unavailable. The default build directory is `build/macos`. Set `NLS_BUILD_DIR` to a separate directory when switching generators. To select targets, use `NLS_BUILD_TARGETS`, for example `NLS_BUILD_DIR=Build-macos-ninja NLS_BUILD_TARGETS="Editor Launcher" ./build_macos.sh debug`.
 
 macOS builds default to the Metal backend. Metal is not supported on non-Apple platforms and cannot be reached through a null-device fallback.
 

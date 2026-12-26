@@ -88,7 +88,12 @@ cmake --build --preset windows-parallel --config Release --target Editor
 
 ```bash
 ./build_macos.sh debug
+./App/MacOS_Debug_Shared/Launcher
 ```
+
+脚本默认构建 `Editor`、`Launcher` 和 `Game`。在启动器中创建或打开项目，也可以直接运行 `./App/MacOS_Debug_Shared/Editor /path/to/MyProject.nullus`。使用 `release` 配置时，共享库构建的程序位于 `App/MacOS_Release_Shared/`。
+
+脚本优先使用 Ninja Multi-Config，未找到 Ninja 时使用 Xcode。默认构建目录是 `build/macos`。切换生成器时，请用 `NLS_BUILD_DIR` 指定独立目录。可以用 `NLS_BUILD_TARGETS` 选择目标，例如 `NLS_BUILD_DIR=Build-macos-ninja NLS_BUILD_TARGETS="Editor Launcher" ./build_macos.sh debug`。
 
 macOS 构建默认选择 Metal 后端。Metal 在非 Apple 平台上不受支持，不能通过空设备回退路径启用。
 
